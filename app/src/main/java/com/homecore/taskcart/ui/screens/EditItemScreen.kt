@@ -6,18 +6,18 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.Schedule
 import androidx.compose.material.icons.outlined.Storefront
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -48,6 +48,7 @@ import com.homecore.taskcart.data.model.ItemKind
 import com.homecore.taskcart.data.model.TaskCartItem
 import com.homecore.taskcart.ui.TaskCartUiState
 import com.homecore.taskcart.ui.components.AssigneeSelector
+import com.homecore.taskcart.ui.components.ReminderDateTimeField
 import com.homecore.taskcart.ui.components.TaskCartContextualTopBar
 
 @Composable
@@ -63,6 +64,7 @@ fun EditItemScreen(
         urgent: Boolean,
         alertAtSupermarket: Boolean,
         reminderTime: String?,
+        reminderAt: String?,
         timerMinutes: Int?,
         assignedToUserId: Long?
     ) -> Unit,
@@ -71,6 +73,7 @@ fun EditItemScreen(
     var title by rememberSaveable(item.id) { mutableStateOf(item.title) }
     var quantityOrSubtitle by rememberSaveable(item.id) { mutableStateOf(item.quantityOrSubtitle) }
     var reminderTime by rememberSaveable(item.id) { mutableStateOf(item.reminderTime.orEmpty()) }
+    var reminderAtIso by rememberSaveable(item.id) { mutableStateOf(item.reminderAt) }
     var alertAtSupermarket by rememberSaveable(item.id) { mutableStateOf(item.alertAtSupermarket) }
     var urgent by rememberSaveable(item.id) { mutableStateOf(item.urgent) }
     var assignedToUserId by rememberSaveable(item.id) { mutableStateOf(item.assignedToUserId) }
@@ -89,6 +92,7 @@ fun EditItemScreen(
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.surface,
+        contentWindowInsets = WindowInsets.navigationBars,
         topBar = {
             TaskCartContextualTopBar(
                 title = "Editar Item",
@@ -109,7 +113,7 @@ fun EditItemScreen(
         ) {
             // Item Preview Card
             Surface(
-                shape = RoundedCornerShape(12.dp),
+                shape = MaterialTheme.shapes.medium,
                 color = MaterialTheme.colorScheme.surfaceContainerLow,
                 border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f)),
                 modifier = Modifier.fillMaxWidth()
@@ -173,38 +177,22 @@ fun EditItemScreen(
                 }
             }
 
-            // Horário do Lembrete
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text(
-                    text = "Horário do Lembrete",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                OutlinedTextField(
-                    value = reminderTime,
-                    onValueChange = { reminderTime = it },
-                    placeholder = { Text("Sem lembrete (opcional)") },
-                    leadingIcon = {
-                        Icon(
-                            imageVector = Icons.Outlined.Schedule,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.primary
-                        )
-                    },
-                    singleLine = true,
-                    colors = fieldColors,
-                    modifier = Modifier.fillMaxWidth()
-                )
-                Text(
-                    text = "Sem lembrete definido por padrão",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
+            ReminderDateTimeField(
+                reminderAtIso = reminderAtIso,
+                legacyLabel = reminderTime.takeIf { it.isNotBlank() },
+                onSelectReminder = { iso, label ->
+                    reminderAtIso = iso
+                    reminderTime = label
+                },
+                onClearReminder = {
+                    reminderAtIso = null
+                    reminderTime = ""
+                }
+            )
 
             if (item.kind == ItemKind.SHOPPING) {
                 Surface(
-                    shape = RoundedCornerShape(12.dp),
+                    shape = MaterialTheme.shapes.medium,
                     color = MaterialTheme.colorScheme.surfaceContainerLow,
                     border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f)),
                     modifier = Modifier.fillMaxWidth()
@@ -252,7 +240,7 @@ fun EditItemScreen(
                 }
             } else {
                 Surface(
-                    shape = RoundedCornerShape(12.dp),
+                    shape = MaterialTheme.shapes.medium,
                     color = MaterialTheme.colorScheme.surfaceContainerLow,
                     border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f)),
                     modifier = Modifier.fillMaxWidth()
@@ -334,6 +322,7 @@ fun EditItemScreen(
                             urgent,
                             alertAtSupermarket,
                             reminderTime.ifBlank { null },
+                            reminderAtIso,
                             item.timerMinutes,
                             assignedToUserId
                         )

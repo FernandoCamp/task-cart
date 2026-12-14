@@ -11,6 +11,7 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
 import androidx.browser.customtabs.CustomTabsIntent
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.lifecycle.ViewModel
@@ -23,6 +24,7 @@ import com.homecore.taskcart.notifications.WorkManagerReminderScheduler
 import com.homecore.taskcart.ui.TaskCartApp
 import com.homecore.taskcart.ui.TaskCartViewModel
 import com.homecore.taskcart.ui.theme.TaskCartTheme
+import com.homecore.taskcart.ui.theme.resolveIsDarkTheme
 
 class MainActivity : ComponentActivity() {
 
@@ -55,12 +57,24 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             val uiState by taskCartViewModel.uiState.collectAsState()
+            val isDark = resolveIsDarkTheme(uiState.themeConfig.mode)
+            SideEffect {
+                val barStyle = if (isDark) {
+                    SystemBarStyle.dark(Color.TRANSPARENT)
+                } else {
+                    SystemBarStyle.light(Color.TRANSPARENT, Color.TRANSPARENT)
+                }
+                enableEdgeToEdge(
+                    statusBarStyle = barStyle,
+                    navigationBarStyle = barStyle
+                )
+            }
             LaunchedEffect(uiState.pendingBrowserAuthUrl) {
                 val url = uiState.pendingBrowserAuthUrl ?: return@LaunchedEffect
                 taskCartViewModel.consumeBrowserAuthUrl()
                 openBrowserSso(url)
             }
-            TaskCartTheme {
+            TaskCartTheme(themeConfig = uiState.themeConfig) {
                 TaskCartApp(viewModel = taskCartViewModel)
             }
         }

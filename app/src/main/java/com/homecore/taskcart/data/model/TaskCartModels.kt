@@ -6,6 +6,7 @@ import java.time.Duration
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 import java.time.temporal.ChronoUnit
 
 @Serializable
@@ -77,6 +78,7 @@ data class TaskCartItem(
     val urgent: Boolean = false,
     val alertAtSupermarket: Boolean = false,
     val reminderTime: String? = null,
+    val reminderAt: String? = null,
     val timerMinutes: Int? = null,
     val completed: Boolean = false,
     val completedAt: String? = null,
@@ -106,6 +108,7 @@ data class CreateItemRequest(
     val urgent: Boolean = false,
     val alertAtSupermarket: Boolean = false,
     val reminderTime: String? = null,
+    val reminderAt: String? = null,
     val timerMinutes: Int? = null,
     val assignedToUserId: Long? = null
 )
@@ -118,6 +121,7 @@ data class UpdateItemRequest(
     val urgent: Boolean = false,
     val alertAtSupermarket: Boolean = false,
     val reminderTime: String? = null,
+    val reminderAt: String? = null,
     val timerMinutes: Int? = null,
     val assignedToUserId: Long? = null
 )
@@ -211,4 +215,24 @@ fun isWithinLastDays(
     val instant = parseIsoInstant(isoTimestamp) ?: return true
     val age = Duration.between(instant, Instant.ofEpochMilli(nowMillis))
     return age.toDays() <= days
+}
+
+private val REMINDER_DISPLAY_FORMATTER: DateTimeFormatter =
+    DateTimeFormatter.ofPattern("dd/MM/yyyy HH:mm")
+
+fun formatReminderDateTimePtBr(
+    isoTimestamp: String?,
+    zoneId: ZoneId = ZoneId.systemDefault()
+): String? {
+    val instant = parseIsoInstant(isoTimestamp) ?: return null
+    return instant.atZone(zoneId).format(REMINDER_DISPLAY_FORMATTER)
+}
+
+fun computeReminderDelayMillis(
+    isoTimestamp: String?,
+    nowMillis: Long = System.currentTimeMillis()
+): Long? {
+    val instant = parseIsoInstant(isoTimestamp) ?: return null
+    val delay = instant.toEpochMilli() - nowMillis
+    return if (delay > 0L) delay else null
 }

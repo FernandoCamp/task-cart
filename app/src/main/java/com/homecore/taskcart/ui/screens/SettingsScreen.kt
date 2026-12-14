@@ -5,22 +5,35 @@ import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.AutoAwesome
+import androidx.compose.material.icons.outlined.Check
+import androidx.compose.material.icons.outlined.Palette
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -37,40 +50,104 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import com.homecore.taskcart.data.model.TaskCartSettings
+import com.homecore.taskcart.location.LocationPermissionHelper
+import com.homecore.taskcart.location.LocationPermissionState
 import com.homecore.taskcart.ui.TaskCartUiState
 import com.homecore.taskcart.ui.components.StatusTagBadge
+import com.homecore.taskcart.ui.components.TaskCartFilterChip
 import com.homecore.taskcart.ui.components.TaskCartMainTopBar
 import com.homecore.taskcart.ui.components.UserInitialAvatar
+import com.homecore.taskcart.ui.theme.AppThemeColor
+import com.homecore.taskcart.ui.theme.AppThemeMode
+import com.homecore.taskcart.ui.theme.AppThemeStyle
+import com.homecore.taskcart.ui.theme.TaskCartTheme
+import com.homecore.taskcart.ui.theme.ThemeConfig
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun SettingsScreen(
     uiState: TaskCartUiState,
     onOpenDrawer: () -> Unit,
     onUpdateSettings: (TaskCartSettings) -> Unit,
+    onUpdateThemeConfig: (ThemeConfig) -> Unit,
     onUpdateServerUrl: (String) -> Unit,
     onLogout: () -> Unit
 ) {
+    val context = LocalContext.current
     val settings = uiState.settings
+    val themeConfig = uiState.themeConfig
+    val extraColors = TaskCartTheme.extraColors
+
     var showRadiusDialog by remember { mutableStateOf(false) }
     var showServerDialog by remember { mutableStateOf(false) }
+    var showBackgroundLocationRationale by remember { mutableStateOf(false) }
+    var locationPermState by remember {
+        mutableStateOf(LocationPermissionHelper.getLocationPermissionState(context))
+    }
 
-    val locationPermissionLauncher = rememberLauncherForActivityResult(
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
+        locationPermState = LocationPermissionHelper.getLocationPermissionState(context)
+    }
+
+    val backgroundLocationLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) {
+        locationPermState = LocationPermissionHelper.getLocationPermissionState(context)
+    }
+
+    val foregroundLocationLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions()
-    ) { }
+    ) {
+        val updated = LocationPermissionHelper.getLocationPermissionState(context)
+        locationPermState = updated
+        if (updated == LocationPermissionState.FOREGROUND_ONLY &&
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+        ) {
+            showBackgroundLocationRationale = true
+        }
+    }
 
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { }
 
+    val startLocationPermissionFlow: () -> Unit = {
+        when (locationPermState) {
+            LocationPermissionState.NONE -> {
+                foregroundLocationLauncher.launch(
+                    arrayOf(
+                        Manifest.permission.ACCESS_COARSE_LOCATION,
+                        Manifest.permission.ACCESS_FINE_LOCATION
+                    )
+                )
+            }
+            LocationPermissionState.FOREGROUND_ONLY -> {
+                showBackgroundLocationRationale = true
+            }
+            LocationPermissionState.BACKGROUND_GRANTED -> {
+                LocationPermissionHelper.openAppLocationSettings(context)
+            }
+        }
+    }
+
     Scaffold(
         containerColor = MaterialTheme.colorScheme.surface,
+        contentWindowInsets = WindowInsets.navigationBars,
         topBar = {
             TaskCartMainTopBar(
                 title = "Ajustes",
-                subtitle = "Gerenciar permissões e preferências",
+                subtitle = "Aparência, localização e preferências",
                 currentUser = uiState.currentUser,
                 onOpenDrawer = onOpenDrawer
             )
@@ -85,6 +162,222 @@ fun SettingsScreen(
                 .padding(bottom = 32.dp),
             verticalArrangement = Arrangement.spacedBy(24.dp)
         ) {
+            // Group 0: Aparência e Tema
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    text = "Aparência e Tema",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = MaterialTheme.colorScheme.primary
+                )
+
+                Surface(
+                    shape = MaterialTheme.shapes.medium,
+                    color = MaterialTheme.colorScheme.surfaceContainerLow,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(16.dp)
+                    ) {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text(
+                                text = "Tema do Android",
+                                style = MaterialTheme.typography.bodyLarge,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                AppThemeStyle.entries.forEach { style ->
+                                    val selected = themeConfig.style == style
+                                    Surface(
+                                        shape = MaterialTheme.shapes.small,
+                                        color = if (selected) {
+                                            MaterialTheme.colorScheme.secondaryContainer
+                                        } else {
+                                            MaterialTheme.colorScheme.surfaceContainerHigh
+                                        },
+                                        border = BorderStroke(
+                                            width = if (selected) 1.5.dp else 1.dp,
+                                            color = if (selected) {
+                                                MaterialTheme.colorScheme.primary
+                                            } else {
+                                                MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
+                                            }
+                                        ),
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .clip(MaterialTheme.shapes.small)
+                                            .clickable {
+                                                onUpdateThemeConfig(themeConfig.copy(style = style))
+                                            }
+                                    ) {
+                                        Column(
+                                            modifier = Modifier.padding(12.dp),
+                                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                                        ) {
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.SpaceBetween,
+                                                modifier = Modifier.fillMaxWidth()
+                                            ) {
+                                                Text(
+                                                    text = style.label,
+                                                    style = MaterialTheme.typography.titleSmall,
+                                                    color = if (selected) {
+                                                        MaterialTheme.colorScheme.onSecondaryContainer
+                                                    } else {
+                                                        MaterialTheme.colorScheme.onSurface
+                                                    },
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                    modifier = Modifier.weight(1f)
+                                                )
+                                                if (selected) {
+                                                    Icon(
+                                                        imageVector = Icons.Outlined.Check,
+                                                        contentDescription = null,
+                                                        tint = MaterialTheme.colorScheme.primary,
+                                                        modifier = Modifier.size(16.dp)
+                                                    )
+                                                }
+                                            }
+                                            Text(
+                                                text = style.subtitle,
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = if (selected) {
+                                                    MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.85f)
+                                                } else {
+                                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                                },
+                                                maxLines = 2,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
+
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text(
+                                text = "Modo de exibição",
+                                style = MaterialTheme.typography.bodyLarge,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                AppThemeMode.entries.forEach { mode ->
+                                    TaskCartFilterChip(
+                                        label = mode.label,
+                                        selected = themeConfig.mode == mode,
+                                        onClick = { onUpdateThemeConfig(themeConfig.copy(mode = mode)) }
+                                    )
+                                }
+                            }
+                        }
+
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
+
+                        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.Palette,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Text(
+                                    text = "Cor do tema",
+                                    style = MaterialTheme.typography.bodyLarge,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                            }
+
+                            val availableColors = AppThemeColor.entries.filter {
+                                it != AppThemeColor.DYNAMIC || Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
+                            }
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(12.dp)
+                            ) {
+                                availableColors.forEach { colorOption ->
+                                    val selected = themeConfig.color == colorOption
+                                    val swatchColor = if (colorOption == AppThemeColor.DYNAMIC) {
+                                        MaterialTheme.colorScheme.primary
+                                    } else {
+                                        Color(colorOption.previewHex)
+                                    }
+                                    Column(
+                                        horizontalAlignment = Alignment.CenterHorizontally,
+                                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                                        modifier = Modifier
+                                            .widthIn(min = 56.dp)
+                                            .clip(MaterialTheme.shapes.small)
+                                            .clickable {
+                                                onUpdateThemeConfig(themeConfig.copy(color = colorOption))
+                                            }
+                                            .padding(4.dp)
+                                            .semantics {
+                                                contentDescription = "Cor ${colorOption.label}"
+                                            }
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(36.dp)
+                                                .clip(CircleShape)
+                                                .background(swatchColor)
+                                                .then(
+                                                    if (selected) {
+                                                        Modifier.border(
+                                                            width = 2.5.dp,
+                                                            color = MaterialTheme.colorScheme.onSurface,
+                                                            shape = CircleShape
+                                                        )
+                                                    } else {
+                                                        Modifier
+                                                    }
+                                                ),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            when {
+                                                selected -> Icon(
+                                                    imageVector = Icons.Outlined.Check,
+                                                    contentDescription = null,
+                                                    tint = Color.White,
+                                                    modifier = Modifier.size(18.dp)
+                                                )
+                                                colorOption == AppThemeColor.DYNAMIC -> Icon(
+                                                    imageVector = Icons.Outlined.AutoAwesome,
+                                                    contentDescription = null,
+                                                    tint = Color.White,
+                                                    modifier = Modifier.size(16.dp)
+                                                )
+                                            }
+                                        }
+                                        Text(
+                                            text = colorOption.label,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = if (selected) {
+                                                MaterialTheme.colorScheme.primary
+                                            } else {
+                                                MaterialTheme.colorScheme.onSurfaceVariant
+                                            }
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             // Group 1: Localização e Alertas
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(
@@ -94,7 +387,7 @@ fun SettingsScreen(
                 )
 
                 Surface(
-                    shape = RoundedCornerShape(12.dp),
+                    shape = MaterialTheme.shapes.medium,
                     color = MaterialTheme.colorScheme.surfaceContainerLow,
                     border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f)),
                     modifier = Modifier.fillMaxWidth()
@@ -102,24 +395,75 @@ fun SettingsScreen(
                     Column {
                         SettingsSwitchRow(
                             title = "Geolocalização em segundo plano",
-                            subtitle = "Detectar proximidade de supermercados para avisar da lista de compras",
+                            subtitle = "Verificar supermercados próximos mesmo com o app fechado",
                             checked = settings.backgroundGeofenceEnabled,
                             onCheckedChange = { enabled ->
-                                if (enabled) {
-                                    locationPermissionLauncher.launch(
-                                        arrayOf(
-                                            Manifest.permission.ACCESS_COARSE_LOCATION,
-                                            Manifest.permission.ACCESS_FINE_LOCATION
-                                        )
-                                    )
+                                if (enabled && locationPermState != LocationPermissionState.BACKGROUND_GRANTED) {
+                                    startLocationPermissionFlow()
                                 }
                                 onUpdateSettings(settings.copy(backgroundGeofenceEnabled = enabled))
                             }
                         )
                         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
+
+                        val (permBadgeText, permBg, permFg) = when (locationPermState) {
+                            LocationPermissionState.BACKGROUND_GRANTED -> Triple(
+                                "Permitir o tempo todo",
+                                extraColors.successContainer,
+                                extraColors.onSuccessContainer
+                            )
+                            LocationPermissionState.FOREGROUND_ONLY -> Triple(
+                                "Apenas em uso · Ativar",
+                                extraColors.warningContainer,
+                                extraColors.onWarningContainer
+                            )
+                            LocationPermissionState.NONE -> Triple(
+                                "Desativada · Conceder",
+                                MaterialTheme.colorScheme.errorContainer,
+                                MaterialTheme.colorScheme.onErrorContainer
+                            )
+                        }
+
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable(onClick = startLocationPermissionFlow)
+                                .padding(16.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .padding(end = 12.dp),
+                                verticalArrangement = Arrangement.spacedBy(2.dp)
+                            ) {
+                                Text(
+                                    text = "Permissão de localização",
+                                    style = MaterialTheme.typography.bodyLarge,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                                Text(
+                                    text = if (locationPermState == LocationPermissionState.BACKGROUND_GRANTED) {
+                                        "Acesso permanente ativo para alertas automáticos"
+                                    } else {
+                                        "Necessária opção \"Permitir o tempo todo\" para checar em background"
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            StatusTagBadge(
+                                text = permBadgeText,
+                                containerColor = permBg,
+                                contentColor = permFg
+                            )
+                        }
+
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
                         SettingsSwitchRow(
-                            title = "Alertas de tarefas com timer",
-                            subtitle = "Notificar quando o prazo para concluir uma pendência estiver acabando",
+                            title = "Alertas de lembretes (Tarefas e Compras)",
+                            subtitle = "Notificar na data e hora definidas em tarefas e itens de compra",
                             checked = settings.taskTimerAlertsEnabled,
                             onCheckedChange = { enabled ->
                                 if (enabled && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -173,7 +517,7 @@ fun SettingsScreen(
                 )
 
                 Surface(
-                    shape = RoundedCornerShape(12.dp),
+                    shape = MaterialTheme.shapes.medium,
                     color = MaterialTheme.colorScheme.surfaceContainerLow,
                     border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f)),
                     modifier = Modifier.fillMaxWidth()
@@ -277,6 +621,43 @@ fun SettingsScreen(
         }
     }
 
+    if (showBackgroundLocationRationale) {
+        AlertDialog(
+            onDismissRequest = { showBackgroundLocationRationale = false },
+            title = { Text("Permissão de localização permanente") },
+            text = {
+                Text(
+                    "O TaskCart coleta a localização em segundo plano periodicamente para identificar supermercados próximos e lembrar você dos itens pendentes da lista de compras, mesmo quando o aplicativo está fechado ou não está em uso. Escolha \"Permitir o tempo todo\" na tela seguinte.",
+                    style = MaterialTheme.typography.bodyMedium
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showBackgroundLocationRationale = false
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                            backgroundLocationLauncher.launch(Manifest.permission.ACCESS_BACKGROUND_LOCATION)
+                        } else {
+                            LocationPermissionHelper.openAppLocationSettings(context)
+                        }
+                    }
+                ) {
+                    Text("Permitir o tempo todo")
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = {
+                        showBackgroundLocationRationale = false
+                        LocationPermissionHelper.openAppLocationSettings(context)
+                    }
+                ) {
+                    Text("Abrir ajustes")
+                }
+            }
+        )
+    }
+
     if (showRadiusDialog) {
         val options = listOf(100, 250, 500, 1000)
         AlertDialog(
@@ -286,7 +667,7 @@ fun SettingsScreen(
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     options.forEach { meters ->
                         Surface(
-                            shape = RoundedCornerShape(8.dp),
+                            shape = MaterialTheme.shapes.small,
                             color = if (meters == settings.supermarketRadiusMeters) {
                                 MaterialTheme.colorScheme.secondaryContainer
                             } else {

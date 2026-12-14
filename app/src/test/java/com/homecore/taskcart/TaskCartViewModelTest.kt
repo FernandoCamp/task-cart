@@ -16,6 +16,10 @@ import com.homecore.taskcart.data.remote.SyncDelta
 import com.homecore.taskcart.data.repository.TaskCartRepository
 import com.homecore.taskcart.notifications.ReminderScheduler
 import com.homecore.taskcart.ui.TaskCartViewModel
+import com.homecore.taskcart.ui.theme.AppThemeColor
+import com.homecore.taskcart.ui.theme.AppThemeMode
+import com.homecore.taskcart.ui.theme.AppThemeStyle
+import com.homecore.taskcart.ui.theme.ThemeConfig
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
@@ -123,7 +127,7 @@ class TaskCartViewModelTest {
     }
 
     @Test
-    fun createToggleDeleteItem_andScheduleTimer() = runTest(testDispatcher) {
+    fun createToggleDeleteItem_andScheduleDateTimeReminderForTasksAndShopping() = runTest(testDispatcher) {
         val repo = InMemoryFakeRepository(listOf(fernando, cristhinne))
         val scheduler = FakeScheduler()
         val vm = TaskCartViewModel(
@@ -136,7 +140,8 @@ class TaskCartViewModelTest {
         vm.login("http://192.168.0.56:8090", "fernando.campanate@hotmail.com", "secret123")
         advanceUntilIdle()
 
-        var createdOk = false
+        val futureIso = java.time.Instant.now().plusSeconds(3600).toString()
+        var createdTaskOk = false
         vm.createItem(
             kind = ItemKind.TASK,
             title = "Ligar para o pet shop",
@@ -144,14 +149,35 @@ class TaskCartViewModelTest {
             notes = "Agendar tosa",
             urgent = true,
             alertAtSupermarket = false,
-            reminderTime = "15 min",
-            timerMinutes = 15,
+            reminderTime = "20/12/2026 14:30",
+            reminderAt = futureIso,
+            timerMinutes = null,
             assignedToUserId = cristhinne.id,
-            onSuccess = { createdOk = true }
+            onSuccess = { createdTaskOk = true }
         )
         advanceUntilIdle()
-        assertTrue(createdOk)
-        assertEquals(1, scheduler.scheduledIds.size)
+        assertTrue(createdTaskOk)
+        assertEquals(1, scheduler.scheduledItems.size)
+        assertEquals(ItemKind.TASK, scheduler.scheduledItems.first().second)
+
+        var createdShopOk = false
+        vm.createItem(
+            kind = ItemKind.SHOPPING,
+            title = "Pão artesanal",
+            quantityOrSubtitle = "2 un",
+            notes = "",
+            urgent = false,
+            alertAtSupermarket = true,
+            reminderTime = "20/12/2026 18:00",
+            reminderAt = futureIso,
+            timerMinutes = null,
+            assignedToUserId = fernando.id,
+            onSuccess = { createdShopOk = true }
+        )
+        advanceUntilIdle()
+        assertTrue(createdShopOk)
+        assertEquals(2, scheduler.scheduledItems.size)
+        assertEquals(ItemKind.SHOPPING, scheduler.scheduledItems.last().second)
 
         val createdItem = vm.uiState.value.items.first { it.title == "Ligar para o pet shop" }
         vm.toggleItem(createdItem)
@@ -167,11 +193,42 @@ class TaskCartViewModelTest {
     }
 
     @Test
-    fun reimbursementCreation_rejectsEmptyReceiptAndUpdatesSettings() = runTest(testDispatcher) {
+    fun updateThemeConfig_persistsAndSurvivesLogout() = runTest(testDispatcher) {
         val repo = InMemoryFakeRepository(listOf(fernando, cristhinne))
+        val scheduler = FakeScheduler()
         val vm = TaskCartViewModel(
             repository = repo,
-            reminderScheduler = null,
+            reminderScheduler = scheduler,
+            enablePolling = false,
+            autoRestoreSession = false
+        )
+
+        vm.login("http://192.168.0.56:8090", "fernando.campanate@hotmail.com", "secret123")
+        advanceUntilIdle()
+
+        val customTheme = ThemeConfig(
+            style = AppThemeStyle.HEARTH,
+            color = AppThemeColor.TERRACOTTA,
+            mode = AppThemeMode.LIGHT
+        )
+        vm.updateThemeConfig(customTheme)
+        advanceUntilIdle()
+        assertEquals(customTheme, vm.uiState.value.themeConfig)
+        assertEquals(customTheme, repo.getStoredSession().themeConfig)
+
+        vm.logout()
+        advanceUntilIdle()
+        assertFalse(vm.uiState.value.isAuthenticated)
+        assertEquals(customTheme, vm.uiState.value.themeConfig)
+    }
+
+    @Test
+    fun reimbursementCreation_rejectsEmptyReceiptAndUpdatesSettings() = runTest(testDispatcher) {
+        val repo = InMemoryFakeRepository(listOf(fernando, cristhinne))
+        val scheduler = FakeScheduler()
+        val vm = TaskCartViewModel(
+            repository = repo,
+            reminderScheduler = scheduler,
             enablePolling = false,
             autoRestoreSession = false
         )
@@ -217,6 +274,7 @@ class TaskCartViewModelTest {
         advanceUntilIdle()
         assertEquals(500, vm.uiState.value.settings.supermarketRadiusMeters)
         assertFalse(vm.uiState.value.settings.backgroundGeofenceEnabled)
+        assertEquals(false to 500, scheduler.lastLocationSync)
     }
 
     @Test
@@ -259,15 +317,25 @@ class TaskCartViewModelTest {
     }
 
     private class FakeScheduler : ReminderScheduler {
-        val scheduledIds = mutableListOf<Long>()
+        val scheduledItems = mutableListOf<Pair<Long, ItemKind>>()
         val cancelledIds = mutableListOf<Long>()
-        override fun scheduleTaskTimer(itemId: Long, title: String, subtitle: String, delayMinutes: Int) {
-            scheduledIds.add(itemId)
+        var lastLocationSync: Pair<Boolean, Int>? = null
+        override fun scheduleItemReminder(
+            itemId: Long,
+            kind: ItemKind,
+            title: String,
+            subtitle: String,
+            triggerAtMillis: Long
+        ) {
+            scheduledItems.add(itemId to kind)
         }
-        override fun cancelTaskTimer(itemId: Long) {
+        override fun cancelItemReminder(itemId: Long) {
             cancelledIds.add(itemId)
         }
         override fun syncDailySummary(enabled: Boolean, pendingCount: Int) = Unit
+        override fun syncBackgroundLocation(enabled: Boolean, radiusMeters: Int) {
+            lastLocationSync = enabled to radiusMeters
+        }
     }
 
     private class InMemoryFakeRepository(
@@ -310,6 +378,7 @@ class TaskCartViewModelTest {
             )
         )
         private var settings = TaskCartSettings()
+        private var themeConfig = ThemeConfig()
         private var nextId = 200L
         private var pendingSso: PkceSession? = null
 
@@ -318,11 +387,11 @@ class TaskCartViewModelTest {
         var lastCapturedSince: String? = null
 
         override val sessionFlow: Flow<StoredSession> = MutableStateFlow(
-            StoredSession(SessionPreferences.DEFAULT_EXTERNAL_URL, null, null, settings)
+            StoredSession(SessionPreferences.DEFAULT_EXTERNAL_URL, null, null, settings, themeConfig)
         )
 
         override suspend fun getStoredSession(): StoredSession =
-            StoredSession(SessionPreferences.DEFAULT_EXTERNAL_URL, null, null, settings)
+            StoredSession(SessionPreferences.DEFAULT_EXTERNAL_URL, null, null, settings, themeConfig)
 
         override suspend fun login(serverUrl: String, email: String, password: String): Pair<String, TaskCartUser> =
             "fake-jwt-token" to seededUsers.first()
@@ -372,6 +441,7 @@ class TaskCartViewModelTest {
                 urgent = request.urgent,
                 alertAtSupermarket = request.alertAtSupermarket,
                 reminderTime = request.reminderTime,
+                reminderAt = request.reminderAt,
                 timerMinutes = request.timerMinutes,
                 createdByUserId = seededUsers.first().id,
                 assignedToUserId = request.assignedToUserId,
@@ -461,6 +531,10 @@ class TaskCartViewModelTest {
         ): TaskCartSettings {
             this.settings = settings
             return settings
+        }
+
+        override suspend fun updateThemeConfig(config: ThemeConfig) {
+            this.themeConfig = config
         }
 
         override fun receiptImageUrl(serverUrl: String, id: Long): String =

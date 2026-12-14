@@ -1,7 +1,9 @@
 package com.homecore.taskcart.ui
 
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DrawerValue
@@ -137,7 +139,13 @@ private fun AuthenticatedTaskCartNav(
     ) {
         Scaffold(
             containerColor = MaterialTheme.colorScheme.surface,
-            snackbarHost = { SnackbarHost(hostState = snackbarHostState) }
+            contentWindowInsets = WindowInsets(0, 0, 0, 0),
+            snackbarHost = {
+                SnackbarHost(
+                    hostState = snackbarHostState,
+                    modifier = Modifier.navigationBarsPadding()
+                )
+            }
         ) { outerPadding ->
             NavHost(
                 navController = navController,
@@ -197,6 +205,7 @@ private fun AuthenticatedTaskCartNav(
                         uiState = uiState,
                         onOpenDrawer = openDrawer,
                         onUpdateSettings = viewModel::updateSettings,
+                        onUpdateThemeConfig = viewModel::updateThemeConfig,
                         onUpdateServerUrl = viewModel::updateServerUrl,
                         onLogout = viewModel::logout
                     )
@@ -212,7 +221,7 @@ private fun AuthenticatedTaskCartNav(
                         initialType = initialType,
                         uiState = uiState,
                         onBack = { navController.popBackStack() },
-                        onSaveItem = { kind, title, qty, notes, urgent, alertGeo, reminder, timerMin, assigneeId ->
+                        onSaveItem = { kind, title, qty, notes, urgent, alertGeo, reminder, reminderAt, timerMin, assigneeId ->
                             viewModel.createItem(
                                 kind = kind,
                                 title = title,
@@ -221,6 +230,7 @@ private fun AuthenticatedTaskCartNav(
                                 urgent = urgent,
                                 alertAtSupermarket = alertGeo,
                                 reminderTime = reminder,
+                                reminderAt = reminderAt,
                                 timerMinutes = timerMin,
                                 assignedToUserId = assigneeId,
                                 onSuccess = { navController.popBackStack() }
@@ -253,7 +263,7 @@ private fun AuthenticatedTaskCartNav(
                             item = item,
                             uiState = uiState,
                             onBack = { navController.popBackStack() },
-                            onSave = { id, title, qty, notes, urgent, alertGeo, reminder, timerMin, assigneeId ->
+                            onSave = { id, title, qty, notes, urgent, alertGeo, reminder, reminderAt, timerMin, assigneeId ->
                                 viewModel.updateItem(
                                     id = id,
                                     title = title,
@@ -262,6 +272,7 @@ private fun AuthenticatedTaskCartNav(
                                     urgent = urgent,
                                     alertAtSupermarket = alertGeo,
                                     reminderTime = reminder,
+                                    reminderAt = reminderAt,
                                     timerMinutes = timerMin,
                                     assignedToUserId = assigneeId,
                                     onSuccess = { navController.popBackStack() }

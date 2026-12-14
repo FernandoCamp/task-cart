@@ -12,6 +12,10 @@ import androidx.datastore.preferences.preferencesDataStore
 import com.homecore.taskcart.data.model.TaskCartSettings
 import com.homecore.taskcart.data.model.TaskCartUser
 import com.homecore.taskcart.data.remote.PkceSession
+import com.homecore.taskcart.ui.theme.AppThemeColor
+import com.homecore.taskcart.ui.theme.AppThemeMode
+import com.homecore.taskcart.ui.theme.AppThemeStyle
+import com.homecore.taskcart.ui.theme.ThemeConfig
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
@@ -22,7 +26,8 @@ data class StoredSession(
     val serverUrl: String,
     val token: String?,
     val user: TaskCartUser?,
-    val settings: TaskCartSettings
+    val settings: TaskCartSettings,
+    val themeConfig: ThemeConfig = ThemeConfig()
 )
 
 class SessionPreferences(private val context: Context) {
@@ -47,6 +52,11 @@ class SessionPreferences(private val context: Context) {
         private val KEY_SSO_VERIFIER = stringPreferencesKey("sso_verifier")
         private val KEY_SSO_CHALLENGE = stringPreferencesKey("sso_challenge")
         private val KEY_SSO_SERVER_URL = stringPreferencesKey("sso_server_url")
+        private val KEY_THEME_STYLE = stringPreferencesKey("theme_style")
+        private val KEY_THEME_COLOR = stringPreferencesKey("theme_color")
+        private val KEY_THEME_MODE = stringPreferencesKey("theme_mode")
+        private val KEY_LAST_GEO_ALERT_MS = longPreferencesKey("last_geo_alert_ms")
+        private val KEY_LAST_GEO_MARKET = stringPreferencesKey("last_geo_market")
     }
 
     val sessionFlow: Flow<StoredSession> = context.dataStore.data.map { prefs ->
@@ -77,11 +87,18 @@ class SessionPreferences(private val context: Context) {
             dailyPushEnabled = prefs[KEY_DAILY_PUSH] ?: true
         )
 
+        val themeConfig = ThemeConfig(
+            style = AppThemeStyle.fromKey(prefs[KEY_THEME_STYLE]),
+            color = AppThemeColor.fromKey(prefs[KEY_THEME_COLOR]),
+            mode = AppThemeMode.fromKey(prefs[KEY_THEME_MODE])
+        )
+
         StoredSession(
             serverUrl = serverUrl,
             token = token,
             user = user,
-            settings = settings
+            settings = settings,
+            themeConfig = themeConfig
         )
     }
 
@@ -113,6 +130,28 @@ class SessionPreferences(private val context: Context) {
             prefs[KEY_TIMERS] = settings.taskTimerAlertsEnabled
             prefs[KEY_RADIUS] = settings.supermarketRadiusMeters
             prefs[KEY_DAILY_PUSH] = settings.dailyPushEnabled
+        }
+    }
+
+    suspend fun saveThemeConfig(config: ThemeConfig) {
+        context.dataStore.edit { prefs ->
+            prefs[KEY_THEME_STYLE] = config.style.key
+            prefs[KEY_THEME_COLOR] = config.color.key
+            prefs[KEY_THEME_MODE] = config.mode.key
+        }
+    }
+
+    suspend fun getLastGeofenceAlert(): Pair<Long, String> {
+        val prefs = context.dataStore.data.first()
+        val ts = prefs[KEY_LAST_GEO_ALERT_MS] ?: 0L
+        val market = prefs[KEY_LAST_GEO_MARKET] ?: ""
+        return ts to market
+    }
+
+    suspend fun saveLastGeofenceAlert(timestampMillis: Long, supermarketName: String) {
+        context.dataStore.edit { prefs ->
+            prefs[KEY_LAST_GEO_ALERT_MS] = timestampMillis
+            prefs[KEY_LAST_GEO_MARKET] = supermarketName
         }
     }
 

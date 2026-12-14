@@ -1,5 +1,12 @@
 package com.homecore.taskcart.ui.components
 
+import android.Manifest
+import android.app.DatePickerDialog
+import android.app.TimePickerDialog
+import android.content.pm.PackageManager
+import android.os.Build
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -16,24 +23,36 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.ReceiptLong
+import androidx.compose.material.icons.outlined.CalendarMonth
 import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.CheckCircle
-import androidx.compose.material.icons.automirrored.outlined.ReceiptLong
+import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.ShoppingCart
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
 import com.homecore.taskcart.data.model.RecordType
 import com.homecore.taskcart.data.model.TaskCartUser
+import com.homecore.taskcart.data.model.computeReminderDelayMillis
+import com.homecore.taskcart.data.model.formatReminderDateTimePtBr
+import com.homecore.taskcart.data.model.parseIsoInstant
+import java.time.ZoneId
+import java.time.ZonedDateTime
 
 @Composable
 fun SectionHeaderWithBadge(
@@ -378,6 +397,161 @@ fun AssigneeSelector(
             text = helperText,
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+    }
+}
+
+@Composable
+fun ReminderDateTimeField(
+    reminderAtIso: String?,
+    legacyLabel: String?,
+    onSelectReminder: (isoTimestamp: String, displayLabel: String) -> Unit,
+    onClearReminder: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val context = LocalContext.current
+    val isDarkSurface = MaterialTheme.colorScheme.surface.luminance() < 0.5f
+    val dialogTheme = if (isDarkSurface) {
+        android.R.style.Theme_DeviceDefault_Dialog_Alert
+    } else {
+        android.R.style.Theme_DeviceDefault_Light_Dialog_Alert
+    }
+
+    val notificationLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { }
+
+    val formattedFromIso = formatReminderDateTimePtBr(reminderAtIso)
+    val displayText = formattedFromIso ?: legacyLabel.orEmpty()
+    val hasReminder = displayText.isNotBlank()
+    val isInPast = reminderAtIso != null && computeReminderDelayMillis(reminderAtIso) == null
+
+    val openPickers: () -> Unit = {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) != PackageManager.PERMISSION_GRANTED
+        ) {
+            notificationLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+
+        val zone = ZoneId.systemDefault()
+        val initialZdt = parseIsoInstant(reminderAtIso)
+            ?.atZone(zone)
+            ?: ZonedDateTime.now(zone).plusHours(1).withSecond(0).withNano(0)
+
+        val dateDialog = DatePickerDialog(
+            context,
+            dialogTheme,
+            { _, year, month, dayOfMonth ->
+                TimePickerDialog(
+                    context,
+                    dialogTheme,
+                    { _, hourOfDay, minute ->
+                        val pickedZdt = ZonedDateTime.of(
+                            year,
+                            month + 1,
+                            dayOfMonth,
+                            hourOfDay,
+                            minute,
+                            0,
+                            0,
+                            zone
+                        )
+                        val iso = pickedZdt.toInstant().toString()
+                        val formatted = formatReminderDateTimePtBr(iso, zone) ?: ""
+                        onSelectReminder(iso, formatted)
+                    },
+                    initialZdt.hour,
+                    initialZdt.minute,
+                    true
+                ).show()
+            },
+            initialZdt.year,
+            initialZdt.monthValue - 1,
+            initialZdt.dayOfMonth
+        )
+        dateDialog.datePicker.minDate = System.currentTimeMillis() - 60_000L
+        dateDialog.show()
+    }
+
+    Column(
+        modifier = modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        Text(
+            text = "Lembrete (data e hora)",
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        Surface(
+            shape = MaterialTheme.shapes.medium,
+            color = MaterialTheme.colorScheme.surfaceContainerHighest,
+            border = BorderStroke(
+                width = 1.dp,
+                color = if (hasReminder) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline
+            ),
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(MaterialTheme.shapes.medium)
+                .clickable(onClick = openPickers)
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(
+                    modifier = Modifier.weight(1f),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.CalendarMonth,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary
+                    )
+                    Text(
+                        text = if (hasReminder) displayText else "Sem data e hora (opcional)",
+                        style = MaterialTheme.typography.bodyLarge,
+                        color = if (hasReminder) {
+                            MaterialTheme.colorScheme.onSurface
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        }
+                    )
+                }
+                if (hasReminder) {
+                    IconButton(
+                        onClick = onClearReminder,
+                        modifier = Modifier.size(32.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.Close,
+                            contentDescription = "Limpar lembrete",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                } else {
+                    TextButton(onClick = openPickers) {
+                        Text("Definir")
+                    }
+                }
+            }
+        }
+        Text(
+            text = when {
+                isInPast -> "Horário selecionado já passou — escolha uma data futura"
+                formattedFromIso != null -> "Notificação agendada para $formattedFromIso"
+                hasReminder -> "Lembrete atual: $displayText (toque para definir data/hora)"
+                else -> "Toque para selecionar data e hora (HH:mm) da notificação"
+            },
+            style = MaterialTheme.typography.bodySmall,
+            color = if (isInPast) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant
         )
     }
 }

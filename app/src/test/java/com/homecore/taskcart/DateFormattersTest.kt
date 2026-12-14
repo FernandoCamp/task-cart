@@ -1,9 +1,12 @@
 package com.homecore.taskcart
 
+import com.homecore.taskcart.data.model.computeReminderDelayMillis
 import com.homecore.taskcart.data.model.formatRelativeDatePtBr
+import com.homecore.taskcart.data.model.formatReminderDateTimePtBr
 import com.homecore.taskcart.data.model.isWithinLastDays
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.time.Instant
@@ -32,5 +35,19 @@ class DateFormattersTest {
 
         assertTrue(isWithinLastDays(twoDaysAgo, days = 3L, nowMillis = nowMillis))
         assertFalse(isWithinLastDays(fiveDaysAgo, days = 3L, nowMillis = nowMillis))
+    }
+
+    @Test
+    fun formatReminderDateTimePtBr_andDelayCalculation() {
+        val formatted = formatReminderDateTimePtBr("2026-12-20T14:35:00Z", ZoneOffset.UTC)
+        assertEquals("20/12/2026 14:35", formatted)
+        assertNull(formatReminderDateTimePtBr("invalid"))
+        assertNull(formatReminderDateTimePtBr(null))
+
+        val nowMs = Instant.parse("2026-12-14T10:00:00Z").toEpochMilli()
+        val futureDelay = computeReminderDelayMillis("2026-12-14T10:15:00Z", nowMs)
+        assertEquals(15 * 60_000L, futureDelay)
+        assertNull(computeReminderDelayMillis("2026-12-14T09:59:00Z", nowMs))
+        assertNull(computeReminderDelayMillis(null, nowMs))
     }
 }

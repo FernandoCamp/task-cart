@@ -17,10 +17,12 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
@@ -33,9 +35,7 @@ import androidx.compose.material.icons.outlined.AddAPhoto
 import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.PhotoCamera
 import androidx.compose.material.icons.outlined.PhotoLibrary
-import androidx.compose.material.icons.outlined.Schedule
 import androidx.compose.material.icons.outlined.Storefront
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -50,7 +50,6 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -75,6 +74,7 @@ import com.homecore.taskcart.data.model.RecordType
 import com.homecore.taskcart.ui.TaskCartUiState
 import com.homecore.taskcart.ui.components.AssigneeSelector
 import com.homecore.taskcart.ui.components.RecordTypeSelector
+import com.homecore.taskcart.ui.components.ReminderDateTimeField
 import com.homecore.taskcart.ui.components.StatusTagBadge
 import com.homecore.taskcart.ui.components.TaskCartContextualTopBar
 import com.homecore.taskcart.ui.theme.TaskCartTheme
@@ -101,6 +101,7 @@ fun AddRecordScreen(
         urgent: Boolean,
         alertAtSupermarket: Boolean,
         reminderTime: String?,
+        reminderAt: String?,
         timerMinutes: Int?,
         assignedToUserId: Long?
     ) -> Unit,
@@ -116,8 +117,8 @@ fun AddRecordScreen(
     var recordType by rememberSaveable(initialType) { mutableStateOf(initialType) }
     var title by rememberSaveable { mutableStateOf("") }
     var quantityOrDetail by rememberSaveable { mutableStateOf("") }
-    var alarmText by rememberSaveable { mutableStateOf("") }
-    var timerMinutes by rememberSaveable { mutableStateOf<Int?>(null) }
+    var reminderLabel by rememberSaveable { mutableStateOf("") }
+    var reminderAtIso by rememberSaveable { mutableStateOf<String?>(null) }
     var alertAtSupermarket by rememberSaveable { mutableStateOf(true) }
     var isUrgent by rememberSaveable { mutableStateOf(false) }
     var assignedUserId by rememberSaveable { mutableStateOf<Long?>(null) }
@@ -126,7 +127,6 @@ fun AddRecordScreen(
     }
     var description by rememberSaveable { mutableStateOf("") }
     var notes by rememberSaveable { mutableStateOf("") }
-    var showTimerDialog by remember { mutableStateOf(false) }
     var photoValidationError by remember { mutableStateOf<String?>(null) }
     var attachedReceipt by remember { mutableStateOf<AttachedReceipt?>(null) }
 
@@ -188,6 +188,7 @@ fun AddRecordScreen(
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.surface,
+        contentWindowInsets = WindowInsets.navigationBars,
         topBar = {
             TaskCartContextualTopBar(
                 title = topTitle,
@@ -520,7 +521,7 @@ fun AddRecordScreen(
                     }
 
                     Surface(
-                        shape = RoundedCornerShape(12.dp),
+                        shape = MaterialTheme.shapes.medium,
                         color = MaterialTheme.colorScheme.surfaceContainerLow,
                         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f)),
                         modifier = Modifier.fillMaxWidth()
@@ -566,49 +567,35 @@ fun AddRecordScreen(
                             )
                         }
                     }
+
+                    ReminderDateTimeField(
+                        reminderAtIso = reminderAtIso,
+                        legacyLabel = reminderLabel.takeIf { it.isNotBlank() },
+                        onSelectReminder = { iso, label ->
+                            reminderAtIso = iso
+                            reminderLabel = label
+                        },
+                        onClearReminder = {
+                            reminderAtIso = null
+                            reminderLabel = ""
+                        }
+                    )
                 } else {
-                    // Task alarm & urgent switch
-                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Text(
-                            text = "Alarme (opcional)",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        OutlinedTextField(
-                            value = alarmText,
-                            onValueChange = { alarmText = it },
-                            placeholder = { Text("Sem lembrete (opcional)") },
-                            leadingIcon = {
-                                IconButton(onClick = { showTimerDialog = true }) {
-                                    Icon(
-                                        imageVector = Icons.Outlined.Schedule,
-                                        contentDescription = "Selecionar timer",
-                                        tint = MaterialTheme.colorScheme.primary
-                                    )
-                                }
-                            },
-                            trailingIcon = {
-                                TextButton(onClick = { showTimerDialog = true }) {
-                                    Text("Timer")
-                                }
-                            },
-                            singleLine = true,
-                            colors = fieldColors,
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                        Text(
-                            text = if (timerMinutes != null && timerMinutes!! > 0) {
-                                "Notificação por timer em $timerMinutes min"
-                            } else {
-                                "Sem lembrete definido por padrão"
-                            },
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
+                    ReminderDateTimeField(
+                        reminderAtIso = reminderAtIso,
+                        legacyLabel = reminderLabel.takeIf { it.isNotBlank() },
+                        onSelectReminder = { iso, label ->
+                            reminderAtIso = iso
+                            reminderLabel = label
+                        },
+                        onClearReminder = {
+                            reminderAtIso = null
+                            reminderLabel = ""
+                        }
+                    )
 
                     Surface(
-                        shape = RoundedCornerShape(12.dp),
+                        shape = MaterialTheme.shapes.medium,
                         color = MaterialTheme.colorScheme.surfaceContainerLow,
                         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f)),
                         modifier = Modifier.fillMaxWidth()
@@ -736,7 +723,8 @@ fun AddRecordScreen(
                                 notes,
                                 false,
                                 alertAtSupermarket,
-                                null,
+                                reminderLabel.ifBlank { null },
+                                reminderAtIso,
                                 null,
                                 assignedUserId
                             )
@@ -747,8 +735,9 @@ fun AddRecordScreen(
                                 notes,
                                 isUrgent,
                                 false,
-                                alarmText.ifBlank { null },
-                                timerMinutes,
+                                reminderLabel.ifBlank { null },
+                                reminderAtIso,
+                                null,
                                 assignedUserId
                             )
                             RecordType.REIMBURSEMENT -> {
@@ -798,58 +787,6 @@ fun AddRecordScreen(
                 }
             }
         }
-    }
-
-    if (showTimerDialog) {
-        val presets = listOf(
-            "15 min" to 15,
-            "30 min" to 30,
-            "1 hora" to 60,
-            "Hoje, 15:00" to 120
-        )
-        AlertDialog(
-            onDismissRequest = { showTimerDialog = false },
-            title = { Text("Definir alarme / timer") },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    presets.forEach { (label, mins) ->
-                        Surface(
-                            shape = RoundedCornerShape(8.dp),
-                            color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable {
-                                    alarmText = label
-                                    timerMinutes = mins
-                                    showTimerDialog = false
-                                }
-                        ) {
-                            Text(
-                                text = label,
-                                style = MaterialTheme.typography.bodyMedium,
-                                modifier = Modifier.padding(12.dp)
-                            )
-                        }
-                    }
-                }
-            },
-            confirmButton = {
-                TextButton(onClick = { showTimerDialog = false }) {
-                    Text("Fechar")
-                }
-            },
-            dismissButton = {
-                TextButton(
-                    onClick = {
-                        alarmText = ""
-                        timerMinutes = null
-                        showTimerDialog = false
-                    }
-                ) {
-                    Text("Limpar")
-                }
-            }
-        )
     }
 }
 

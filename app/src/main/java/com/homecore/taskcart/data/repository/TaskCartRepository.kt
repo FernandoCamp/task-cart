@@ -14,6 +14,7 @@ import com.homecore.taskcart.data.model.UpdateItemRequest
 import com.homecore.taskcart.data.remote.PkceSession
 import com.homecore.taskcart.data.remote.SyncDelta
 import com.homecore.taskcart.data.remote.TaskCartApiClient
+import com.homecore.taskcart.ui.theme.ThemeConfig
 import kotlinx.coroutines.flow.Flow
 
 data class RestoredAuth(
@@ -67,6 +68,7 @@ interface TaskCartRepository {
     suspend fun deleteReimbursement(serverUrl: String, token: String, id: Long)
     suspend fun fetchSettings(serverUrl: String, token: String): TaskCartSettings
     suspend fun updateSettings(serverUrl: String, token: String, settings: TaskCartSettings): TaskCartSettings
+    suspend fun updateThemeConfig(config: ThemeConfig)
     fun receiptImageUrl(serverUrl: String, id: Long): String
 }
 
@@ -188,6 +190,10 @@ class NetworkTaskCartRepository(
         val updated = api.updateSettings(serverUrl, token, settings)
         prefs.saveSettings(updated)
         return updated
+    }
+
+    override suspend fun updateThemeConfig(config: ThemeConfig) {
+        prefs.saveThemeConfig(config)
     }
 
     override fun receiptImageUrl(serverUrl: String, id: Long): String = api.receiptImageUrl(serverUrl, id)

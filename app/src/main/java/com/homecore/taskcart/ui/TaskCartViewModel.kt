@@ -13,12 +13,15 @@ import com.homecore.taskcart.data.model.TaskCartReimbursement
 import com.homecore.taskcart.data.model.TaskCartSettings
 import com.homecore.taskcart.data.model.TaskCartUser
 import com.homecore.taskcart.data.model.UpdateItemRequest
+import com.homecore.taskcart.data.model.computeReminderDelayMillis
+import com.homecore.taskcart.data.model.parseIsoInstant
 import com.homecore.taskcart.data.remote.PkceAuth
 import com.homecore.taskcart.data.remote.SyncDelta
 import com.homecore.taskcart.data.remote.TASKCART_CALLBACK_URI
 import com.homecore.taskcart.data.remote.UnauthorizedException
 import com.homecore.taskcart.data.repository.TaskCartRepository
 import com.homecore.taskcart.notifications.ReminderScheduler
+import com.homecore.taskcart.ui.theme.ThemeConfig
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -38,6 +41,7 @@ data class TaskCartUiState(
     val items: List<TaskCartItem> = emptyList(),
     val reimbursements: List<TaskCartReimbursement> = emptyList(),
     val settings: TaskCartSettings = TaskCartSettings(),
+    val themeConfig: ThemeConfig = ThemeConfig(),
     val isLoading: Boolean = false,
     val isSaving: Boolean = false,
     val isSyncing: Boolean = false,
@@ -98,7 +102,8 @@ class TaskCartViewModel(
                         isCheckingSession = false,
                         isAuthenticated = false,
                         serverUrl = snapshot.serverUrl,
-                        settings = snapshot.settings
+                        settings = snapshot.settings,
+                        themeConfig = snapshot.themeConfig
                     )
                 }
                 if (autoRedirectSso && !autoRedirectSuppressed && pendingSso == null && handlingCallbackUri == null) {
@@ -114,7 +119,8 @@ class TaskCartViewModel(
                     serverUrl = snapshot.serverUrl,
                     authToken = token,
                     currentUser = user,
-                    settings = snapshot.settings
+                    settings = snapshot.settings,
+                    themeConfig = snapshot.themeConfig
                 )
             }
             refreshAll(showLoader = true)
@@ -276,9 +282,17 @@ class TaskCartViewModel(
                 TaskCartUiState(
                     isCheckingSession = false,
                     isAuthenticated = false,
-                    serverUrl = state.serverUrl
+                    serverUrl = state.serverUrl,
+                    themeConfig = state.themeConfig
                 )
             }
+        }
+    }
+
+    fun updateThemeConfig(config: ThemeConfig) {
+        _uiState.update { it.copy(themeConfig = config) }
+        viewModelScope.launch {
+            repository.updateThemeConfig(config)
         }
     }
 
@@ -341,6 +355,7 @@ class TaskCartViewModel(
                     )
                 }
                 syncNotificationSchedules()
+                syncAllItemReminders(loadedItems)
             } catch (e: UnauthorizedException) {
                 handleUnauthorized(e.message)
             } catch (e: Exception) {
@@ -381,12 +396,16 @@ class TaskCartViewModel(
                 }
             }
 
+            val sortedMerged = sortItems(mergedItems)
             _uiState.update {
                 it.copy(
                     users = users,
-                    items = sortItems(mergedItems),
+                    items = sortedMerged,
                     reimbursements = sortReimbursements(mergedReimb)
                 )
+            }
+            if (itemsDelta is SyncDelta.Updates) {
+                syncAllItemReminders(itemsDelta.data)
             }
         } catch (e: UnauthorizedException) {
             handleUnauthorized(e.message)
@@ -403,6 +422,7 @@ class TaskCartViewModel(
         urgent: Boolean,
         alertAtSupermarket: Boolean,
         reminderTime: String?,
+        reminderAt: String? = null,
         timerMinutes: Int?,
         assignedToUserId: Long?,
         onSuccess: () -> Unit
@@ -429,6 +449,7 @@ class TaskCartViewModel(
                         urgent = urgent,
                         alertAtSupermarket = alertAtSupermarket,
                         reminderTime = reminderTime?.trim()?.takeIf { it.isNotBlank() },
+                        reminderAt = reminderAt?.trim()?.takeIf { it.isNotBlank() },
                         timerMinutes = timerMinutes?.takeIf { it > 0 },
                         assignedToUserId = assignedToUserId
                     )
@@ -441,18 +462,7 @@ class TaskCartViewModel(
                         snackbarMessage = if (kind == ItemKind.SHOPPING) "Item adicionado" else "Tarefa adicionada"
                     )
                 }
-                if (created.kind == ItemKind.TASK &&
-                    created.timerMinutes != null &&
-                    created.timerMinutes > 0 &&
-                    _uiState.value.settings.taskTimerAlertsEnabled
-                ) {
-                    reminderScheduler?.scheduleTaskTimer(
-                        created.id,
-                        created.title,
-                        created.quantityOrSubtitle.ifBlank { created.notes },
-                        created.timerMinutes
-                    )
-                }
+                syncItemReminder(created)
                 syncNotificationSchedules()
                 onSuccess()
             }.onFailure { err ->
@@ -475,6 +485,7 @@ class TaskCartViewModel(
         urgent: Boolean,
         alertAtSupermarket: Boolean,
         reminderTime: String?,
+        reminderAt: String? = null,
         timerMinutes: Int?,
         assignedToUserId: Long?,
         onSuccess: () -> Unit
@@ -501,6 +512,7 @@ class TaskCartViewModel(
                         urgent = urgent,
                         alertAtSupermarket = alertAtSupermarket,
                         reminderTime = reminderTime?.trim()?.takeIf { it.isNotBlank() },
+                        reminderAt = reminderAt?.trim()?.takeIf { it.isNotBlank() },
                         timerMinutes = timerMinutes?.takeIf { it > 0 },
                         assignedToUserId = assignedToUserId
                     )
@@ -513,19 +525,7 @@ class TaskCartViewModel(
                         snackbarMessage = "Item atualizado"
                     )
                 }
-                if (updated.kind == ItemKind.TASK &&
-                    !updated.completed &&
-                    updated.timerMinutes != null &&
-                    updated.timerMinutes > 0 &&
-                    _uiState.value.settings.taskTimerAlertsEnabled
-                ) {
-                    reminderScheduler?.scheduleTaskTimer(
-                        updated.id,
-                        updated.title,
-                        updated.quantityOrSubtitle.ifBlank { updated.notes },
-                        updated.timerMinutes
-                    )
-                }
+                syncItemReminder(updated)
                 onSuccess()
             }.onFailure { err ->
                 if (err is UnauthorizedException) {
@@ -549,9 +549,7 @@ class TaskCartViewModel(
                 _uiState.update {
                     it.copy(items = sortItems(mergeById(it.items, listOf(updated)) { entry -> entry.id }))
                 }
-                if (updated.completed) {
-                    reminderScheduler?.cancelTaskTimer(updated.id)
-                }
+                syncItemReminder(updated)
                 syncNotificationSchedules()
             }.onFailure { err ->
                 if (err is UnauthorizedException) {
@@ -571,7 +569,7 @@ class TaskCartViewModel(
             runCatching {
                 repository.deleteItem(state.serverUrl, token, id)
             }.onSuccess {
-                reminderScheduler?.cancelTaskTimer(id)
+                reminderScheduler?.cancelItemReminder(id)
                 _uiState.update {
                     it.copy(
                         isSaving = false,
@@ -760,10 +758,52 @@ class TaskCartViewModel(
                     isCheckingSession = false,
                     isAuthenticated = false,
                     serverUrl = state.serverUrl,
+                    themeConfig = state.themeConfig,
                     errorMessage = message?.takeIf { it.isNotBlank() } ?: "Sessão expirada. Entre novamente."
                 )
             }
         }
+    }
+
+    private fun syncAllItemReminders(items: List<TaskCartItem>) {
+        items.forEach { syncItemReminder(it) }
+    }
+
+    private fun syncItemReminder(item: TaskCartItem) {
+        val scheduler = reminderScheduler ?: return
+        val alertsEnabled = _uiState.value.settings.taskTimerAlertsEnabled
+        if (item.completed || !alertsEnabled) {
+            scheduler.cancelItemReminder(item.id)
+            return
+        }
+
+        val scheduledInstant = parseIsoInstant(item.reminderAt)
+        val triggerAtMillis = when {
+            scheduledInstant != null -> {
+                if (computeReminderDelayMillis(item.reminderAt) != null) {
+                    scheduledInstant.toEpochMilli()
+                } else {
+                    null
+                }
+            }
+            item.timerMinutes != null && item.timerMinutes > 0 -> {
+                System.currentTimeMillis() + item.timerMinutes * 60_000L
+            }
+            else -> null
+        }
+
+        if (triggerAtMillis == null) {
+            scheduler.cancelItemReminder(item.id)
+            return
+        }
+
+        scheduler.scheduleItemReminder(
+            itemId = item.id,
+            kind = item.kind,
+            title = item.title,
+            subtitle = item.quantityOrSubtitle.ifBlank { item.notes },
+            triggerAtMillis = triggerAtMillis
+        )
     }
 
     private fun syncNotificationSchedules() {
@@ -771,6 +811,10 @@ class TaskCartViewModel(
         reminderScheduler?.syncDailySummary(
             enabled = state.settings.dailyPushEnabled,
             pendingCount = state.pendingItemsCount
+        )
+        reminderScheduler?.syncBackgroundLocation(
+            enabled = state.settings.backgroundGeofenceEnabled,
+            radiusMeters = state.settings.supermarketRadiusMeters
         )
     }
 

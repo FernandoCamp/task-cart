@@ -3,21 +3,28 @@ package com.homecore.taskcart.notifications
 import android.Manifest
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
+import androidx.work.Constraints
 import androidx.work.CoroutineWorker
 import androidx.work.Data
 import androidx.work.ExistingPeriodicWorkPolicy
 import androidx.work.ExistingWorkPolicy
+import androidx.work.NetworkType
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
+import com.homecore.taskcart.MainActivity
 import com.homecore.taskcart.R
+import com.homecore.taskcart.data.model.ItemKind
+import com.homecore.taskcart.location.SupermarketLocationWorker
 import java.util.concurrent.TimeUnit
 
 object ReminderChannels {
@@ -30,10 +37,10 @@ object ReminderChannels {
         val channels = listOf(
             NotificationChannel(
                 CHANNEL_TIMERS,
-                "Timers de Tarefas",
+                "Lembretes de Tarefas e Compras",
                 NotificationManager.IMPORTANCE_HIGH
             ).apply {
-                description = "Alertas quando o prazo de uma tarefa estiver acabando"
+                description = "Alertas agendados por data e hora para tarefas e compras"
             },
             NotificationChannel(
                 CHANNEL_DAILY,
@@ -61,8 +68,16 @@ class TaskTimerWorker(
 
     override suspend fun doWork(): Result {
         val itemId = inputData.getLong("item_id", 0L)
-        val title = inputData.getString("title") ?: "Tarefa pendente"
-        val subtitle = inputData.getString("subtitle").orEmpty().ifBlank { "Prazo do timer atingido" }
+        val kindName = inputData.getString("kind") ?: ItemKind.TASK.name
+        val title = inputData.getString("title") ?: "Lembrete"
+        val subtitle = inputData.getString("subtitle").orEmpty()
+            .ifBlank { "Hora do lembrete agendado no TaskCart" }
+
+        val prefix = if (kindName == ItemKind.SHOPPING.name) {
+            "Lembrete de Compra"
+        } else {
+            "Lembrete de Tarefa"
+        }
 
         ReminderChannels.ensureCreated(applicationContext)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
@@ -74,11 +89,22 @@ class TaskTimerWorker(
             return Result.success()
         }
 
+        val openIntent = Intent(applicationContext, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val pendingIntent = PendingIntent.getActivity(
+            applicationContext,
+            itemId.toInt(),
+            openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
         val notification = NotificationCompat.Builder(applicationContext, ReminderChannels.CHANNEL_TIMERS)
             .setSmallIcon(R.drawable.ic_launcher_foreground)
-            .setContentTitle(title)
+            .setContentTitle("$prefix: $title")
             .setContentText(subtitle)
             .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setContentIntent(pendingIntent)
             .setAutoCancel(true)
             .build()
 
@@ -106,11 +132,22 @@ class DailySummaryWorker(
             return Result.success()
         }
 
+        val openIntent = Intent(applicationContext, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val pendingIntent = PendingIntent.getActivity(
+            applicationContext,
+            9001,
+            openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
         val notification = NotificationCompat.Builder(applicationContext, ReminderChannels.CHANNEL_DAILY)
             .setSmallIcon(R.drawable.ic_launcher_foreground)
             .setContentTitle("Resumo do TaskCart")
             .setContentText("$pendingCount itens pendentes e afazeres para hoje")
             .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+            .setContentIntent(pendingIntent)
             .setAutoCancel(true)
             .build()
 
@@ -120,32 +157,53 @@ class DailySummaryWorker(
 }
 
 interface ReminderScheduler {
-    fun scheduleTaskTimer(itemId: Long, title: String, subtitle: String, delayMinutes: Int)
-    fun cancelTaskTimer(itemId: Long)
+    fun scheduleItemReminder(
+        itemId: Long,
+        kind: ItemKind,
+        title: String,
+        subtitle: String,
+        triggerAtMillis: Long
+    )
+
+    fun cancelItemReminder(itemId: Long)
     fun syncDailySummary(enabled: Boolean, pendingCount: Int)
+    fun syncBackgroundLocation(enabled: Boolean, radiusMeters: Int)
 }
 
 class WorkManagerReminderScheduler(private val context: Context) : ReminderScheduler {
 
-    override fun scheduleTaskTimer(itemId: Long, title: String, subtitle: String, delayMinutes: Int) {
-        if (delayMinutes <= 0) return
+    override fun scheduleItemReminder(
+        itemId: Long,
+        kind: ItemKind,
+        title: String,
+        subtitle: String,
+        triggerAtMillis: Long
+    ) {
+        val delayMs = triggerAtMillis - System.currentTimeMillis()
+        if (delayMs <= 0L) {
+            cancelItemReminder(itemId)
+            return
+        }
         ReminderChannels.ensureCreated(context)
         val input = Data.Builder()
             .putLong("item_id", itemId)
+            .putString("kind", kind.name)
             .putString("title", title)
             .putString("subtitle", subtitle)
             .build()
         val req = OneTimeWorkRequestBuilder<TaskTimerWorker>()
-            .setInitialDelay(delayMinutes.toLong(), TimeUnit.MINUTES)
+            .setInitialDelay(delayMs, TimeUnit.MILLISECONDS)
             .setInputData(input)
-            .addTag("task_timer_$itemId")
+            .addTag("item_reminder_$itemId")
             .build()
         WorkManager.getInstance(context)
-            .enqueueUniqueWork("task_timer_$itemId", ExistingWorkPolicy.REPLACE, req)
+            .enqueueUniqueWork("item_reminder_$itemId", ExistingWorkPolicy.REPLACE, req)
     }
 
-    override fun cancelTaskTimer(itemId: Long) {
-        WorkManager.getInstance(context).cancelUniqueWork("task_timer_$itemId")
+    override fun cancelItemReminder(itemId: Long) {
+        val wm = WorkManager.getInstance(context)
+        wm.cancelUniqueWork("item_reminder_$itemId")
+        wm.cancelUniqueWork("task_timer_$itemId")
     }
 
     override fun syncDailySummary(enabled: Boolean, pendingCount: Int) {
@@ -162,6 +220,28 @@ class WorkManagerReminderScheduler(private val context: Context) : ReminderSched
             .build()
         wm.enqueueUniquePeriodicWork(
             "taskcart_daily_summary",
+            ExistingPeriodicWorkPolicy.UPDATE,
+            req
+        )
+    }
+
+    override fun syncBackgroundLocation(enabled: Boolean, radiusMeters: Int) {
+        val wm = WorkManager.getInstance(context)
+        if (!enabled) {
+            wm.cancelUniqueWork("taskcart_supermarket_location")
+            return
+        }
+        ReminderChannels.ensureCreated(context)
+        val constraints = Constraints.Builder()
+            .setRequiredNetworkType(NetworkType.CONNECTED)
+            .build()
+        val input = Data.Builder().putInt("radius_meters", radiusMeters).build()
+        val req = PeriodicWorkRequestBuilder<SupermarketLocationWorker>(15, TimeUnit.MINUTES)
+            .setConstraints(constraints)
+            .setInputData(input)
+            .build()
+        wm.enqueueUniquePeriodicWork(
+            "taskcart_supermarket_location",
             ExistingPeriodicWorkPolicy.UPDATE,
             req
         )

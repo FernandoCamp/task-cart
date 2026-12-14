@@ -37,6 +37,7 @@ import com.homecore.taskcart.data.model.TaskCartItem
 import com.homecore.taskcart.data.model.TaskCartReimbursement
 import com.homecore.taskcart.data.model.TaskCartUser
 import com.homecore.taskcart.data.model.formatRelativeDatePtBr
+import com.homecore.taskcart.data.model.formatReminderDateTimePtBr
 import com.homecore.taskcart.ui.theme.TaskCartTheme
 
 @Composable
@@ -85,13 +86,17 @@ fun ShoppingItemCard(
 ) {
     val creator = usersById[item.createdByUserId]
     val assignee = item.assignedToUserId?.let { usersById[it] }
+    val reminderDisplay = formatReminderDateTimePtBr(item.reminderAt) ?: item.reminderTime?.takeIf { it.isNotBlank() }
     val subtitleText = buildString {
-        if (item.quantityOrSubtitle.isNotBlank()) {
-            append(item.quantityOrSubtitle)
-        } else if (item.notes.isNotBlank()) {
-            append(item.notes)
-        } else {
+        val parts = buildList {
+            if (item.quantityOrSubtitle.isNotBlank()) add(item.quantityOrSubtitle)
+            if (reminderDisplay != null && !item.completed) add(reminderDisplay)
+            if (item.quantityOrSubtitle.isBlank() && item.notes.isNotBlank()) add(item.notes)
+        }
+        if (parts.isEmpty()) {
             append("Supermercado")
+        } else {
+            append(parts.joinToString(" · "))
         }
         if (item.completed) {
             append(" · ")
@@ -103,9 +108,9 @@ fun ShoppingItemCard(
         modifier = modifier
             .fillMaxWidth()
             .alpha(if (item.completed) 0.75f else 1f)
-            .clip(RoundedCornerShape(12.dp))
+            .clip(MaterialTheme.shapes.medium)
             .clickable(onClick = onClick),
-        shape = RoundedCornerShape(12.dp),
+        shape = MaterialTheme.shapes.medium,
         color = MaterialTheme.colorScheme.surfaceContainerLow,
         border = BorderStroke(
             width = 1.dp,
@@ -166,6 +171,7 @@ fun TaskItemCard(
     val creator = usersById[item.createdByUserId]
     val assignee = item.assignedToUserId?.let { usersById[it] }
     val extraColors = TaskCartTheme.extraColors
+    val reminderDisplay = formatReminderDateTimePtBr(item.reminderAt) ?: item.reminderTime?.takeIf { it.isNotBlank() }
 
     val subtitleText = buildString {
         if (item.completed) {
@@ -178,7 +184,7 @@ fun TaskItemCard(
         } else {
             val parts = listOfNotNull(
                 item.quantityOrSubtitle.takeIf { it.isNotBlank() },
-                item.reminderTime?.takeIf { it.isNotBlank() },
+                reminderDisplay,
                 item.notes.takeIf { it.isNotBlank() }
             )
             if (parts.isEmpty()) {
@@ -193,9 +199,9 @@ fun TaskItemCard(
         modifier = modifier
             .fillMaxWidth()
             .alpha(if (item.completed) 0.75f else 1f)
-            .clip(RoundedCornerShape(12.dp))
+            .clip(MaterialTheme.shapes.medium)
             .clickable(onClick = onClick),
-        shape = RoundedCornerShape(12.dp),
+        shape = MaterialTheme.shapes.medium,
         color = MaterialTheme.colorScheme.surfaceContainerLow,
         border = BorderStroke(
             width = 1.dp,
@@ -286,9 +292,9 @@ fun ReimbursementCard(
         modifier = modifier
             .fillMaxWidth()
             .alpha(if (isPaid) 0.75f else 1f)
-            .clip(RoundedCornerShape(12.dp))
+            .clip(MaterialTheme.shapes.medium)
             .clickable(onClick = onClick),
-        shape = RoundedCornerShape(12.dp),
+        shape = MaterialTheme.shapes.medium,
         color = MaterialTheme.colorScheme.surfaceContainerLow,
         border = BorderStroke(
             width = 1.dp,
