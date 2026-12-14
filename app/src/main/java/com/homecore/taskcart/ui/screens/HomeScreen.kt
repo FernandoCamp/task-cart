@@ -41,7 +41,9 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.homecore.taskcart.data.model.ItemKind
 import com.homecore.taskcart.data.model.ReimbursementStatus
 import com.homecore.taskcart.data.model.TaskCartItem
@@ -166,12 +168,14 @@ fun HomeScreen(
                             text = {
                                 Text(
                                     text = title,
-                                    style = MaterialTheme.typography.labelMedium,
+                                    style = MaterialTheme.typography.labelMedium.copy(fontSize = 11.sp),
                                     color = if (selected) {
                                         MaterialTheme.colorScheme.primary
                                     } else {
                                         MaterialTheme.colorScheme.onSurfaceVariant
                                     },
+                                    softWrap = false,
+                                    overflow = TextOverflow.Ellipsis,
                                     maxLines = 1
                                 )
                             }
