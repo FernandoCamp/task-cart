@@ -11,6 +11,7 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.homecore.taskcart.data.model.TaskCartSettings
 import com.homecore.taskcart.data.model.TaskCartUser
+import com.homecore.taskcart.data.remote.PkceSession
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
@@ -27,6 +28,7 @@ data class StoredSession(
 class SessionPreferences(private val context: Context) {
 
     companion object {
+        const val DEFAULT_SERVER_URL = "https://kazooie.tplinkdns.com"
         const val DEFAULT_LAN_URL = "http://192.168.0.56:8090"
         const val DEFAULT_EXTERNAL_URL = "https://kazooie.tplinkdns.com"
 
@@ -41,10 +43,14 @@ class SessionPreferences(private val context: Context) {
         private val KEY_TIMERS = booleanPreferencesKey("settings_timers")
         private val KEY_RADIUS = intPreferencesKey("settings_radius")
         private val KEY_DAILY_PUSH = booleanPreferencesKey("settings_daily_push")
+        private val KEY_SSO_STATE = stringPreferencesKey("sso_state")
+        private val KEY_SSO_VERIFIER = stringPreferencesKey("sso_verifier")
+        private val KEY_SSO_CHALLENGE = stringPreferencesKey("sso_challenge")
+        private val KEY_SSO_SERVER_URL = stringPreferencesKey("sso_server_url")
     }
 
     val sessionFlow: Flow<StoredSession> = context.dataStore.data.map { prefs ->
-        val serverUrl = normalizeServerUrl(prefs[KEY_SERVER_URL] ?: DEFAULT_LAN_URL)
+        val serverUrl = normalizeServerUrl(prefs[KEY_SERVER_URL] ?: DEFAULT_SERVER_URL)
         val token = prefs[KEY_AUTH_TOKEN]?.takeIf { it.isNotBlank() }
         val userId = prefs[KEY_USER_ID]
         val userEmail = prefs[KEY_USER_EMAIL]
@@ -120,9 +126,36 @@ class SessionPreferences(private val context: Context) {
             prefs.remove(KEY_USER_ROLE)
         }
     }
+
+    suspend fun savePendingSso(session: PkceSession) {
+        context.dataStore.edit { prefs ->
+            prefs[KEY_SSO_STATE] = session.state
+            prefs[KEY_SSO_VERIFIER] = session.codeVerifier
+            prefs[KEY_SSO_CHALLENGE] = session.codeChallenge
+            prefs[KEY_SSO_SERVER_URL] = normalizeServerUrl(session.serverUrl)
+        }
+    }
+
+    suspend fun getPendingSso(): PkceSession? {
+        val prefs = context.dataStore.data.first()
+        val state = prefs[KEY_SSO_STATE]?.takeIf { it.isNotBlank() } ?: return null
+        val verifier = prefs[KEY_SSO_VERIFIER]?.takeIf { it.isNotBlank() } ?: return null
+        val challenge = prefs[KEY_SSO_CHALLENGE]?.takeIf { it.isNotBlank() } ?: return null
+        val serverUrl = normalizeServerUrl(prefs[KEY_SSO_SERVER_URL] ?: DEFAULT_SERVER_URL)
+        return PkceSession(state, verifier, challenge, serverUrl)
+    }
+
+    suspend fun clearPendingSso() {
+        context.dataStore.edit { prefs ->
+            prefs.remove(KEY_SSO_STATE)
+            prefs.remove(KEY_SSO_VERIFIER)
+            prefs.remove(KEY_SSO_CHALLENGE)
+            prefs.remove(KEY_SSO_SERVER_URL)
+        }
+    }
 }
 
 fun normalizeServerUrl(raw: String): String {
     val trimmed = raw.trim().trimEnd('/')
-    return if (trimmed.isBlank()) SessionPreferences.DEFAULT_LAN_URL else trimmed
+    return if (trimmed.isBlank()) SessionPreferences.DEFAULT_SERVER_URL else trimmed
 }

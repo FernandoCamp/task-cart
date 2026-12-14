@@ -5,6 +5,7 @@ import com.homecore.taskcart.data.model.ApiErrorResponse
 import com.homecore.taskcart.data.model.CreateItemRequest
 import com.homecore.taskcart.data.model.CreateReimbursementRequest
 import com.homecore.taskcart.data.model.ReimbursementStatus
+import com.homecore.taskcart.data.model.TaskCartExchangeRequest
 import com.homecore.taskcart.data.model.TaskCartItem
 import com.homecore.taskcart.data.model.TaskCartItemResponse
 import com.homecore.taskcart.data.model.TaskCartItemsResponse
@@ -57,6 +58,26 @@ class TaskCartApiClient(
         val body = json.encodeToString(TaskCartLoginRequest(email = email, password = password))
         val request = Request.Builder()
             .url("${normalizeServerUrl(baseUrl)}/api/taskcart/login")
+            .post(body.toRequestBody(jsonMediaType))
+            .build()
+        return executeJson(request)
+    }
+
+    suspend fun exchangeAuthCode(
+        baseUrl: String,
+        code: String,
+        codeVerifier: String,
+        redirectUri: String
+    ): TaskCartLoginResponse {
+        val body = json.encodeToString(
+            TaskCartExchangeRequest(
+                code = code,
+                codeVerifier = codeVerifier,
+                redirectUri = redirectUri
+            )
+        )
+        val request = Request.Builder()
+            .url("${normalizeServerUrl(baseUrl)}/api/taskcart/auth/exchange")
             .post(body.toRequestBody(jsonMediaType))
             .build()
         return executeJson(request)

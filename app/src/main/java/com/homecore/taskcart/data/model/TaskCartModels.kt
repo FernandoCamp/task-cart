@@ -48,6 +48,13 @@ data class TaskCartLoginRequest(
 )
 
 @Serializable
+data class TaskCartExchangeRequest(
+    val code: String,
+    val codeVerifier: String,
+    val redirectUri: String
+)
+
+@Serializable
 data class TaskCartLoginResponse(
     val ok: Boolean,
     val token: String,

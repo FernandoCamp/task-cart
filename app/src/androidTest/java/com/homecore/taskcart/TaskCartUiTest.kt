@@ -11,6 +11,7 @@ import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTextReplacement
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import com.homecore.taskcart.data.local.SessionPreferences
 import com.homecore.taskcart.data.local.StoredSession
 import com.homecore.taskcart.data.model.CreateItemRequest
 import com.homecore.taskcart.data.model.CreateReimbursementRequest
@@ -21,6 +22,7 @@ import com.homecore.taskcart.data.model.TaskCartReimbursement
 import com.homecore.taskcart.data.model.TaskCartSettings
 import com.homecore.taskcart.data.model.TaskCartUser
 import com.homecore.taskcart.data.model.UpdateItemRequest
+import com.homecore.taskcart.data.remote.PkceSession
 import com.homecore.taskcart.data.remote.SyncDelta
 import com.homecore.taskcart.data.repository.TaskCartRepository
 import com.homecore.taskcart.ui.TaskCartApp
@@ -54,13 +56,14 @@ class TaskCartUiTest {
     )
 
     @Test
-    fun loginScreen_validatesEmptyCredentialsAndSignsIn() {
+    fun loginScreen_triggersKazooieSsoAndExchangesCallback() {
         val repo = FakeAndroidRepo(authenticated = false, listOf(fernando, cristhinne))
         val vm = TaskCartViewModel(
             repository = repo,
             reminderScheduler = null,
             enablePolling = false,
-            autoRestoreSession = true
+            autoRestoreSession = true,
+            autoRedirectSso = false
         )
 
         composeTestRule.setContent {
@@ -69,13 +72,20 @@ class TaskCartUiTest {
             }
         }
 
-        composeTestRule.onNodeWithText("Conecte-se com sua conta do HomeCore").assertIsDisplayed()
-        composeTestRule.onNodeWithText("Entrar").performScrollTo().performClick()
-        composeTestRule.onNodeWithText("Informe e-mail e senha para entrar.").assertIsDisplayed()
+        composeTestRule.onNodeWithText("Autenticação segura via kazooie.tplinkdns.com").assertIsDisplayed()
+        composeTestRule.onNodeWithText("Entrar com kazooie.tplinkdns.com").performScrollTo().performClick()
 
-        composeTestRule.onNodeWithText("E-mail").performTextInput("fernando.campanate@hotmail.com")
-        composeTestRule.onNodeWithText("Senha").performTextInput("password123")
-        composeTestRule.onNodeWithText("Entrar").performScrollTo().performClick()
+        composeTestRule.waitUntil(3_000L) {
+            vm.uiState.value.pendingBrowserAuthUrl != null
+        }
+        val authUrl = vm.uiState.value.pendingBrowserAuthUrl!!
+        assert(authUrl.startsWith("${SessionPreferences.DEFAULT_EXTERNAL_URL}/api/taskcart/auth/start?"))
+        assert(authUrl.contains("code_challenge_method=S256"))
+        assert(authUrl.contains("taskcart%3A%2F%2Fauth%2Fcallback"))
+
+        val stateParam = authUrl.substringAfter("state=").substringBefore("&")
+        vm.consumeBrowserAuthUrl()
+        vm.handleAuthCallback("taskcart://auth/callback?code=valid_code&state=$stateParam")
 
         composeTestRule.waitUntil(5_000L) {
             composeTestRule.onAllNodesWithText("Lista de Supermercado").fetchSemanticsNodes().isNotEmpty()
@@ -188,6 +198,7 @@ class TaskCartUiTest {
     ) : TaskCartRepository {
         private var storedToken: String? = if (authenticated) "fake-token" else null
         private var storedUser: TaskCartUser? = if (authenticated) seededUsers.first() else null
+        private var pendingSso: PkceSession? = null
         private var settings = TaskCartSettings()
         private val items = mutableListOf(
             TaskCartItem(
@@ -227,16 +238,38 @@ class TaskCartUiTest {
         )
 
         override val sessionFlow: Flow<StoredSession> = MutableStateFlow(
-            StoredSession("http://192.168.0.56:8090", storedToken, storedUser, settings)
+            StoredSession(SessionPreferences.DEFAULT_EXTERNAL_URL, storedToken, storedUser, settings)
         )
 
         override suspend fun getStoredSession(): StoredSession =
-            StoredSession("http://192.168.0.56:8090", storedToken, storedUser, settings)
+            StoredSession(SessionPreferences.DEFAULT_EXTERNAL_URL, storedToken, storedUser, settings)
 
         override suspend fun login(serverUrl: String, email: String, password: String): Pair<String, TaskCartUser> {
             storedToken = "fake-token"
             storedUser = seededUsers.first()
             return "fake-token" to seededUsers.first()
+        }
+
+        override suspend fun savePendingSso(session: PkceSession) {
+            pendingSso = session
+        }
+
+        override suspend fun getPendingSso(): PkceSession? = pendingSso
+
+        override suspend fun clearPendingSso() {
+            pendingSso = null
+        }
+
+        override suspend fun exchangeAuthCode(
+            serverUrl: String,
+            code: String,
+            codeVerifier: String,
+            redirectUri: String
+        ): Pair<String, TaskCartUser> {
+            storedToken = "sso-token"
+            storedUser = seededUsers.first()
+            pendingSso = null
+            return "sso-token" to seededUsers.first()
         }
 
         override suspend fun logout() {

@@ -66,7 +66,9 @@ fun TaskCartApp(viewModel: TaskCartViewModel) {
                 LoginScreen(
                     initialServerUrl = uiState.serverUrl,
                     isLoading = uiState.isLoading,
+                    isExchangingSso = uiState.isExchangingSso,
                     errorMessage = uiState.errorMessage,
+                    onStartBrowserSso = viewModel::initiateBrowserSso,
                     onLogin = viewModel::login,
                     onClearError = viewModel::clearError
                 )

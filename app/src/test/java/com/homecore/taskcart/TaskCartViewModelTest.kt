@@ -1,5 +1,6 @@
 package com.homecore.taskcart
 
+import com.homecore.taskcart.data.local.SessionPreferences
 import com.homecore.taskcart.data.local.StoredSession
 import com.homecore.taskcart.data.model.CreateItemRequest
 import com.homecore.taskcart.data.model.CreateReimbursementRequest
@@ -10,6 +11,7 @@ import com.homecore.taskcart.data.model.TaskCartReimbursement
 import com.homecore.taskcart.data.model.TaskCartSettings
 import com.homecore.taskcart.data.model.TaskCartUser
 import com.homecore.taskcart.data.model.UpdateItemRequest
+import com.homecore.taskcart.data.remote.PkceSession
 import com.homecore.taskcart.data.remote.SyncDelta
 import com.homecore.taskcart.data.repository.TaskCartRepository
 import com.homecore.taskcart.notifications.ReminderScheduler
@@ -217,6 +219,45 @@ class TaskCartViewModelTest {
         assertFalse(vm.uiState.value.settings.backgroundGeofenceEnabled)
     }
 
+    @Test
+    fun browserSso_defaultsToKazooieAndHandlesCallbackAndStateMismatch() = runTest(testDispatcher) {
+        val repo = InMemoryFakeRepository(listOf(fernando, cristhinne))
+        val vm = TaskCartViewModel(
+            repository = repo,
+            reminderScheduler = null,
+            enablePolling = false,
+            autoRestoreSession = true,
+            autoRedirectSso = true
+        )
+
+        advanceUntilIdle()
+        val authUrl = vm.uiState.value.pendingBrowserAuthUrl
+        assertNotNull(authUrl)
+        assertTrue(authUrl!!.startsWith("${SessionPreferences.DEFAULT_EXTERNAL_URL}/api/taskcart/auth/start?"))
+
+        val state = authUrl.substringAfter("state=").substringBefore("&")
+        vm.consumeBrowserAuthUrl()
+        assertEquals(null, vm.uiState.value.pendingBrowserAuthUrl)
+
+        // State mismatch must reject and keep unauthenticated
+        vm.handleAuthCallback("taskcart://auth/callback?code=sso_code&state=wrong_state")
+        advanceUntilIdle()
+        assertFalse(vm.uiState.value.isAuthenticated)
+        assertNotNull(vm.uiState.value.errorMessage)
+
+        // Re-initiate SSO and supply matching state
+        vm.initiateBrowserSso()
+        advanceUntilIdle()
+        val authUrl2 = vm.uiState.value.pendingBrowserAuthUrl!!
+        val state2 = authUrl2.substringAfter("state=").substringBefore("&")
+        vm.handleAuthCallback("taskcart://auth/callback?code=sso_code_ok&state=$state2")
+        advanceUntilIdle()
+
+        assertTrue(vm.uiState.value.isAuthenticated)
+        assertEquals("Fernando", vm.uiState.value.currentUser?.displayName)
+        assertEquals(2, vm.uiState.value.users.size)
+    }
+
     private class FakeScheduler : ReminderScheduler {
         val scheduledIds = mutableListOf<Long>()
         val cancelledIds = mutableListOf<Long>()
@@ -270,20 +311,41 @@ class TaskCartViewModelTest {
         )
         private var settings = TaskCartSettings()
         private var nextId = 200L
+        private var pendingSso: PkceSession? = null
 
         var nextItemsDelta: SyncDelta<TaskCartItem>? = null
         var nextReimbDelta: SyncDelta<TaskCartReimbursement>? = null
         var lastCapturedSince: String? = null
 
         override val sessionFlow: Flow<StoredSession> = MutableStateFlow(
-            StoredSession("http://192.168.0.56:8090", null, null, settings)
+            StoredSession(SessionPreferences.DEFAULT_EXTERNAL_URL, null, null, settings)
         )
 
         override suspend fun getStoredSession(): StoredSession =
-            StoredSession("http://192.168.0.56:8090", null, null, settings)
+            StoredSession(SessionPreferences.DEFAULT_EXTERNAL_URL, null, null, settings)
 
         override suspend fun login(serverUrl: String, email: String, password: String): Pair<String, TaskCartUser> =
             "fake-jwt-token" to seededUsers.first()
+
+        override suspend fun savePendingSso(session: PkceSession) {
+            pendingSso = session
+        }
+
+        override suspend fun getPendingSso(): PkceSession? = pendingSso
+
+        override suspend fun clearPendingSso() {
+            pendingSso = null
+        }
+
+        override suspend fun exchangeAuthCode(
+            serverUrl: String,
+            code: String,
+            codeVerifier: String,
+            redirectUri: String
+        ): Pair<String, TaskCartUser> {
+            pendingSso = null
+            return "sso-jwt-token" to seededUsers.first()
+        }
 
         override suspend fun logout() = Unit
 

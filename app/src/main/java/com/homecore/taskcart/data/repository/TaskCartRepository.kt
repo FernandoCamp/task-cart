@@ -11,6 +11,7 @@ import com.homecore.taskcart.data.model.TaskCartReimbursement
 import com.homecore.taskcart.data.model.TaskCartSettings
 import com.homecore.taskcart.data.model.TaskCartUser
 import com.homecore.taskcart.data.model.UpdateItemRequest
+import com.homecore.taskcart.data.remote.PkceSession
 import com.homecore.taskcart.data.remote.SyncDelta
 import com.homecore.taskcart.data.remote.TaskCartApiClient
 import kotlinx.coroutines.flow.Flow
@@ -27,6 +28,15 @@ interface TaskCartRepository {
 
     suspend fun getStoredSession(): StoredSession
     suspend fun login(serverUrl: String, email: String, password: String): Pair<String, TaskCartUser>
+    suspend fun savePendingSso(session: PkceSession)
+    suspend fun getPendingSso(): PkceSession?
+    suspend fun clearPendingSso()
+    suspend fun exchangeAuthCode(
+        serverUrl: String,
+        code: String,
+        codeVerifier: String,
+        redirectUri: String
+    ): Pair<String, TaskCartUser>
     suspend fun logout()
     suspend fun updateServerUrl(serverUrl: String)
     suspend fun fetchUsers(serverUrl: String, token: String): Pair<Long, List<TaskCartUser>>
@@ -73,6 +83,29 @@ class NetworkTaskCartRepository(
         val normalized = normalizeServerUrl(serverUrl)
         val res = api.login(normalized, email.trim(), password)
         prefs.saveLogin(normalized, res.token, res.user)
+        return res.token to res.user
+    }
+
+    override suspend fun savePendingSso(session: PkceSession) {
+        prefs.savePendingSso(session)
+    }
+
+    override suspend fun getPendingSso(): PkceSession? = prefs.getPendingSso()
+
+    override suspend fun clearPendingSso() {
+        prefs.clearPendingSso()
+    }
+
+    override suspend fun exchangeAuthCode(
+        serverUrl: String,
+        code: String,
+        codeVerifier: String,
+        redirectUri: String
+    ): Pair<String, TaskCartUser> {
+        val normalized = normalizeServerUrl(serverUrl)
+        val res = api.exchangeAuthCode(normalized, code, codeVerifier, redirectUri)
+        prefs.saveLogin(normalized, res.token, res.user)
+        prefs.clearPendingSso()
         return res.token to res.user
     }
 

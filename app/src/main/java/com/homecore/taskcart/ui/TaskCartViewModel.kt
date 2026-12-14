@@ -3,6 +3,7 @@ package com.homecore.taskcart.ui
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.homecore.taskcart.data.local.SessionPreferences
+import com.homecore.taskcart.data.local.normalizeServerUrl
 import com.homecore.taskcart.data.model.CreateItemRequest
 import com.homecore.taskcart.data.model.CreateReimbursementRequest
 import com.homecore.taskcart.data.model.ItemKind
@@ -12,7 +13,9 @@ import com.homecore.taskcart.data.model.TaskCartReimbursement
 import com.homecore.taskcart.data.model.TaskCartSettings
 import com.homecore.taskcart.data.model.TaskCartUser
 import com.homecore.taskcart.data.model.UpdateItemRequest
+import com.homecore.taskcart.data.remote.PkceAuth
 import com.homecore.taskcart.data.remote.SyncDelta
+import com.homecore.taskcart.data.remote.TASKCART_CALLBACK_URI
 import com.homecore.taskcart.data.remote.UnauthorizedException
 import com.homecore.taskcart.data.repository.TaskCartRepository
 import com.homecore.taskcart.notifications.ReminderScheduler
@@ -28,7 +31,7 @@ import kotlinx.coroutines.launch
 data class TaskCartUiState(
     val isCheckingSession: Boolean = true,
     val isAuthenticated: Boolean = false,
-    val serverUrl: String = SessionPreferences.DEFAULT_LAN_URL,
+    val serverUrl: String = SessionPreferences.DEFAULT_SERVER_URL,
     val authToken: String? = null,
     val currentUser: TaskCartUser? = null,
     val users: List<TaskCartUser> = emptyList(),
@@ -38,6 +41,8 @@ data class TaskCartUiState(
     val isLoading: Boolean = false,
     val isSaving: Boolean = false,
     val isSyncing: Boolean = false,
+    val isExchangingSso: Boolean = false,
+    val pendingBrowserAuthUrl: String? = null,
     val errorMessage: String? = null,
     val snackbarMessage: String? = null
 ) {
@@ -61,7 +66,8 @@ class TaskCartViewModel(
     private val repository: TaskCartRepository,
     private val reminderScheduler: ReminderScheduler? = null,
     private val enablePolling: Boolean = true,
-    private val autoRestoreSession: Boolean = true
+    private val autoRestoreSession: Boolean = true,
+    private val autoRedirectSso: Boolean = true
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(TaskCartUiState())
@@ -70,6 +76,8 @@ class TaskCartViewModel(
     private var lastItemsSyncIso: String? = null
     private var lastReimbursementsSyncIso: String? = null
     private var pollingJob: Job? = null
+    private var autoRedirectSuppressed: Boolean = false
+    private var handlingCallbackUri: String? = null
 
     init {
         if (autoRestoreSession) {
@@ -84,6 +92,7 @@ class TaskCartViewModel(
             val token = snapshot.token
             val user = snapshot.user
             if (token.isNullOrBlank() || user == null) {
+                val pendingSso = repository.getPendingSso()
                 _uiState.update {
                     it.copy(
                         isCheckingSession = false,
@@ -91,6 +100,9 @@ class TaskCartViewModel(
                         serverUrl = snapshot.serverUrl,
                         settings = snapshot.settings
                     )
+                }
+                if (autoRedirectSso && !autoRedirectSuppressed && pendingSso == null && handlingCallbackUri == null) {
+                    initiateBrowserSso(snapshot.serverUrl)
                 }
                 return@launch
             }
@@ -107,6 +119,109 @@ class TaskCartViewModel(
             }
             refreshAll(showLoader = true)
             startPollingIfEnabled()
+        }
+    }
+
+    fun initiateBrowserSso(serverUrl: String = _uiState.value.serverUrl) {
+        val cleanUrl = normalizeServerUrl(serverUrl)
+        autoRedirectSuppressed = false
+        viewModelScope.launch {
+            val session = PkceAuth.generatePkceSession(cleanUrl)
+            repository.updateServerUrl(cleanUrl)
+            repository.savePendingSso(session)
+            val startUrl = PkceAuth.buildAuthStartUrl(session)
+            _uiState.update {
+                it.copy(
+                    serverUrl = cleanUrl,
+                    pendingBrowserAuthUrl = startUrl,
+                    errorMessage = null
+                )
+            }
+        }
+    }
+
+    fun consumeBrowserAuthUrl() {
+        _uiState.update { it.copy(pendingBrowserAuthUrl = null) }
+    }
+
+    fun handleAuthCallback(uriString: String?) {
+        val parsed = PkceAuth.parseCallbackUri(uriString) ?: return
+        handlingCallbackUri = uriString
+        autoRedirectSuppressed = true
+        viewModelScope.launch {
+            if (!parsed.error.isNullOrBlank()) {
+                repository.clearPendingSso()
+                handlingCallbackUri = null
+                _uiState.update {
+                    it.copy(
+                        isCheckingSession = false,
+                        isExchangingSso = false,
+                        errorMessage = "Autenticação cancelada ou recusada (${parsed.error})."
+                    )
+                }
+                return@launch
+            }
+
+            val code = parsed.code
+            val stateParam = parsed.state
+            val pending = repository.getPendingSso()
+            if (code.isNullOrBlank() || stateParam.isNullOrBlank() || pending == null || pending.state != stateParam) {
+                repository.clearPendingSso()
+                handlingCallbackUri = null
+                _uiState.update {
+                    it.copy(
+                        isCheckingSession = false,
+                        isExchangingSso = false,
+                        errorMessage = "Sessão de login inválida ou expirada. Tente entrar novamente."
+                    )
+                }
+                return@launch
+            }
+
+            _uiState.update {
+                it.copy(
+                    isCheckingSession = false,
+                    isExchangingSso = true,
+                    pendingBrowserAuthUrl = null,
+                    errorMessage = null
+                )
+            }
+            runCatching {
+                repository.exchangeAuthCode(
+                    serverUrl = pending.serverUrl,
+                    code = code,
+                    codeVerifier = pending.codeVerifier,
+                    redirectUri = TASKCART_CALLBACK_URI
+                )
+            }.onSuccess { (token, user) ->
+                handlingCallbackUri = null
+                lastItemsSyncIso = null
+                lastReimbursementsSyncIso = null
+                _uiState.update {
+                    it.copy(
+                        isCheckingSession = false,
+                        isExchangingSso = false,
+                        isAuthenticated = true,
+                        serverUrl = pending.serverUrl,
+                        authToken = token,
+                        currentUser = user,
+                        errorMessage = null
+                    )
+                }
+                refreshAll(showLoader = true)
+                startPollingIfEnabled()
+            }.onFailure { err ->
+                handlingCallbackUri = null
+                repository.clearPendingSso()
+                _uiState.update {
+                    it.copy(
+                        isCheckingSession = false,
+                        isExchangingSso = false,
+                        errorMessage = err.message?.takeIf { m -> m.isNotBlank() }
+                            ?: "Falha ao concluir autenticação via kazooie.tplinkdns.com."
+                    )
+                }
+            }
         }
     }
 
@@ -153,7 +268,9 @@ class TaskCartViewModel(
         pollingJob = null
         lastItemsSyncIso = null
         lastReimbursementsSyncIso = null
+        autoRedirectSuppressed = true
         viewModelScope.launch {
+            repository.clearPendingSso()
             repository.logout()
             _uiState.update { state ->
                 TaskCartUiState(
@@ -634,7 +751,9 @@ class TaskCartViewModel(
         pollingJob = null
         lastItemsSyncIso = null
         lastReimbursementsSyncIso = null
+        autoRedirectSuppressed = true
         viewModelScope.launch {
+            repository.clearPendingSso()
             repository.logout()
             _uiState.update { state ->
                 TaskCartUiState(
