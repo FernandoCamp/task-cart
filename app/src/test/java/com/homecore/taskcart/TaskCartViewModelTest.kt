@@ -1,0 +1,407 @@
+package com.homecore.taskcart
+
+import com.homecore.taskcart.data.local.StoredSession
+import com.homecore.taskcart.data.model.CreateItemRequest
+import com.homecore.taskcart.data.model.CreateReimbursementRequest
+import com.homecore.taskcart.data.model.ItemKind
+import com.homecore.taskcart.data.model.ReimbursementStatus
+import com.homecore.taskcart.data.model.TaskCartItem
+import com.homecore.taskcart.data.model.TaskCartReimbursement
+import com.homecore.taskcart.data.model.TaskCartSettings
+import com.homecore.taskcart.data.model.TaskCartUser
+import com.homecore.taskcart.data.model.UpdateItemRequest
+import com.homecore.taskcart.data.remote.SyncDelta
+import com.homecore.taskcart.data.repository.TaskCartRepository
+import com.homecore.taskcart.notifications.ReminderScheduler
+import com.homecore.taskcart.ui.TaskCartViewModel
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.test.setMain
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+
+@OptIn(ExperimentalCoroutinesApi::class)
+class TaskCartViewModelTest {
+
+    private val testDispatcher = StandardTestDispatcher()
+
+    private val fernando = TaskCartUser(
+        id = 1L,
+        email = "fernando.campanate@hotmail.com",
+        displayName = "Fernando",
+        initial = "F",
+        role = "admin"
+    )
+    private val cristhinne = TaskCartUser(
+        id = 3L,
+        email = "cristhinneg@gmail.com",
+        displayName = "Cristhinne",
+        initial = "C",
+        role = "user"
+    )
+
+    @Before
+    fun setUp() {
+        Dispatchers.setMain(testDispatcher)
+    }
+
+    @After
+    fun tearDown() {
+        Dispatchers.resetMain()
+    }
+
+    @Test
+    fun login_loadsRealDatabaseUsersAndInitialData() = runTest(testDispatcher) {
+        val repo = InMemoryFakeRepository(listOf(fernando, cristhinne))
+        val vm = TaskCartViewModel(
+            repository = repo,
+            reminderScheduler = null,
+            enablePolling = false,
+            autoRestoreSession = false
+        )
+
+        vm.login("http://192.168.0.56:8090", "fernando.campanate@hotmail.com", "secret123")
+        advanceUntilIdle()
+
+        val state = vm.uiState.value
+        assertTrue(state.isAuthenticated)
+        assertEquals("Fernando", state.currentUser?.displayName)
+        assertEquals(2, state.users.size)
+        assertEquals(listOf("Fernando", "Cristhinne"), state.users.map { it.displayName })
+        assertEquals(2, state.items.size)
+        assertEquals(1, state.reimbursements.size)
+    }
+
+    @Test
+    fun incrementalPolling_handlesNoChangesAndMergesDeltaUpdates() = runTest(testDispatcher) {
+        val repo = InMemoryFakeRepository(listOf(fernando, cristhinne))
+        val vm = TaskCartViewModel(
+            repository = repo,
+            reminderScheduler = null,
+            enablePolling = false,
+            autoRestoreSession = false
+        )
+
+        vm.login("http://192.168.0.56:8090", "fernando.campanate@hotmail.com", "secret123")
+        advanceUntilIdle()
+
+        // First poll returns NoChanges (HTTP 200 empty body)
+        repo.nextItemsDelta = SyncDelta.NoChanges
+        repo.nextReimbDelta = SyncDelta.NoChanges
+        vm.pollUpdatesOnce()
+        assertEquals(2, vm.uiState.value.items.size)
+        assertNotNull(repo.lastCapturedSince)
+
+        // Second poll returns 1 new item
+        val deltaItem = TaskCartItem(
+            id = 99L,
+            kind = ItemKind.SHOPPING,
+            title = "Azeite Extra Virgem",
+            quantityOrSubtitle = "500 ml",
+            createdByUserId = cristhinne.id,
+            assignedToUserId = fernando.id,
+            createdAt = "2026-12-14T12:00:00Z",
+            updatedAt = "2026-12-14T12:00:00Z"
+        )
+        repo.nextItemsDelta = SyncDelta.Updates(listOf(deltaItem), "2026-12-14T12:00:01Z")
+        vm.pollUpdatesOnce()
+        assertEquals(3, vm.uiState.value.items.size)
+        assertTrue(vm.uiState.value.items.any { it.id == 99L && it.title == "Azeite Extra Virgem" })
+    }
+
+    @Test
+    fun createToggleDeleteItem_andScheduleTimer() = runTest(testDispatcher) {
+        val repo = InMemoryFakeRepository(listOf(fernando, cristhinne))
+        val scheduler = FakeScheduler()
+        val vm = TaskCartViewModel(
+            repository = repo,
+            reminderScheduler = scheduler,
+            enablePolling = false,
+            autoRestoreSession = false
+        )
+
+        vm.login("http://192.168.0.56:8090", "fernando.campanate@hotmail.com", "secret123")
+        advanceUntilIdle()
+
+        var createdOk = false
+        vm.createItem(
+            kind = ItemKind.TASK,
+            title = "Ligar para o pet shop",
+            quantityOrSubtitle = "",
+            notes = "Agendar tosa",
+            urgent = true,
+            alertAtSupermarket = false,
+            reminderTime = "15 min",
+            timerMinutes = 15,
+            assignedToUserId = cristhinne.id,
+            onSuccess = { createdOk = true }
+        )
+        advanceUntilIdle()
+        assertTrue(createdOk)
+        assertEquals(1, scheduler.scheduledIds.size)
+
+        val createdItem = vm.uiState.value.items.first { it.title == "Ligar para o pet shop" }
+        vm.toggleItem(createdItem)
+        advanceUntilIdle()
+        assertTrue(vm.uiState.value.items.first { it.id == createdItem.id }.completed)
+        assertTrue(scheduler.cancelledIds.contains(createdItem.id))
+
+        var deletedOk = false
+        vm.deleteItem(createdItem.id) { deletedOk = true }
+        advanceUntilIdle()
+        assertTrue(deletedOk)
+        assertFalse(vm.uiState.value.items.any { it.id == createdItem.id })
+    }
+
+    @Test
+    fun reimbursementCreation_rejectsEmptyReceiptAndUpdatesSettings() = runTest(testDispatcher) {
+        val repo = InMemoryFakeRepository(listOf(fernando, cristhinne))
+        val vm = TaskCartViewModel(
+            repository = repo,
+            reminderScheduler = null,
+            enablePolling = false,
+            autoRestoreSession = false
+        )
+
+        vm.login("http://192.168.0.56:8090", "fernando.campanate@hotmail.com", "secret123")
+        advanceUntilIdle()
+
+        var called = false
+        vm.createReimbursement(
+            description = "Farmácia",
+            notes = "",
+            recipientUserId = fernando.id,
+            receiptFilename = "nota.jpg",
+            receiptMime = "image/jpeg",
+            receiptBase64 = "",
+            onSuccess = { called = true }
+        )
+        advanceUntilIdle()
+        assertFalse(called)
+        assertEquals("Anexe a foto do comprovante", vm.uiState.value.snackbarMessage)
+
+        vm.createReimbursement(
+            description = "Farmácia",
+            notes = "Remédio",
+            recipientUserId = fernando.id,
+            receiptFilename = "nota.jpg",
+            receiptMime = "image/jpeg",
+            receiptBase64 = "AQID",
+            onSuccess = { called = true }
+        )
+        advanceUntilIdle()
+        assertTrue(called)
+        assertEquals(2, vm.uiState.value.reimbursements.size)
+
+        vm.updateSettings(
+            TaskCartSettings(
+                backgroundGeofenceEnabled = false,
+                taskTimerAlertsEnabled = true,
+                supermarketRadiusMeters = 500,
+                dailyPushEnabled = false
+            )
+        )
+        advanceUntilIdle()
+        assertEquals(500, vm.uiState.value.settings.supermarketRadiusMeters)
+        assertFalse(vm.uiState.value.settings.backgroundGeofenceEnabled)
+    }
+
+    private class FakeScheduler : ReminderScheduler {
+        val scheduledIds = mutableListOf<Long>()
+        val cancelledIds = mutableListOf<Long>()
+        override fun scheduleTaskTimer(itemId: Long, title: String, subtitle: String, delayMinutes: Int) {
+            scheduledIds.add(itemId)
+        }
+        override fun cancelTaskTimer(itemId: Long) {
+            cancelledIds.add(itemId)
+        }
+        override fun syncDailySummary(enabled: Boolean, pendingCount: Int) = Unit
+    }
+
+    private class InMemoryFakeRepository(
+        private val seededUsers: List<TaskCartUser>
+    ) : TaskCartRepository {
+        private val items = mutableListOf(
+            TaskCartItem(
+                id = 1L,
+                kind = ItemKind.SHOPPING,
+                title = "Café em grãos Arábica",
+                quantityOrSubtitle = "500 g",
+                alertAtSupermarket = true,
+                createdByUserId = seededUsers[0].id,
+                assignedToUserId = null,
+                createdAt = "2026-12-14T10:00:00Z",
+                updatedAt = "2026-12-14T10:00:00Z"
+            ),
+            TaskCartItem(
+                id = 2L,
+                kind = ItemKind.TASK,
+                title = "Pagar fatura do cartão",
+                quantityOrSubtitle = "Vencimento hoje",
+                urgent = false,
+                createdByUserId = seededUsers[1].id,
+                assignedToUserId = seededUsers[0].id,
+                createdAt = "2026-12-14T10:05:00Z",
+                updatedAt = "2026-12-14T10:05:00Z"
+            )
+        )
+        private val reimbursements = mutableListOf(
+            TaskCartReimbursement(
+                id = 10L,
+                title = "Conta de internet",
+                description = "Fatura mensal",
+                status = ReimbursementStatus.PROCESSING,
+                createdByUserId = seededUsers[0].id,
+                recipientUserId = seededUsers[1].id,
+                createdAt = "2026-12-14T09:00:00Z",
+                updatedAt = "2026-12-14T09:00:00Z"
+            )
+        )
+        private var settings = TaskCartSettings()
+        private var nextId = 200L
+
+        var nextItemsDelta: SyncDelta<TaskCartItem>? = null
+        var nextReimbDelta: SyncDelta<TaskCartReimbursement>? = null
+        var lastCapturedSince: String? = null
+
+        override val sessionFlow: Flow<StoredSession> = MutableStateFlow(
+            StoredSession("http://192.168.0.56:8090", null, null, settings)
+        )
+
+        override suspend fun getStoredSession(): StoredSession =
+            StoredSession("http://192.168.0.56:8090", null, null, settings)
+
+        override suspend fun login(serverUrl: String, email: String, password: String): Pair<String, TaskCartUser> =
+            "fake-jwt-token" to seededUsers.first()
+
+        override suspend fun logout() = Unit
+
+        override suspend fun updateServerUrl(serverUrl: String) = Unit
+
+        override suspend fun fetchUsers(serverUrl: String, token: String): Pair<Long, List<TaskCartUser>> =
+            seededUsers.first().id to seededUsers
+
+        override suspend fun fetchItems(serverUrl: String, token: String, since: String?): SyncDelta<TaskCartItem> {
+            lastCapturedSince = since
+            if (since != null && nextItemsDelta != null) {
+                return nextItemsDelta!!
+            }
+            return SyncDelta.Updates(items.toList(), "2026-12-14T11:00:00Z")
+        }
+
+        override suspend fun createItem(serverUrl: String, token: String, request: CreateItemRequest): TaskCartItem {
+            val item = TaskCartItem(
+                id = nextId++,
+                kind = request.kind,
+                title = request.title,
+                quantityOrSubtitle = request.quantityOrSubtitle,
+                notes = request.notes,
+                urgent = request.urgent,
+                alertAtSupermarket = request.alertAtSupermarket,
+                reminderTime = request.reminderTime,
+                timerMinutes = request.timerMinutes,
+                createdByUserId = seededUsers.first().id,
+                assignedToUserId = request.assignedToUserId,
+                createdAt = "2026-12-14T11:10:00Z",
+                updatedAt = "2026-12-14T11:10:00Z"
+            )
+            items.add(item)
+            return item
+        }
+
+        override suspend fun updateItem(
+            serverUrl: String,
+            token: String,
+            id: Long,
+            request: UpdateItemRequest
+        ): TaskCartItem {
+            val idx = items.indexOfFirst { it.id == id }
+            val updated = items[idx].copy(title = request.title, notes = request.notes)
+            items[idx] = updated
+            return updated
+        }
+
+        override suspend fun toggleItem(serverUrl: String, token: String, id: Long): TaskCartItem {
+            val idx = items.indexOfFirst { it.id == id }
+            val current = items[idx]
+            val updated = current.copy(completed = !current.completed)
+            items[idx] = updated
+            return updated
+        }
+
+        override suspend fun deleteItem(serverUrl: String, token: String, id: Long) {
+            items.removeAll { it.id == id }
+        }
+
+        override suspend fun fetchReimbursements(
+            serverUrl: String,
+            token: String,
+            since: String?
+        ): SyncDelta<TaskCartReimbursement> {
+            if (since != null && nextReimbDelta != null) {
+                return nextReimbDelta!!
+            }
+            return SyncDelta.Updates(reimbursements.toList(), "2026-12-14T11:00:00Z")
+        }
+
+        override suspend fun createReimbursement(
+            serverUrl: String,
+            token: String,
+            request: CreateReimbursementRequest
+        ): TaskCartReimbursement {
+            val item = TaskCartReimbursement(
+                id = nextId++,
+                title = request.description ?: "Comprovante",
+                description = request.description.orEmpty(),
+                notes = request.notes.orEmpty(),
+                createdByUserId = seededUsers.first().id,
+                recipientUserId = request.recipientUserId,
+                createdAt = "2026-12-14T11:15:00Z",
+                updatedAt = "2026-12-14T11:15:00Z"
+            )
+            reimbursements.add(item)
+            return item
+        }
+
+        override suspend fun updateReimbursementStatus(
+            serverUrl: String,
+            token: String,
+            id: Long,
+            status: ReimbursementStatus
+        ): TaskCartReimbursement {
+            val idx = reimbursements.indexOfFirst { it.id == id }
+            val updated = reimbursements[idx].copy(status = status)
+            reimbursements[idx] = updated
+            return updated
+        }
+
+        override suspend fun deleteReimbursement(serverUrl: String, token: String, id: Long) {
+            reimbursements.removeAll { it.id == id }
+        }
+
+        override suspend fun fetchSettings(serverUrl: String, token: String): TaskCartSettings = settings
+
+        override suspend fun updateSettings(
+            serverUrl: String,
+            token: String,
+            settings: TaskCartSettings
+        ): TaskCartSettings {
+            this.settings = settings
+            return settings
+        }
+
+        override fun receiptImageUrl(serverUrl: String, id: Long): String =
+            "$serverUrl/api/taskcart/reimbursements/$id/receipt"
+    }
+}
