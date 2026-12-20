@@ -13,6 +13,7 @@ import com.homecore.taskcart.media.data.MediaEpisode
 import com.homecore.taskcart.media.data.MediaResolveRequest
 import com.homecore.taskcart.media.data.MediaStream
 import com.homecore.taskcart.media.data.MediaSubtitle
+import com.homecore.taskcart.media.data.MediaSubtitleSyncRequest
 import com.homecore.taskcart.media.data.MediaTitleDetail
 import com.homecore.taskcart.media.data.MediaTitleSummary
 import com.homecore.taskcart.media.data.MediaWsClient
@@ -49,7 +50,12 @@ data class MediaUiState(
     val selectedEpisode: MediaEpisode? = null,
     val streams: List<MediaStream> = emptyList(),
     val subtitles: List<MediaSubtitle> = emptyList(),
+    val subtitleGroups: Map<String, List<MediaSubtitle>> = emptyMap(),
+    val subtitleGroupIdx: Map<String, Int> = emptyMap(),
+    val activeSubNormLang: String? = null,
+    val activeStreamFilename: String? = null,
     val activeSubtitle: MediaSubtitle? = null,
+    val isSyncingSub: Boolean = false,
     val subtitleOffsetMs: Long = 0L,
     val config: MediaConfig = MediaConfig(),
     val isCastRemoteMode: Boolean = false,
@@ -109,13 +115,25 @@ class MediaViewModel(
                         }
                     }
                     is MediaWsEvent.SubtitleSyncResult -> {
-                        val offset = event.result.offsetMs
-                        playerEngine.setSubtitleDelayMs(offset)
-                        _uiState.update {
-                            it.copy(
-                                subtitleOffsetMs = offset,
-                                infoMessage = "Sincronia de legenda atualizada (${offset}ms)"
-                            )
+                        val err = event.result.error
+                        if (!err.isNullOrBlank()) {
+                            _uiState.update {
+                                it.copy(
+                                    isSyncingSub = false,
+                                    errorMessage = "Auto-Sync falhou: $err"
+                                )
+                            }
+                        } else {
+                            val offset = event.result.offsetMs
+                            val confPct = ((event.result.confidence ?: 0.0) * 100.0).toInt()
+                            playerEngine.setSubtitleDelayMs(offset)
+                            _uiState.update {
+                                it.copy(
+                                    isSyncingSub = false,
+                                    subtitleOffsetMs = offset,
+                                    infoMessage = "Sync aplicado: ${if (offset >= 0) "+" else ""}${offset}ms (${confPct}% confiança)"
+                                )
+                            }
                         }
                     }
                     is MediaWsEvent.SubtitleSwitch -> {
@@ -246,19 +264,26 @@ class MediaViewModel(
                 api.getSubtitles(
                     titleId = title.id,
                     season = targetEpisode?.season,
-                    episode = targetEpisode?.episode,
-                    lang = _uiState.value.config.preferredSubtitleLang
+                    episode = targetEpisode?.episode
                 )
             }
             streamsResult
                 .onSuccess { streams ->
                     val subs = subsResult.getOrDefault(emptyList())
-                    val defaultSub = subs.firstOrNull { it.isDefault } ?: subs.firstOrNull()
+                    val grouped = groupAndRankSubtitles(subs, null)
+                    val prefNorm = normalizeSubLang(_uiState.value.config.preferredSubtitleLang)
+                    val autoLang = if (_uiState.value.config.subtitleAutoSync) {
+                        grouped.keys.firstOrNull { it == prefNorm } ?: grouped.keys.firstOrNull()
+                    } else null
+                    val defaultSub = autoLang?.let { grouped[it]?.firstOrNull() }
                     _uiState.update {
                         it.copy(
                             isLoading = false,
                             streams = streams,
                             subtitles = subs,
+                            subtitleGroups = grouped,
+                            subtitleGroupIdx = emptyMap(),
+                            activeSubNormLang = autoLang,
                             activeSubtitle = defaultSub,
                             screen = MediaScreen.STREAMS
                         )
@@ -289,8 +314,17 @@ class MediaViewModel(
                 )
             }.onSuccess { resolved ->
                 val subs = resolved.subtitles.ifEmpty { _uiState.value.subtitles }
-                val activeSub = subs.firstOrNull { it.isDefault } ?: subs.firstOrNull()
-                val offset = activeSub?.offsetMs ?: _uiState.value.subtitleOffsetMs
+                val filename = resolved.filename ?: stream.title
+                val grouped = groupAndRankSubtitles(subs, filename)
+                val prefNorm = normalizeSubLang(_uiState.value.config.preferredSubtitleLang)
+                val autoLang = if (_uiState.value.config.subtitleAutoSync) {
+                    grouped.keys.firstOrNull { it == prefNorm } ?: grouped.keys.firstOrNull()
+                } else null
+                val activeSub = autoLang?.let { grouped[it]?.firstOrNull() }
+                val offset = activeSub?.offsetMs ?: 0L
+
+                val audioPriority = buildAudioPriorityList(title?.originalLanguage)
+                playerEngine.setPreferredAudioLangs(audioPriority)
                 playerEngine.load(resolved.url, headers = resolved.headers, startPositionMs = 0L)
                 playerEngine.setSubtitleUrl(activeSub?.url)
                 playerEngine.setSubtitleDelayMs(offset)
@@ -298,8 +332,13 @@ class MediaViewModel(
                     it.copy(
                         isLoading = false,
                         subtitles = subs,
+                        subtitleGroups = grouped,
+                        subtitleGroupIdx = emptyMap(),
+                        activeSubNormLang = autoLang,
+                        activeStreamFilename = filename,
                         activeSubtitle = activeSub,
                         subtitleOffsetMs = offset,
+                        isSyncingSub = false,
                         isCastRemoteMode = false,
                         screen = MediaScreen.PLAYER
                     )
@@ -502,6 +541,139 @@ class MediaViewModel(
                         subtitleId = current.activeSubtitle?.id
                     )
                 )
+            }
+        }
+    }
+
+    fun selectSubtitleLanguage(normLang: String, nextVariant: Boolean = false) {
+        val current = _uiState.value
+        val list = current.subtitleGroups[normLang] ?: return
+        if (list.isEmpty()) return
+        val curIdx = current.subtitleGroupIdx[normLang] ?: 0
+        val nextIdx = if (nextVariant && list.size > 1) (curIdx + 1) % list.size else curIdx
+        val sub = list[nextIdx]
+        val nextMap = current.subtitleGroupIdx.toMutableMap().apply { put(normLang, nextIdx) }
+        _uiState.update {
+            it.copy(
+                activeSubNormLang = normLang,
+                subtitleGroupIdx = nextMap,
+                activeSubtitle = sub,
+                subtitleOffsetMs = sub.offsetMs
+            )
+        }
+        selectSubtitle(sub)
+    }
+
+    fun disableSubtitles() {
+        _uiState.update {
+            it.copy(
+                activeSubNormLang = null,
+                activeSubtitle = null
+            )
+        }
+        playerEngine.setSubtitleUrl(null)
+    }
+
+    fun triggerAutoSync() {
+        val current = _uiState.value
+        val title = current.selectedTitle ?: return
+        val audioUrl = current.playerState.activeUrl ?: return
+        val sub = current.activeSubtitle
+        if (sub == null || sub.url.isBlank()) {
+            _uiState.update { it.copy(errorMessage = "Selecione uma legenda antes de sincronizar.") }
+            return
+        }
+        _uiState.update { it.copy(isSyncingSub = true, infoMessage = "Analisando fala vs legenda (Rust VAD)...") }
+        viewModelScope.launch {
+            runCatching {
+                api.triggerSubtitleSync(
+                    MediaSubtitleSyncRequest(
+                        imdbId = title.id,
+                        season = current.selectedEpisode?.season,
+                        episode = current.selectedEpisode?.episode,
+                        lang = sub.lang,
+                        audioUrl = audioUrl,
+                        subtitleUrl = sub.url,
+                        durationSeconds = (current.playerState.durationMs / 1000.0).takeIf { it > 0.0 },
+                        positionSeconds = (current.playerState.positionMs / 1000.0).coerceAtLeast(0.0)
+                    )
+                )
+            }.onFailure { err ->
+                _uiState.update { it.copy(isSyncingSub = false, errorMessage = "Auto-Sync erro: ${err.message}") }
+            }
+        }
+    }
+
+    private fun buildAudioPriorityList(originalLang: String?): List<String> {
+        val map = mapOf(
+            "jpn" to listOf("jpn", "ja"),
+            "eng" to listOf("eng", "en"),
+            "por" to listOf("por", "pob", "pt"),
+            "kor" to listOf("kor", "ko"),
+            "zho" to listOf("zho", "chi", "zh"),
+            "fra" to listOf("fra", "fre", "fr"),
+            "spa" to listOf("spa", "es"),
+            "deu" to listOf("deu", "ger", "de"),
+            "ita" to listOf("ita", "it"),
+            "rus" to listOf("rus", "ru")
+        )
+        val out = mutableListOf<String>()
+        val orig = originalLang?.trim()?.lowercase()?.takeIf { it.isNotBlank() }
+        if (orig != null) {
+            out.addAll(map[orig] ?: listOf(orig))
+        }
+        for (fb in listOf("eng", "en", "por", "pob", "pt")) {
+            if (fb !in out) out.add(fb)
+        }
+        return out
+    }
+
+    private fun normalizeSubLang(raw: String): String {
+        val l = raw.trim().lowercase()
+        return when {
+            l == "por" || l == "pob" || l == "pb" || l.startsWith("pt") || l.contains("portug") -> "pt"
+            l == "eng" || l.startsWith("en") || l.contains("english") || l.contains("ingl") -> "en"
+            else -> l
+        }
+    }
+
+    private fun scoreSubtitleCompat(sub: MediaSubtitle, videoFilename: String?): Int {
+        var score = 0
+        val langRaw = sub.lang.lowercase()
+        val label = (sub.label ?: sub.id).lowercase()
+        val src = sub.source.orEmpty().lowercase()
+        if (Regex("\b(sdh|hi|forced)\b").containsMatchIn(label)) score -= 25
+        if (langRaw == "pob" || langRaw == "pb" || langRaw.contains("pt-br") || langRaw.contains("br")) score += 12
+        score += when {
+            src.contains("opensubtitles") -> 4
+            src.contains("stremio") -> 3
+            src.contains("subdl") -> 2
+            else -> 0
+        }
+        if (!videoFilename.isNullOrBlank() && label.isNotBlank()) {
+            val vTokens = videoFilename.lowercase().split(Regex("[^a-z0-9]+")).filter { it.length >= 2 }.toSet()
+            val sTokens = label.split(Regex("[^a-z0-9]+")).filter { it.length >= 2 }
+            val tags = setOf("bluray", "bdrip", "brrip", "remux", "web", "webdl", "webrip", "hdtv", "1080p", "2160p", "720p", "4k", "hevc", "x265", "h265", "x264", "h264")
+            for (tok in sTokens) {
+                if (tok in vTokens) score += if (tok in tags) 10 else 4
+            }
+        }
+        return score
+    }
+
+    private fun groupAndRankSubtitles(subs: List<MediaSubtitle>, videoFilename: String?): Map<String, List<MediaSubtitle>> {
+        val allowed = setOf("en", "pt")
+        val grouped = mutableMapOf<String, MutableList<MediaSubtitle>>()
+        for (s in subs) {
+            val norm = normalizeSubLang(s.lang)
+            if (norm !in allowed || s.url.isBlank()) continue
+            grouped.getOrPut(norm) { mutableListOf() }.add(s)
+        }
+        val pref = normalizeSubLang(_uiState.value.config.preferredSubtitleLang)
+        val sortedKeys = grouped.keys.sortedWith(compareBy { if (it == pref) 0 else 1 })
+        return buildMap {
+            for (k in sortedKeys) {
+                put(k, grouped[k]!!.sortedByDescending { scoreSubtitleCompat(it, videoFilename) })
             }
         }
     }

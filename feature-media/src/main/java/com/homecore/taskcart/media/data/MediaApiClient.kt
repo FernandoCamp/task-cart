@@ -59,6 +59,7 @@ private data class BackendTitleItem(
     val rating: Double? = null,
     val genres: List<String> = emptyList(),
     @SerialName("runtime_minutes") val runtimeMinutes: Int? = null,
+    @SerialName("original_language") val originalLanguage: String? = null,
     val episodes: List<MediaEpisode> = emptyList()
 )
 
@@ -90,7 +91,8 @@ private data class BackendSubtitleItem(
     val lang: String = "pt-BR",
     val url: String = "",
     val source: String? = null,
-    val label: String? = null
+    val label: String? = null,
+    @SerialName("is_hearing_impaired") val isHearingImpaired: Boolean = false
 )
 
 class MediaApiClient(
@@ -183,6 +185,7 @@ class MediaApiClient(
             rating = item.rating,
             genres = item.genres,
             runtimeMinutes = item.runtimeMinutes,
+            originalLanguage = item.originalLanguage,
             episodes = item.episodes
         )
     }
@@ -250,7 +253,7 @@ class MediaApiClient(
                 put("type", "movie")
             }
             if (episode != null && episode > 0) put("episode", episode.toString())
-            if (!lang.isNullOrBlank()) put("lang", lang)
+            // Omit lang filter so both English & Portuguese are returned for clean grouping.
         }
         val body = execute(
             path = "/api/media/subtitles",
@@ -268,15 +271,54 @@ class MediaApiClient(
         }
     }
 
+    private var cachedAudioSyncJson: JsonObject = JsonObject(emptyMap())
+
     suspend fun getConfig(): MediaConfig = withContext(Dispatchers.IO) {
         val body = execute(path = "/api/media/config", method = "GET")
-        json.decodeFromString<MediaConfig>(body)
+        parseBackendConfig(body)
     }
 
     suspend fun patchConfig(patch: MediaConfigPatch): MediaConfig = withContext(Dispatchers.IO) {
-        val payload = json.encodeToString(patch)
-        val body = execute(path = "/api/media/config", method = "PATCH", bodyJson = payload)
-        json.decodeFromString<MediaConfig>(body)
+        val merged = cachedAudioSyncJson.toMutableMap()
+        patch.preferredSubtitleLang?.takeIf { it.isNotBlank() }?.let { pref ->
+            merged["default_subtitle_lang"] = kotlinx.serialization.json.JsonPrimitive(pref)
+            merged["fallback_subtitle_lang"] = kotlinx.serialization.json.JsonPrimitive(if (pref.startsWith("pt")) "en" else "pt-BR")
+        }
+        patch.subtitleAutoSync?.let { auto ->
+            merged["auto_select_subtitle"] = kotlinx.serialization.json.JsonPrimitive(auto)
+        }
+        val bodyObj = kotlinx.serialization.json.buildJsonObject {
+            put("section", kotlinx.serialization.json.JsonPrimitive("audio_sync"))
+            put("value", JsonObject(merged))
+        }
+        execute(path = "/api/media/config", method = "PATCH", bodyJson = json.encodeToString(bodyObj))
+        getConfig()
+    }
+
+    suspend fun triggerSubtitleSync(request: MediaSubtitleSyncRequest) = withContext(Dispatchers.IO) {
+        val payload = json.encodeToString(request)
+        execute(path = "/api/media/subtitles/sync", method = "POST", bodyJson = payload)
+    }
+
+    private fun parseBackendConfig(raw: String): MediaConfig {
+        val root = runCatching { json.parseToJsonElement(raw) as? JsonObject }.getOrNull()
+        val audioSync = root?.get("audio_sync") as? JsonObject
+        if (audioSync != null) {
+            cachedAudioSyncJson = audioSync
+        }
+        val prefSub = (audioSync?.get("default_subtitle_lang") as? kotlinx.serialization.json.JsonPrimitive)?.content
+            ?.takeIf { it.isNotBlank() } ?: "en"
+        val autoSub = (audioSync?.get("auto_select_subtitle") as? kotlinx.serialization.json.JsonPrimitive)?.content
+            ?.toBooleanStrictOrNull() ?: true
+        val rd = root?.get("real_debrid") as? JsonObject
+        val rdEnabled = (rd?.get("enabled") as? kotlinx.serialization.json.JsonPrimitive)?.content
+            ?.toBooleanStrictOrNull() ?: false
+        return MediaConfig(
+            preferredAudioLang = "original",
+            preferredSubtitleLang = prefSub,
+            subtitleAutoSync = autoSub,
+            debridConfigured = rdEnabled
+        )
     }
 
     private fun toSummary(item: BackendTitleItem): MediaTitleSummary = MediaTitleSummary(

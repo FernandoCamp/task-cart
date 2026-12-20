@@ -44,6 +44,7 @@ data class MediaTitleDetail(
     val rating: Double? = null,
     val genres: List<String> = emptyList(),
     @SerialName("runtime_minutes") val runtimeMinutes: Int? = null,
+    @SerialName("original_language") val originalLanguage: String? = null,
     val episodes: List<MediaEpisode> = emptyList()
 )
 
@@ -129,8 +130,8 @@ data class WatchProgressUpdate(
 @Serializable
 data class MediaConfig(
     @SerialName("preferred_quality") val preferredQuality: String = "1080p",
-    @SerialName("preferred_audio_lang") val preferredAudioLang: String = "en",
-    @SerialName("preferred_subtitle_lang") val preferredSubtitleLang: String = "pt-BR",
+    @SerialName("preferred_audio_lang") val preferredAudioLang: String = "original",
+    @SerialName("preferred_subtitle_lang") val preferredSubtitleLang: String = "en",
     @SerialName("auto_play_next") val autoPlayNext: Boolean = true,
     @SerialName("debrid_provider") val debridProvider: String = "",
     @SerialName("debrid_configured") val debridConfigured: Boolean = false,
@@ -203,6 +204,8 @@ data class SubtitleSyncResultPayload(
     @SerialName("subtitle_id") val subtitleId: String? = null,
     @SerialName("offset_ms") val offsetMs: Long = 0L,
     val confidence: Double? = null,
+    val method: String? = null,
+    val error: String? = null,
     val status: String? = null
 )
 
@@ -212,4 +215,18 @@ data class SubtitleSwitchPayload(
     val url: String? = null,
     val lang: String? = null,
     @SerialName("offset_ms") val offsetMs: Long = 0L
+)
+
+@Serializable
+data class MediaSubtitleSyncRequest(
+    @SerialName("imdb_id") val imdbId: String,
+    val season: Int? = null,
+    val episode: Int? = null,
+    val lang: String,
+    @SerialName("audio_url") val audioUrl: String,
+    @SerialName("subtitle_url") val subtitleUrl: String,
+    @SerialName("audio_index") val audioIndex: Int? = null,
+    @SerialName("duration_seconds") val durationSeconds: Double? = null,
+    @SerialName("position_seconds") val positionSeconds: Double? = null,
+    @SerialName("device_id") val deviceId: String? = null
 )

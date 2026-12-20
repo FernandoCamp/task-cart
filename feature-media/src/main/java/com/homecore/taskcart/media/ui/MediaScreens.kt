@@ -200,7 +200,9 @@ fun MediaRootApp(
                             onTogglePlayPause = viewModel::togglePlayPause,
                             onSeekBy = viewModel::seekBy,
                             onAdjustOffset = viewModel::adjustSubtitleOffset,
-                            onSelectSubtitle = viewModel::selectSubtitle,
+                            onAutoSync = viewModel::triggerAutoSync,
+                            onSelectSubLang = { lang, next -> viewModel.selectSubtitleLanguage(lang, next) },
+                            onDisableSubs = viewModel::disableSubtitles,
                             onToggleCast = viewModel::toggleCastToTv
                         )
                         MediaScreen.SETTINGS -> MediaSettingsScreen(
@@ -556,7 +558,9 @@ private fun MediaPlayerScreen(
     onTogglePlayPause: () -> Unit,
     onSeekBy: (Long) -> Unit,
     onAdjustOffset: (Long) -> Unit,
-    onSelectSubtitle: (com.homecore.taskcart.media.data.MediaSubtitle) -> Unit,
+    onAutoSync: () -> Unit,
+    onSelectSubLang: (String, Boolean) -> Unit,
+    onDisableSubs: () -> Unit,
     onToggleCast: () -> Unit
 ) {
     val positionMs = if (state.isCastRemoteMode) {
@@ -656,25 +660,63 @@ private fun MediaPlayerScreen(
         ) {
             Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Row(
+                    modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    Icon(Icons.Default.Subtitles, contentDescription = null)
-                    Text("Sincronia de legenda: ${state.subtitleOffsetMs} ms")
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Icon(Icons.Default.Subtitles, contentDescription = null)
+                        Text("Sincronia: ${if (state.subtitleOffsetMs >= 0) "+" else ""}${state.subtitleOffsetMs} ms")
+                    }
+                    Button(
+                        onClick = onAutoSync,
+                        enabled = !state.isSyncingSub && state.activeSubtitle != null,
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
+                    ) {
+                        Text(if (state.isSyncingSub) "Sincronizando..." else "Auto-Sync")
+                    }
                 }
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedButton(onClick = { onAdjustOffset(-500L) }) { Text("-500ms") }
-                    OutlinedButton(onClick = { onAdjustOffset(-100L) }) { Text("-100ms") }
-                    OutlinedButton(onClick = { onAdjustOffset(100L) }) { Text("+100ms") }
-                    OutlinedButton(onClick = { onAdjustOffset(500L) }) { Text("+500ms") }
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    OutlinedButton(onClick = { onAdjustOffset(-500L) }, contentPadding = PaddingValues(horizontal = 10.dp)) { Text("-500") }
+                    OutlinedButton(onClick = { onAdjustOffset(-100L) }, contentPadding = PaddingValues(horizontal = 10.dp)) { Text("-100") }
+                    OutlinedButton(onClick = { onAdjustOffset(100L) }, contentPadding = PaddingValues(horizontal = 10.dp)) { Text("+100") }
+                    OutlinedButton(onClick = { onAdjustOffset(500L) }, contentPadding = PaddingValues(horizontal = 10.dp)) { Text("+500") }
                 }
-                if (state.subtitles.isNotEmpty()) {
+                if (state.subtitleGroups.isNotEmpty()) {
                     LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        items(state.subtitles, key = { it.id.ifBlank { it.url } }) { sub ->
+                        items(state.subtitleGroups.keys.toList(), key = { it }) { normLang ->
+                            val list = state.subtitleGroups[normLang].orEmpty()
+                            val idx = state.subtitleGroupIdx[normLang] ?: 0
+                            val selected = state.activeSubNormLang == normLang && state.activeSubtitle != null
+                            val name = if (normLang == "en") "Inglês" else if (normLang == "pt") "Português" else normLang.uppercase()
+                            val suffix = if (list.size > 1) " (${idx + 1}/${list.size})" else ""
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                FilterChip(
+                                    selected = selected,
+                                    onClick = { onSelectSubLang(normLang, false) },
+                                    label = { Text("$name$suffix") }
+                                )
+                                if (selected && list.size > 1) {
+                                    OutlinedButton(
+                                        onClick = { onSelectSubLang(normLang, true) },
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
+                                    ) {
+                                        Text("↻ Outra")
+                                    }
+                                }
+                            }
+                        }
+                        item(key = "sub_off") {
                             FilterChip(
-                                selected = state.activeSubtitle?.id == sub.id,
-                                onClick = { onSelectSubtitle(sub) },
-                                label = { Text(sub.label ?: sub.lang) }
+                                selected = state.activeSubtitle == null,
+                                onClick = onDisableSubs,
+                                label = { Text("Desligada") }
                             )
                         }
                     }
@@ -734,13 +776,25 @@ private fun MediaSettingsScreen(
             )
         }
         item {
-            OutlinedTextField(
-                value = subLang,
-                onValueChange = { subLang = it },
-                label = { Text("Idioma de legenda") },
-                modifier = Modifier.fillMaxWidth(),
-                singleLine = true
-            )
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text("Idioma preferido de legenda", style = MaterialTheme.typography.labelLarge)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilterChip(
+                        selected = !subLang.lowercase().startsWith("pt"),
+                        onClick = { subLang = "en" },
+                        label = { Text("Inglês (en)") }
+                    )
+                    FilterChip(
+                        selected = subLang.lowercase().startsWith("pt"),
+                        onClick = { subLang = "pt-BR" },
+                        label = { Text("Português (pt-BR)") }
+                    )
+                }
+                Text(
+                    "Áudio padrão: idioma original → Inglês → Português",
+                    style = MaterialTheme.typography.bodySmall
+                )
+            }
         }
         item {
             OutlinedTextField(
@@ -767,7 +821,7 @@ private fun MediaSettingsScreen(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text("Auto-sincronizar legendas")
+                Text("Ativar legenda automaticamente por padrão")
                 Switch(checked = autoSync, onCheckedChange = { autoSync = it })
             }
         }

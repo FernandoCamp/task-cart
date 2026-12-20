@@ -36,6 +36,7 @@ interface MediaPlayerEngine {
     fun pause()
     fun seekTo(positionMs: Long)
     fun seekBy(deltaMs: Long)
+    fun setPreferredAudioLangs(langs: List<String>)
     fun setSubtitleUrl(url: String?)
     fun setSubtitleDelayMs(offsetMs: Long)
     fun release()
@@ -182,16 +183,27 @@ class MpvPlayerEngine(
         seekTo(_state.value.positionMs + deltaMs)
     }
 
+    override fun setPreferredAudioLangs(langs: List<String>) {
+        if (!initialized || langs.isEmpty()) return
+        val value = langs.joinToString(",")
+        runCatching { MPVLib.setPropertyString("alang", value) }
+            .onFailure { Log.w(TAG, "alang erro: ${it.message}") }
+    }
+
     override fun setSubtitleUrl(url: String?) {
         _state.value = _state.value.copy(activeSubtitleUrl = url)
-        if (initialized && !url.isNullOrBlank()) {
+        if (!initialized) return
+        if (!url.isNullOrBlank()) {
             runCatching { MPVLib.command(arrayOf("sub-add", url, "select")) }
                 .onFailure { Log.w(TAG, "sub-add erro: ${it.message}") }
+        } else {
+            runCatching { MPVLib.setPropertyString("sid", "no") }
+                .onFailure { Log.w(TAG, "sid=no erro: ${it.message}") }
         }
     }
 
     override fun setSubtitleDelayMs(offsetMs: Long) {
-        if (initialized) runCatching { MPVLib.setPropertyDouble("sub-delay", offsetMs / 1000.0) }
+        if (initialized) runCatching { MPVLib.setPropertyDouble("sub-delay", -offsetMs / 1000.0) }
         _state.value = _state.value.copy(subtitleDelayMs = offsetMs)
     }
 
