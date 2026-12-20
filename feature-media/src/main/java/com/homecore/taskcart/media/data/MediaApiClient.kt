@@ -5,6 +5,8 @@ import java.io.IOException
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.SerialName
+import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -20,6 +22,76 @@ class MediaApiException(
     val statusCode: Int,
     override val message: String
 ) : IOException(message)
+
+@Serializable
+private data class BackendContinueItem(
+    @SerialName("imdb_id") val imdbId: String = "",
+    val title: String = "",
+    @SerialName("media_type") val mediaType: String = "movie",
+    @SerialName("poster_url") val posterUrl: String? = null,
+    @SerialName("backdrop_url") val backdropUrl: String? = null,
+    val season: Int = 0,
+    val episode: Int = 0,
+    @SerialName("position_seconds") val positionSeconds: Long = 0L,
+    @SerialName("duration_seconds") val durationSeconds: Long = 0L,
+    @SerialName("updated_at") val updatedAt: String? = null
+)
+
+@Serializable
+private data class BackendHistoryUpsert(
+    @SerialName("imdb_id") val imdbId: String,
+    @SerialName("media_type") val mediaType: String,
+    val season: Int,
+    val episode: Int,
+    @SerialName("position_seconds") val positionSeconds: Int,
+    @SerialName("duration_seconds") val durationSeconds: Int
+)
+
+@Serializable
+private data class BackendTitleItem(
+    @SerialName("imdb_id") val imdbId: String = "",
+    @SerialName("media_type") val mediaType: String = "movie",
+    val title: String = "",
+    val year: Int? = null,
+    val overview: String? = null,
+    @SerialName("poster_url") val posterUrl: String? = null,
+    @SerialName("backdrop_url") val backdropUrl: String? = null,
+    val rating: Double? = null,
+    val genres: List<String> = emptyList(),
+    @SerialName("runtime_minutes") val runtimeMinutes: Int? = null,
+    val episodes: List<MediaEpisode> = emptyList()
+)
+
+@Serializable
+private data class BackendParsedRelease(
+    val resolution: String? = null,
+    val hdr: String? = null,
+    val codec: String? = null,
+    @SerialName("size_gb") val sizeGb: Double? = null
+)
+
+@Serializable
+private data class BackendStreamItem(
+    val indexer: String = "",
+    val title: String = "",
+    @SerialName("raw_name") val rawName: String = "",
+    @SerialName("info_hash") val infoHash: String? = null,
+    val url: String? = null,
+    val seeders: Int? = null,
+    @SerialName("file_idx") val fileIdx: Int? = null,
+    val parsed: BackendParsedRelease? = null,
+    val score: Int = 0,
+    @SerialName("cached_rd") val cachedRd: Boolean = false
+)
+
+@Serializable
+private data class BackendSubtitleItem(
+    val id: String = "",
+    val lang: String = "pt-BR",
+    val url: String = "",
+    val source: String? = null,
+    val label: String? = null
+)
 
 class MediaApiClient(
     private val authProvider: MediaAuthProvider,
@@ -37,37 +109,82 @@ class MediaApiClient(
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
 
     suspend fun getContinueWatching(): List<WatchHistoryEntry> = withContext(Dispatchers.IO) {
-        val body = execute(path = "/api/media/watch-history", method = "GET")
-        decodeList(body, "items", "history", "results")
+        val body = execute(
+            path = "/api/media/continue",
+            method = "GET",
+            queryParams = mapOf("limit" to "20")
+        )
+        decodeList<BackendContinueItem>(body, "items").map { item ->
+            WatchHistoryEntry(
+                id = "${item.imdbId}:${item.season}:${item.episode}",
+                titleId = item.imdbId,
+                title = item.title,
+                type = item.mediaType,
+                posterUrl = item.posterUrl,
+                backdropUrl = item.backdropUrl,
+                season = item.season.takeIf { it > 0 },
+                episode = item.episode.takeIf { it > 0 },
+                positionMs = item.positionSeconds * 1000L,
+                durationMs = item.durationSeconds * 1000L,
+                updatedAt = item.updatedAt
+            )
+        }
     }
 
     suspend fun updateWatchHistory(update: WatchProgressUpdate) = withContext(Dispatchers.IO) {
-        val payload = json.encodeToString(update)
-        execute(path = "/api/media/watch-history", method = "POST", bodyJson = payload)
+        val payload = json.encodeToString(
+            BackendHistoryUpsert(
+                imdbId = update.titleId,
+                mediaType = update.type,
+                season = update.season ?: 0,
+                episode = update.episode ?: 0,
+                positionSeconds = (update.positionMs / 1000L).toInt(),
+                durationSeconds = (update.durationMs / 1000L).toInt()
+            )
+        )
+        execute(path = "/api/media/history", method = "PUT", bodyJson = payload)
     }
 
     suspend fun getCatalog(query: String? = null, type: String? = null): List<MediaTitleSummary> =
         withContext(Dispatchers.IO) {
+            val effectiveQuery = query?.trim().orEmpty().ifBlank { "a" }
             val params = buildMap {
-                if (!query.isNullOrBlank()) put("q", query.trim())
+                put("q", effectiveQuery)
+                put("limit", "24")
                 if (!type.isNullOrBlank()) put("type", type.trim())
             }
-            val body = execute(path = "/api/media/catalog", method = "GET", queryParams = params)
-            decodeList(body, "items", "results", "titles")
+            val body = execute(path = "/api/media/search", method = "GET", queryParams = params)
+            decodeList<BackendTitleItem>(body, "items").map(::toSummary)
         }
 
     suspend fun searchTitles(query: String): List<MediaTitleSummary> = withContext(Dispatchers.IO) {
+        val trimmed = query.trim()
+        if (trimmed.isBlank()) return@withContext emptyList()
         val body = execute(
             path = "/api/media/search",
             method = "GET",
-            queryParams = mapOf("q" to query.trim())
+            queryParams = mapOf("q" to trimmed, "limit" to "24")
         )
-        decodeList(body, "items", "results", "titles")
+        decodeList<BackendTitleItem>(body, "items").map(::toSummary)
     }
 
     suspend fun getTitleDetail(titleId: String): MediaTitleDetail = withContext(Dispatchers.IO) {
         val body = execute(path = "/api/media/titles/$titleId", method = "GET")
-        json.decodeFromString<MediaTitleDetail>(body)
+        val item = json.decodeFromString<BackendTitleItem>(body)
+        MediaTitleDetail(
+            id = item.imdbId,
+            imdbId = item.imdbId,
+            type = item.mediaType,
+            title = item.title,
+            year = item.year,
+            overview = item.overview,
+            posterUrl = item.posterUrl,
+            backdropUrl = item.backdropUrl,
+            rating = item.rating,
+            genres = item.genres,
+            runtimeMinutes = item.runtimeMinutes,
+            episodes = item.episodes
+        )
     }
 
     suspend fun getStreams(
@@ -76,19 +193,43 @@ class MediaApiClient(
         episode: Int? = null
     ): List<MediaStream> = withContext(Dispatchers.IO) {
         val params = buildMap {
-            season?.let { put("season", it.toString()) }
-            episode?.let { put("episode", it.toString()) }
+            put("imdb_id", titleId)
+            if (season != null && season > 0) {
+                put("type", "series")
+                put("season", season.toString())
+            } else {
+                put("type", "movie")
+            }
+            if (episode != null && episode > 0) put("episode", episode.toString())
         }
         val body = execute(
-            path = "/api/media/titles/$titleId/streams",
+            path = "/api/media/streams",
             method = "GET",
             queryParams = params
         )
-        decodeList(body, "streams", "items", "results")
+        decodeList<BackendStreamItem>(body, "streams").mapIndexed { idx, s ->
+            val qualityParts = listOfNotNull(s.parsed?.resolution, s.parsed?.hdr, s.parsed?.codec)
+            MediaStream(
+                id = s.infoHash ?: "${s.indexer}-$idx",
+                title = s.title.ifBlank { s.rawName },
+                name = s.rawName.ifBlank { s.indexer },
+                url = s.url,
+                infoHash = s.infoHash,
+                fileIdx = s.fileIdx,
+                quality = qualityParts.joinToString(" · ").ifBlank { null },
+                size = s.parsed?.sizeGb?.let { String.format("%.2f GB", it) },
+                seeders = s.seeders,
+                cached = s.cachedRd || !s.url.isNullOrBlank(),
+                source = s.indexer
+            )
+        }
     }
 
     suspend fun resolveStream(request: MediaResolveRequest): MediaResolveResponse =
         withContext(Dispatchers.IO) {
+            if (!request.url.isNullOrBlank() && request.infoHash.isNullOrBlank()) {
+                return@withContext MediaResolveResponse(url = request.url, filename = request.title)
+            }
             val payload = json.encodeToString(request)
             val body = execute(path = "/api/media/resolve", method = "POST", bodyJson = payload)
             json.decodeFromString<MediaResolveResponse>(body)
@@ -101,16 +242,30 @@ class MediaApiClient(
         lang: String? = null
     ): List<MediaSubtitle> = withContext(Dispatchers.IO) {
         val params = buildMap {
-            season?.let { put("season", it.toString()) }
-            episode?.let { put("episode", it.toString()) }
+            put("imdb_id", titleId)
+            if (season != null && season > 0) {
+                put("type", "series")
+                put("season", season.toString())
+            } else {
+                put("type", "movie")
+            }
+            if (episode != null && episode > 0) put("episode", episode.toString())
             if (!lang.isNullOrBlank()) put("lang", lang)
         }
         val body = execute(
-            path = "/api/media/titles/$titleId/subtitles",
+            path = "/api/media/subtitles",
             method = "GET",
             queryParams = params
         )
-        decodeList(body, "subtitles", "items", "results")
+        decodeList<BackendSubtitleItem>(body, "subtitles").map { s ->
+            MediaSubtitle(
+                id = s.id,
+                lang = s.lang,
+                label = s.label ?: "${s.lang} · ${s.source.orEmpty()}",
+                url = s.url,
+                source = s.source
+            )
+        }
     }
 
     suspend fun getConfig(): MediaConfig = withContext(Dispatchers.IO) {
@@ -123,6 +278,19 @@ class MediaApiClient(
         val body = execute(path = "/api/media/config", method = "PATCH", bodyJson = payload)
         json.decodeFromString<MediaConfig>(body)
     }
+
+    private fun toSummary(item: BackendTitleItem): MediaTitleSummary = MediaTitleSummary(
+        id = item.imdbId,
+        imdbId = item.imdbId,
+        type = item.mediaType,
+        title = item.title,
+        year = item.year,
+        overview = item.overview,
+        posterUrl = item.posterUrl,
+        backdropUrl = item.backdropUrl,
+        rating = item.rating,
+        genres = item.genres
+    )
 
     private suspend fun execute(
         path: String,
@@ -156,10 +324,19 @@ class MediaApiClient(
 
         httpClient.newCall(requestBuilder.build()).execute().use { response ->
             val rawBody = response.body?.string().orEmpty()
+            val contentType = response.header("Content-Type").orEmpty()
+            if (contentType.contains("text/html", ignoreCase = true) ||
+                rawBody.trimStart().startsWith("<html", ignoreCase = true)
+            ) {
+                throw MediaApiException(
+                    statusCode = response.code,
+                    message = "Servidor respondeu HTML em $path (verifique se está usando http://192.168.0.56:8090 na LAN)"
+                )
+            }
             if (!response.isSuccessful) {
                 throw MediaApiException(
                     statusCode = response.code,
-                    message = rawBody.ifBlank { "HTTP ${response.code} em $path" }
+                    message = rawBody.take(240).ifBlank { "HTTP ${response.code} em $path" }
                 )
             }
             return rawBody
