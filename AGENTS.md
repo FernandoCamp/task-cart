@@ -85,3 +85,27 @@ $env:ANDROID_HOME = "C:\Users\ferna\AppData\Local\Android\Sdk"
 ./gradlew assembleDebug
 ./gradlew connectedDebugAndroidTest
 ```
+
+---
+
+## 6. Release Rápida & Auto-Updater (GitHub Releases)
+- **Repositório Público**: `https://github.com/FernandoCamp/task-cart`
+- **Fonte de Versão do App**: `https://github.com/FernandoCamp/task-cart/releases/latest/download/version.json`
+- **Módulo Isolado**: `app/src/main/java/com/homecore/taskcart/update/` (`UpdateManager`, `UpdateCheckWorker`, `UpdateVerifier`, `UpdatePreferences`, `UpdateNotifier`, `UpdateModels`).
+- **ABI / Tamanho**: `ndk { abiFilters += "arm64-v8a" }` ativo em `app/build.gradle.kts` (~38 MB).
+- **Backup da Keystore**: armazenado exclusivamente em `fernando@192.168.0.56:~/taskcart-signing/` (`taskcart-release.jks` + `.env` com `chmod 600`) e nos 4 secrets do GitHub Actions (`KEYSTORE_BASE64`, `KEYSTORE_PASSWORD`, `KEY_ALIAS`, `KEY_PASSWORD`). Nunca commitar keystores ou senhas.
+- **Publicar Nova Versão (preferir os scripts locais — ~35s em cache quente vs ~4m no GitHub Actions):**
+  - **No mini-pc (`~/task-cart`)**:
+    ```bash
+    ./scripts/release.sh --version 1.0.2
+    # opcional: --code <int>, --dry-run, --skip-git-push
+    ```
+  - **No PC (`HomeApp`)**:
+    ```powershell
+    .\scripts\release.ps1 -VersionName 1.0.2
+    # opcional: -VersionCode <int>, -DryRun, -SkipGitPush
+    ```
+- Ambos os scripts incrementam `versionCode`/`versionName` em `app/build.gradle.kts`, assinam com a keystore de `~/taskcart-signing/`, calculam o SHA-256, geram `version.json`, fazem commit/push em `master` e publicam a release via `gh release create`.
+- O app instalado no celular verifica automaticamente em foreground ao abrir e via `WorkManager` a cada 6h, baixa para `cacheDir/updates/`, valida o SHA-256, solicita permissão de fontes desconhecidas se necessário e abre o instalador (sem loop na mesma sessão).
+- **Fallback CI**: `.github/workflows/release.yml` também publica automaticamente ao dar push em tags `v*` ou via `workflow_dispatch`.
+
