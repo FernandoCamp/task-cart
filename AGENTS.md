@@ -107,5 +107,6 @@ $env:ANDROID_HOME = "C:\Users\ferna\AppData\Local\Android\Sdk"
     ```
 - Ambos os scripts incrementam `versionCode`/`versionName` em `app/build.gradle.kts`, assinam com a keystore de `~/taskcart-signing/`, calculam o SHA-256, geram `version.json`, fazem commit/push em `master` e publicam a release via `gh release create`.
 - O app instalado no celular verifica automaticamente em foreground ao abrir e via `WorkManager` a cada 6h, baixa para `cacheDir/updates/`, valida o SHA-256, solicita permissão de fontes desconhecidas se necessário e abre o instalador (sem loop na mesma sessão).
+- **Regra Obrigatória — Sempre Publicar a Release**: ao concluir qualquer alteração de código no app (funcionalidade, correção ou ajuste visual) e após validar com `./gradlew testDebugUnitTest compileDebugKotlin`, o agente **DEVE** commitar as mudanças e publicar uma nova release automaticamente com `./scripts/release.sh --version <próxima versão>` (incrementando o patch, ex.: `1.0.5` → `1.0.6`), sem esperar o usuário pedir. Ao final, informar o link, o `versionCode` e o SHA-256 da release.
 - **Fallback CI**: `.github/workflows/release.yml` também publica automaticamente ao dar push em tags `v*` ou via `workflow_dispatch`.
 

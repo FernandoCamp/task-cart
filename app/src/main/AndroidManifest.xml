@@ -40,6 +40,29 @@
             </intent-filter>
         </activity>
 
+        <!-- Popup de microfone rápido (funciona sobre a tela de bloqueio). Atribua em
+             Configurações > Recursos avançados > Tecla lateral > Pressionar duas vezes. -->
+        <activity
+            android:name=".VoiceQuickCaptureActivity"
+            android:exported="true"
+            android:label="TaskCart Voz"
+            android:icon="@mipmap/ic_launcher"
+            android:launchMode="singleTask"
+            android:taskAffinity=""
+            android:excludeFromRecents="true"
+            android:showWhenLocked="true"
+            android:turnScreenOn="true"
+            android:theme="@style/Theme.TaskCart.Overlay">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="com.homecore.taskcart.action.VOICE_CAPTURE" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+        </activity>
+
         <provider
             android:name="androidx.core.content.FileProvider"
             android:authorities="${applicationId}.fileprovider"
