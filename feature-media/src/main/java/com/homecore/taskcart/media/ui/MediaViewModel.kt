@@ -32,6 +32,7 @@ import kotlinx.coroutines.launch
 
 enum class MediaScreen {
     HOME,
+    SEARCH,
     DETAIL,
     STREAMS,
     PLAYER,
@@ -458,6 +459,104 @@ class MediaViewModel(
         }
     }
 
+    fun playBestStream(episode: MediaEpisode? = null) {
+        val title = _uiState.value.selectedTitle ?: return
+        val targetEpisode = episode ?: _uiState.value.selectedEpisode
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    isLoading = true,
+                    errorMessage = null,
+                    selectedEpisode = targetEpisode,
+                    infoMessage = "Preparando melhor fonte..."
+                )
+            }
+            val streamsResult = runCatching {
+                api.getStreams(
+                    titleId = title.id,
+                    season = targetEpisode?.season,
+                    episode = targetEpisode?.episode
+                )
+            }
+            val subsResult = runCatching {
+                api.getSubtitles(
+                    titleId = title.id,
+                    season = targetEpisode?.season,
+                    episode = targetEpisode?.episode
+                )
+            }
+            streamsResult
+                .onSuccess { streams ->
+                    val subs = subsResult.getOrDefault(emptyList())
+                    val grouped = groupAndRankSubtitles(subs, null)
+                    val prefNorm = normalizeSubLang(_uiState.value.config.preferredSubtitleLang)
+                    val autoLang = if (_uiState.value.config.subtitleAutoSync) {
+                        grouped.keys.firstOrNull { it == prefNorm } ?: grouped.keys.firstOrNull()
+                    } else null
+                    val defaultSub = autoLang?.let { grouped[it]?.firstOrNull() }
+                    _uiState.update {
+                        it.copy(
+                            streams = streams,
+                            subtitles = subs,
+                            subtitleGroups = grouped,
+                            subtitleGroupIdx = emptyMap(),
+                            activeSubNormLang = autoLang,
+                            activeSubtitle = defaultSub
+                        )
+                    }
+                    val best = streams.sortedByDescending {
+                        (if (it.cached == true || !it.url.isNullOrBlank()) 10_000 else 0) + (it.seeders ?: 0)
+                    }.firstOrNull()
+                    if (best != null) {
+                        playStream(best)
+                    } else {
+                        _uiState.update {
+                            it.copy(
+                                isLoading = false,
+                                errorMessage = "Nenhuma fonte disponível para este título."
+                            )
+                        }
+                    }
+                }
+                .onFailure { err ->
+                    _uiState.update { it.copy(isLoading = false, errorMessage = err.message) }
+                }
+        }
+    }
+
+    fun openHome() {
+        _uiState.update { it.copy(screen = MediaScreen.HOME, errorMessage = null) }
+    }
+
+    fun openSearch() {
+        _uiState.update { it.copy(screen = MediaScreen.SEARCH, errorMessage = null) }
+    }
+
+    fun seekTo(positionMs: Long) {
+        val current = _uiState.value
+        if (current.isCastRemoteMode) {
+            wsClient.sendControlCommand(
+                ControlCommandPayload(command = "seek", positionMs = positionMs),
+                targetDeviceId = current.config.tvDeviceId
+            )
+        } else {
+            playerEngine.seekTo(positionMs)
+            broadcastPlaybackState()
+        }
+    }
+
+    fun setPlaybackSpeed(speed: Float) {
+        playerEngine.setSpeed(speed)
+    }
+
+    fun selectAudioTrack(trackId: Int) {
+        playerEngine.setAudioTrack(trackId)
+    }
+
+    fun refreshAudioTracks() {
+        playerEngine.refreshAudioTracks()
+    }
+
     fun openSettings() {
         _uiState.update { it.copy(screen = MediaScreen.SETTINGS) }
         viewModelScope.launch {
@@ -488,9 +587,10 @@ class MediaViewModel(
     fun navigateBack() {
         val next = when (_uiState.value.screen) {
             MediaScreen.HOME -> MediaScreen.HOME
+            MediaScreen.SEARCH -> MediaScreen.HOME
             MediaScreen.DETAIL -> MediaScreen.HOME
             MediaScreen.STREAMS -> MediaScreen.DETAIL
-            MediaScreen.PLAYER -> MediaScreen.STREAMS
+            MediaScreen.PLAYER -> MediaScreen.DETAIL
             MediaScreen.SETTINGS -> MediaScreen.HOME
         }
         _uiState.update { it.copy(screen = next, errorMessage = null) }
@@ -642,7 +742,7 @@ class MediaViewModel(
         val langRaw = sub.lang.lowercase()
         val label = (sub.label ?: sub.id).lowercase()
         val src = sub.source.orEmpty().lowercase()
-        if (Regex("\b(sdh|hi|forced)\b").containsMatchIn(label)) score -= 25
+        if (Regex("\\b(sdh|hi|forced)\\b").containsMatchIn(label)) score -= 25
         if (langRaw == "pob" || langRaw == "pb" || langRaw.contains("pt-br") || langRaw.contains("br")) score += 12
         score += when {
             src.contains("opensubtitles") -> 4

@@ -15,12 +15,22 @@ data class MpvOptions(
     val cacheSecs: Int = 30
 )
 
+data class AudioTrackInfo(
+    val id: Int,
+    val lang: String? = null,
+    val title: String? = null,
+    val selected: Boolean = false
+)
+
 data class PlayerSnapshot(
     val isReady: Boolean = false,
     val isPlaying: Boolean = false,
     val positionMs: Long = 0L,
     val durationMs: Long = 0L,
     val subtitleDelayMs: Long = 0L,
+    val speed: Float = 1.0f,
+    val audioTracks: List<AudioTrackInfo> = emptyList(),
+    val selectedAudioTrackId: Int? = null,
     val activeUrl: String? = null,
     val activeSubtitleUrl: String? = null,
     val nativeAvailable: Boolean = false,
@@ -36,7 +46,10 @@ interface MediaPlayerEngine {
     fun pause()
     fun seekTo(positionMs: Long)
     fun seekBy(deltaMs: Long)
+    fun setSpeed(speed: Float) {}
     fun setPreferredAudioLangs(langs: List<String>)
+    fun setAudioTrack(trackId: Int) {}
+    fun refreshAudioTracks() {}
     fun setSubtitleUrl(url: String?)
     fun setSubtitleDelayMs(offsetMs: Long)
     fun release()
@@ -135,7 +148,7 @@ class MpvPlayerEngine(
         if (!initialized) {
             pendingUrl = url
             pendingStartMs = startPositionMs
-            _state.value = _state.value.copy(activeUrl = url, statusMessage = "Aguardando libmpv...")
+            _state.value = _state.value.copy(activeUrl = url, statusMessage = "Carregando vídeo...")
             return
         }
         runCatching {
@@ -150,10 +163,13 @@ class MpvPlayerEngine(
                 MPVLib.command(arrayOf("loadfile", url, "replace"))
             }
             MPVLib.setPropertyBoolean("pause", false)
+            MPVLib.setPropertyDouble("speed", _state.value.speed.toDouble())
             _state.value = _state.value.copy(
                 activeUrl = url,
                 positionMs = startPositionMs.coerceAtLeast(0L),
                 isPlaying = true,
+                audioTracks = emptyList(),
+                selectedAudioTrackId = null,
                 statusMessage = null
             )
         }.onFailure { err ->
@@ -183,11 +199,51 @@ class MpvPlayerEngine(
         seekTo(_state.value.positionMs + deltaMs)
     }
 
+    override fun setSpeed(speed: Float) {
+        val clamped = speed.coerceIn(0.5f, 2.5f)
+        if (initialized) runCatching { MPVLib.setPropertyDouble("speed", clamped.toDouble()) }
+        _state.value = _state.value.copy(speed = clamped)
+    }
+
     override fun setPreferredAudioLangs(langs: List<String>) {
         if (!initialized || langs.isEmpty()) return
         val value = langs.joinToString(",")
         runCatching { MPVLib.setPropertyString("alang", value) }
             .onFailure { Log.w(TAG, "alang erro: ${it.message}") }
+    }
+
+    override fun setAudioTrack(trackId: Int) {
+        if (initialized) {
+            runCatching { MPVLib.setPropertyInt("aid", trackId) }
+                .onFailure { Log.w(TAG, "aid erro: ${it.message}") }
+        }
+        val updated = _state.value.audioTracks.map { it.copy(selected = it.id == trackId) }
+        _state.value = _state.value.copy(
+            selectedAudioTrackId = trackId,
+            audioTracks = updated
+        )
+    }
+
+    override fun refreshAudioTracks() {
+        if (!initialized) return
+        runCatching {
+            val count = MPVLib.getPropertyInt("track-list/count") ?: 0
+            val activeAid = MPVLib.getPropertyInt("aid")
+            val found = mutableListOf<AudioTrackInfo>()
+            for (i in 0 until count) {
+                val type = MPVLib.getPropertyString("track-list/$i/type")
+                if (type != "audio") continue
+                val id = MPVLib.getPropertyInt("track-list/$i/id") ?: continue
+                val lang = MPVLib.getPropertyString("track-list/$i/lang")
+                val title = MPVLib.getPropertyString("track-list/$i/title")
+                val sel = MPVLib.getPropertyBoolean("track-list/$i/selected") == true || id == activeAid
+                found.add(AudioTrackInfo(id = id, lang = lang, title = title, selected = sel))
+            }
+            _state.value = _state.value.copy(
+                audioTracks = found,
+                selectedAudioTrackId = found.firstOrNull { it.selected }?.id ?: activeAid
+            )
+        }.onFailure { Log.w(TAG, "refreshAudioTracks erro: ${it.message}") }
     }
 
     override fun setSubtitleUrl(url: String?) {
@@ -242,7 +298,9 @@ class MpvPlayerEngine(
     }
 
     override fun event(eventId: Int) {
-        if (eventId == MPVLib.MPV_EVENT_END_FILE) {
+        if (eventId == MPVLib.MPV_EVENT_FILE_LOADED) {
+            refreshAudioTracks()
+        } else if (eventId == MPVLib.MPV_EVENT_END_FILE) {
             _state.value = _state.value.copy(isPlaying = false)
         }
     }
