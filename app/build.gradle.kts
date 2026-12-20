@@ -18,6 +18,10 @@ android {
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
+        ndk {
+            abiFilters += "arm64-v8a"
+        }
+
         val updateVersionUrl = (System.getenv("TASKCART_UPDATE_VERSION_URL")
             ?: "https://github.com/FernandoCamp/task-cart/releases/latest/download/version.json")
             .replace("\"", "\\\"")
