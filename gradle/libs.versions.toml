@@ -19,7 +19,7 @@ browser = "1.8.0"
 mlkitTextRecognition = "16.0.1"
 mediapipeTasksGenai = "0.10.22"
 glance = "1.1.1"
-libmpv = "1.1.0"
+libmpv = "0.5.1"
 
 [libraries]
 androidx-core-ktx = { group = "androidx.core", name = "core-ktx", version.ref = "coreKtx" }
