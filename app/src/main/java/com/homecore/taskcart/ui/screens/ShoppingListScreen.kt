@@ -25,8 +25,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import com.homecore.taskcart.data.model.ItemKind
+import com.homecore.taskcart.data.model.ItemListFilter
 import com.homecore.taskcart.data.model.TaskCartItem
 import com.homecore.taskcart.data.model.isWithinLastDays
+import com.homecore.taskcart.data.model.matchesFilter
 import com.homecore.taskcart.ui.TaskCartUiState
 import com.homecore.taskcart.ui.components.EmptySectionCard
 import com.homecore.taskcart.ui.components.SectionHeaderWithBadge
@@ -34,9 +36,11 @@ import com.homecore.taskcart.ui.components.ShoppingItemCard
 import com.homecore.taskcart.ui.components.TaskCartFilterChip
 import com.homecore.taskcart.ui.components.TaskCartMainTopBar
 
-private enum class ShoppingFilter(val label: String) {
-    ALL("Todos"),
-    URGENT("Urgentes")
+private enum class ShoppingFilter(val label: String, val filter: ItemListFilter) {
+    ALL("Todos", ItemListFilter.ALL),
+    URGENT("Urgentes", ItemListFilter.URGENT),
+    ASSIGNED_TO_ME("Para mim", ItemListFilter.ASSIGNED_TO_ME),
+    OVERDUE("Atrasados", ItemListFilter.OVERDUE)
 }
 
 @Composable
@@ -47,10 +51,11 @@ fun ShoppingListScreen(
 ) {
     var selectedFilter by rememberSaveable { mutableStateOf(ShoppingFilter.ALL) }
 
+    val currentUserId = uiState.currentUser?.id
     val usersById = uiState.usersById
     val shoppingItems = uiState.items.filter { it.kind == ItemKind.SHOPPING }
     val pending = shoppingItems.filter {
-        !it.completed && (selectedFilter == ShoppingFilter.ALL || it.urgent)
+        !it.completed && it.matchesFilter(selectedFilter.filter, currentUserId)
     }
     val recentCompleted = shoppingItems.filter {
         it.completed && isWithinLastDays(it.completedAt ?: it.updatedAt, days = 3L)
@@ -103,13 +108,13 @@ fun ShoppingListScreen(
 
             if (pending.isEmpty()) {
                 item {
-                    EmptySectionCard(
-                        if (selectedFilter == ShoppingFilter.URGENT) {
-                            "Nenhum item urgente na lista de compras"
-                        } else {
-                            "Nenhum item pendente na lista de compras"
-                        }
-                    )
+                    val emptyMessage = when (selectedFilter) {
+                        ShoppingFilter.ALL -> "Nenhum item pendente na lista de compras"
+                        ShoppingFilter.URGENT -> "Nenhum item urgente na lista de compras"
+                        ShoppingFilter.ASSIGNED_TO_ME -> "Nenhum item atribuído a você"
+                        ShoppingFilter.OVERDUE -> "Nenhum item atrasado na lista de compras"
+                    }
+                    EmptySectionCard(emptyMessage)
                 }
             } else {
                 items(pending, key = { "shop_p_${it.id}" }) { item ->

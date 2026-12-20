@@ -315,3 +315,29 @@ fun computeReminderDelayMillis(
     val delay = instant.toEpochMilli() - nowMillis
     return if (delay > 0L) delay else null
 }
+
+fun isReminderOverdue(
+    isoTimestamp: String?,
+    nowMillis: Long = System.currentTimeMillis()
+): Boolean {
+    val instant = parseIsoInstant(isoTimestamp) ?: return false
+    return instant.toEpochMilli() < nowMillis
+}
+
+enum class ItemListFilter {
+    ALL,
+    URGENT,
+    ASSIGNED_TO_ME,
+    OVERDUE
+}
+
+fun TaskCartItem.matchesFilter(
+    filter: ItemListFilter,
+    currentUserId: Long?,
+    nowMillis: Long = System.currentTimeMillis()
+): Boolean = when (filter) {
+    ItemListFilter.ALL -> true
+    ItemListFilter.URGENT -> urgent
+    ItemListFilter.ASSIGNED_TO_ME -> currentUserId != null && assignedToUserId == currentUserId
+    ItemListFilter.OVERDUE -> !completed && isReminderOverdue(reminderAt, nowMillis)
+}

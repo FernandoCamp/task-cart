@@ -25,8 +25,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import com.homecore.taskcart.data.model.ItemKind
+import com.homecore.taskcart.data.model.ItemListFilter
 import com.homecore.taskcart.data.model.TaskCartItem
 import com.homecore.taskcart.data.model.isWithinLastDays
+import com.homecore.taskcart.data.model.matchesFilter
 import com.homecore.taskcart.ui.TaskCartUiState
 import com.homecore.taskcart.ui.components.EmptySectionCard
 import com.homecore.taskcart.ui.components.SectionHeaderWithBadge
@@ -34,9 +36,11 @@ import com.homecore.taskcart.ui.components.TaskCartFilterChip
 import com.homecore.taskcart.ui.components.TaskCartMainTopBar
 import com.homecore.taskcart.ui.components.TaskItemCard
 
-private enum class TaskFilter(val label: String) {
-    ALL("Todas"),
-    URGENT("Urgentes")
+private enum class TaskFilter(val label: String, val filter: ItemListFilter) {
+    ALL("Todas", ItemListFilter.ALL),
+    URGENT("Urgentes", ItemListFilter.URGENT),
+    ASSIGNED_TO_ME("Para mim", ItemListFilter.ASSIGNED_TO_ME),
+    OVERDUE("Atrasadas", ItemListFilter.OVERDUE)
 }
 
 @Composable
@@ -47,10 +51,11 @@ fun TaskListScreen(
 ) {
     var selectedFilter by rememberSaveable { mutableStateOf(TaskFilter.ALL) }
 
+    val currentUserId = uiState.currentUser?.id
     val usersById = uiState.usersById
     val allTasks = uiState.items.filter { it.kind == ItemKind.TASK }
     val pending = allTasks.filter {
-        !it.completed && (selectedFilter == TaskFilter.ALL || it.urgent)
+        !it.completed && it.matchesFilter(selectedFilter.filter, currentUserId)
     }
     val recentCompleted = allTasks.filter {
         it.completed && isWithinLastDays(it.completedAt ?: it.updatedAt, days = 3L)
@@ -103,13 +108,13 @@ fun TaskListScreen(
 
             if (pending.isEmpty()) {
                 item {
-                    EmptySectionCard(
-                        if (selectedFilter == TaskFilter.URGENT) {
-                            "Nenhuma tarefa urgente pendente"
-                        } else {
-                            "Nenhuma tarefa pendente"
-                        }
-                    )
+                    val emptyMessage = when (selectedFilter) {
+                        TaskFilter.ALL -> "Nenhuma tarefa pendente"
+                        TaskFilter.URGENT -> "Nenhuma tarefa urgente pendente"
+                        TaskFilter.ASSIGNED_TO_ME -> "Nenhuma tarefa atribuída a você"
+                        TaskFilter.OVERDUE -> "Nenhuma tarefa atrasada"
+                    }
+                    EmptySectionCard(emptyMessage)
                 }
             } else {
                 items(pending, key = { "task_p_${it.id}" }) { item ->
