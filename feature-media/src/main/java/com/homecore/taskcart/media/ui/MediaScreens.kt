@@ -196,6 +196,7 @@ fun MediaRootApp(
                         )
                         MediaScreen.PLAYER -> MediaPlayerScreen(
                             state = state,
+                            onAttachSurface = { surface -> viewModel.playerEngine.attachSurface(surface) },
                             onTogglePlayPause = viewModel::togglePlayPause,
                             onSeekBy = viewModel::seekBy,
                             onAdjustOffset = viewModel::adjustSubtitleOffset,
@@ -551,6 +552,7 @@ private fun MediaStreamsScreen(
 @Composable
 private fun MediaPlayerScreen(
     state: MediaUiState,
+    onAttachSurface: (android.view.Surface?) -> Unit,
     onTogglePlayPause: () -> Unit,
     onSeekBy: (Long) -> Unit,
     onAdjustOffset: (Long) -> Unit,
@@ -582,22 +584,49 @@ private fun MediaPlayerScreen(
                 .background(Color.Black),
             contentAlignment = Alignment.Center
         ) {
-            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                Text(
-                    text = if (state.isCastRemoteMode) {
-                        "Reproduzindo na TV (Controle Remoto)"
-                    } else {
-                        state.playerState.statusMessage ?: "Player libmpv"
-                    },
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = Color.White
+            if (!state.isCastRemoteMode) {
+                androidx.compose.ui.viewinterop.AndroidView(
+                    modifier = Modifier.fillMaxSize(),
+                    factory = { ctx ->
+                        android.view.SurfaceView(ctx).apply {
+                            holder.addCallback(object : android.view.SurfaceHolder.Callback {
+                                override fun surfaceCreated(holder: android.view.SurfaceHolder) {
+                                    onAttachSurface(holder.surface)
+                                }
+                                override fun surfaceChanged(
+                                    holder: android.view.SurfaceHolder,
+                                    format: Int,
+                                    width: Int,
+                                    height: Int
+                                ) {
+                                    onAttachSurface(holder.surface)
+                                }
+                                override fun surfaceDestroyed(holder: android.view.SurfaceHolder) {
+                                    onAttachSurface(null)
+                                }
+                            })
+                        }
+                    }
                 )
-                Spacer(Modifier.height(6.dp))
-                Text(
-                    text = formatTime(positionMs),
-                    style = MaterialTheme.typography.headlineMedium,
-                    color = MaterialTheme.colorScheme.primary
-                )
+            }
+            if (state.isCastRemoteMode || state.playerState.statusMessage != null) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text(
+                        text = if (state.isCastRemoteMode) {
+                            "Reproduzindo na TV (Controle Remoto)"
+                        } else {
+                            state.playerState.statusMessage.orEmpty()
+                        },
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = Color.White
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        text = formatTime(positionMs),
+                        style = MaterialTheme.typography.headlineMedium,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
             }
         }
 

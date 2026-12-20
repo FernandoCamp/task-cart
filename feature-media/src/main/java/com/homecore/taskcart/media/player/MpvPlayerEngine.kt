@@ -1,17 +1,12 @@
 package com.homecore.taskcart.media.player
 
 import android.content.Context
+import android.util.Log
 import android.view.Surface
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.delay
+import dev.jdtech.mpv.MPVLib
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.isActive
-import kotlinx.coroutines.launch
 
 data class MpvOptions(
     val vo: String = "gpu-next",
@@ -47,81 +42,145 @@ interface MediaPlayerEngine {
 }
 
 /**
- * Abstração do motor libmpv (`vo=gpu-next`, `hwdec=mediacodec`, `sub-delay` ao vivo).
- * Caso `libmpv.so` ainda não esteja empacotada no APK, opera em modo stub seguro
- * mantendo o contrato e o estado de reprodução consistentes para UI e handoff.
+ * Motor nativo real `libmpv` (`dev.jdtech.mpv:libmpv`) com `vo=gpu-next`,
+ * `hwdec=mediacodec`, Direct Play MKV/4K HDR/AV1/HEVC e `sub-delay` ao vivo.
  */
 class MpvPlayerEngine(
     private val options: MpvOptions = MpvOptions()
-) : MediaPlayerEngine {
-
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-    private var tickJob: Job? = null
+) : MediaPlayerEngine, MPVLib.EventObserver {
 
     private val _state = MutableStateFlow(PlayerSnapshot())
     override val state: StateFlow<PlayerSnapshot> = _state.asStateFlow()
 
     @Volatile
-    private var initialized = false
+    private var mpv: MPVLib? = null
 
     @Volatile
-    private var nativeLoaded = false
+    private var initialized = false
 
     @Volatile
     private var currentSurface: Surface? = null
 
+    @Volatile
+    private var pendingUrl: String? = null
+
+    @Volatile
+    private var pendingStartMs: Long = 0L
+
     override fun initialize(context: Context) {
         if (initialized) return
         initialized = true
-        nativeLoaded = runCatching {
-            System.loadLibrary("mpv")
-            true
-        }.getOrDefault(false)
+        runCatching {
+            val instance = MPVLib.create(context.applicationContext)
+            instance.setOptionString("vo", options.vo)
+            instance.setOptionString("gpu-context", "android")
+            instance.setOptionString("hwdec", options.hwdec)
+            instance.setOptionString("hwdec-codecs", "h264,hevc,mpeg4,mpeg2video,vp8,vp9,av1")
+            instance.setOptionString("ao", "audiotrack,opensles")
+            instance.setOptionString("keep-open", if (options.keepOpen) "yes" else "no")
+            instance.setOptionString("cache", "yes")
+            instance.setOptionString("demuxer-max-bytes", "64MiB")
+            instance.setOptionString("cache-secs", options.cacheSecs.toString())
+            instance.setOptionString("sub-auto", "fuzzy")
+            instance.init()
 
-        _state.value = _state.value.copy(
-            isReady = true,
-            nativeAvailable = nativeLoaded,
-            statusMessage = if (nativeLoaded) {
-                "libmpv pronto (vo=${options.vo}, hwdec=${options.hwdec})"
-            } else {
-                "libmpv.so ausente neste build — modo simulação/controle remoto ativo"
+            instance.addObserver(this)
+            instance.observeProperty("time-pos", MPVLib.MpvFormat.MPV_FORMAT_DOUBLE)
+            instance.observeProperty("duration", MPVLib.MpvFormat.MPV_FORMAT_DOUBLE)
+            instance.observeProperty("pause", MPVLib.MpvFormat.MPV_FORMAT_FLAG)
+
+            mpv = instance
+            currentSurface?.let { surface ->
+                if (surface.isValid) {
+                    instance.attachSurface(surface)
+                    instance.setOptionString("force-window", "yes")
+                }
             }
-        )
+
+            _state.value = _state.value.copy(
+                isReady = true,
+                nativeAvailable = true,
+                statusMessage = "libmpv pronto (vo=${options.vo}, hwdec=${options.hwdec})"
+            )
+
+            pendingUrl?.let { url ->
+                pendingUrl = null
+                load(url, startPositionMs = pendingStartMs)
+            }
+        }.onFailure { err ->
+            Log.e(TAG, "Falha ao inicializar libmpv", err)
+            initialized = false
+            _state.value = _state.value.copy(
+                isReady = false,
+                nativeAvailable = false,
+                statusMessage = "Erro libmpv: ${err.message}"
+            )
+        }
     }
 
     override fun attachSurface(surface: Surface?) {
         currentSurface = surface
-        // Quando o binding JNI de libmpv estiver empacotado, encaminha Surface e opções:
-        // mpv.setOptionString("vo", options.vo)
-        // mpv.setOptionString("hwdec", options.hwdec)
-        // mpv.attachSurface(surface)
+        val instance = mpv ?: return
+        runCatching {
+            if (surface != null && surface.isValid) {
+                instance.attachSurface(surface)
+                instance.setPropertyString("vo", options.vo)
+            } else {
+                instance.setPropertyString("vo", "null")
+                instance.detachSurface()
+            }
+        }.onFailure { err ->
+            Log.w(TAG, "attachSurface erro: ${err.message}")
+        }
     }
 
     override fun load(url: String, headers: Map<String, String>, startPositionMs: Long) {
-        _state.value = _state.value.copy(
-            activeUrl = url,
-            positionMs = startPositionMs.coerceAtLeast(0L),
-            durationMs = _state.value.durationMs.takeIf { it > 0L } ?: 0L,
-            isPlaying = true
-        )
-        startTickerIfNeeded()
+        val instance = mpv
+        if (instance == null) {
+            pendingUrl = url
+            pendingStartMs = startPositionMs
+            _state.value = _state.value.copy(activeUrl = url, statusMessage = "Aguardando libmpv...")
+            return
+        }
+        runCatching {
+            if (headers.isNotEmpty()) {
+                val hdrs = headers.entries.joinToString(",") { "${it.key}: ${it.value}" }
+                instance.setOptionString("http-header-fields", hdrs)
+            }
+            if (startPositionMs > 0L) {
+                val secs = startPositionMs / 1000.0
+                instance.command(arrayOf("loadfile", url, "replace", "-1", "start=$secs"))
+            } else {
+                instance.command(arrayOf("loadfile", url, "replace"))
+            }
+            instance.setPropertyBoolean("pause", false)
+            _state.value = _state.value.copy(
+                activeUrl = url,
+                positionMs = startPositionMs.coerceAtLeast(0L),
+                isPlaying = true,
+                statusMessage = null
+            )
+        }.onFailure { err ->
+            Log.e(TAG, "Falha ao carregar stream: $url", err)
+            _state.value = _state.value.copy(statusMessage = "Erro ao abrir stream: ${err.message}")
+        }
     }
 
     override fun play() {
+        runCatching { mpv?.setPropertyBoolean("pause", false) }
         _state.value = _state.value.copy(isPlaying = true)
-        startTickerIfNeeded()
     }
 
     override fun pause() {
+        runCatching { mpv?.setPropertyBoolean("pause", true) }
         _state.value = _state.value.copy(isPlaying = false)
-        tickJob?.cancel()
-        tickJob = null
     }
 
     override fun seekTo(positionMs: Long) {
-        val current = _state.value
-        val max = if (current.durationMs > 0L) current.durationMs else Long.MAX_VALUE
-        _state.value = current.copy(positionMs = positionMs.coerceIn(0L, max))
+        val max = _state.value.durationMs.takeIf { it > 0L } ?: Long.MAX_VALUE
+        val clamped = positionMs.coerceIn(0L, max)
+        runCatching { mpv?.setPropertyDouble("time-pos", clamped / 1000.0) }
+        _state.value = _state.value.copy(positionMs = clamped)
     }
 
     override fun seekBy(deltaMs: Long) {
@@ -130,33 +189,62 @@ class MpvPlayerEngine(
 
     override fun setSubtitleUrl(url: String?) {
         _state.value = _state.value.copy(activeSubtitleUrl = url)
+        if (!url.isNullOrBlank()) {
+            runCatching { mpv?.command(arrayOf("sub-add", url, "select")) }
+                .onFailure { Log.w(TAG, "sub-add erro: ${it.message}") }
+        }
     }
 
     override fun setSubtitleDelayMs(offsetMs: Long) {
-        // Em libmpv real: setPropertyDouble("sub-delay", offsetMs / 1000.0)
+        runCatching { mpv?.setPropertyDouble("sub-delay", offsetMs / 1000.0) }
         _state.value = _state.value.copy(subtitleDelayMs = offsetMs)
     }
 
     override fun release() {
-        tickJob?.cancel()
-        tickJob = null
+        val instance = mpv
+        mpv = null
         currentSurface = null
         initialized = false
-        _state.value = PlayerSnapshot(nativeAvailable = nativeLoaded)
+        pendingUrl = null
+        runCatching {
+            instance?.removeObserver(this)
+            instance?.detachSurface()
+            instance?.destroy()
+        }
+        _state.value = PlayerSnapshot(nativeAvailable = false)
     }
 
-    private fun startTickerIfNeeded() {
-        if (nativeLoaded) return
-        if (tickJob?.isActive == true) return
-        tickJob = scope.launch {
-            while (isActive && _state.value.isPlaying) {
-                delay(1000L)
-                val current = _state.value
-                if (!current.isPlaying) break
-                val nextPos = current.positionMs + 1000L
-                val clamped = if (current.durationMs > 0L) nextPos.coerceAtMost(current.durationMs) else nextPos
-                _state.value = current.copy(positionMs = clamped)
-            }
+    override fun eventProperty(property: String) = Unit
+
+    override fun eventProperty(property: String, value: Long) = Unit
+
+    override fun eventProperty(property: String, value: String) = Unit
+
+    override fun eventProperty(property: String, value: Boolean) {
+        if (property == "pause") {
+            _state.value = _state.value.copy(isPlaying = !value)
         }
+    }
+
+    override fun eventProperty(property: String, value: Double) {
+        when (property) {
+            "time-pos" -> _state.value = _state.value.copy(positionMs = (value * 1000.0).toLong().coerceAtLeast(0L))
+            "duration" -> _state.value = _state.value.copy(durationMs = (value * 1000.0).toLong().coerceAtLeast(0L))
+        }
+    }
+
+    override fun event(eventId: Int) = Unit
+
+    override fun eventEndFile(reason: Int, error: Int) {
+        if (error != 0) {
+            _state.value = _state.value.copy(
+                isPlaying = false,
+                statusMessage = "Playback encerrado (reason=$reason, err=$error)"
+            )
+        }
+    }
+
+    companion object {
+        private const val TAG = "MpvPlayerEngine"
     }
 }

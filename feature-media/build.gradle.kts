@@ -50,6 +50,7 @@ dependencies {
     implementation(libs.coil.compose)
     implementation(libs.androidx.glance.appwidget)
     implementation(libs.androidx.glance.material3)
+    implementation(libs.dev.jdtech.mpv.libmpv)
 
     debugImplementation(libs.androidx.ui.tooling)
 }

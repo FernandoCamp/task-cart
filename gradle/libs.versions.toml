@@ -19,6 +19,7 @@ browser = "1.8.0"
 mlkitTextRecognition = "16.0.1"
 mediapipeTasksGenai = "0.10.22"
 glance = "1.1.1"
+libmpv = "1.1.0"
 
 [libraries]
 androidx-core-ktx = { group = "androidx.core", name = "core-ktx", version.ref = "coreKtx" }
@@ -51,6 +52,7 @@ mlkit-text-recognition = { group = "com.google.mlkit", name = "text-recognition"
 mediapipe-tasks-genai = { group = "com.google.mediapipe", name = "tasks-genai", version.ref = "mediapipeTasksGenai" }
 androidx-glance-appwidget = { group = "androidx.glance", name = "glance-appwidget", version.ref = "glance" }
 androidx-glance-material3 = { group = "androidx.glance", name = "glance-material3", version.ref = "glance" }
+dev-jdtech-mpv-libmpv = { group = "dev.jdtech.mpv", name = "libmpv", version.ref = "libmpv" }
 
 [plugins]
 android-application = { id = "com.android.application", version.ref = "agp" }
