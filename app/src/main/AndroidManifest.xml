@@ -38,6 +38,9 @@
                     android:host="auth"
                     android:pathPrefix="/callback" />
             </intent-filter>
+            <meta-data
+                android:name="android.app.shortcuts"
+                android:resource="@xml/shortcuts" />
         </activity>
 
         <!-- Popup de microfone rápido (funciona sobre a tela de bloqueio). Atribua em
@@ -45,7 +48,7 @@
         <activity
             android:name=".VoiceQuickCaptureActivity"
             android:exported="true"
-            android:label="TaskCart Voz"
+            android:label="@string/shortcut_voice_short"
             android:icon="@mipmap/ic_launcher"
             android:launchMode="singleTask"
             android:taskAffinity=""
@@ -53,10 +56,6 @@
             android:showWhenLocked="true"
             android:turnScreenOn="true"
             android:theme="@style/Theme.TaskCart.Overlay">
-            <intent-filter>
-                <action android:name="android.intent.action.MAIN" />
-                <category android:name="android.intent.category.LAUNCHER" />
-            </intent-filter>
             <intent-filter>
                 <action android:name="com.homecore.taskcart.action.VOICE_CAPTURE" />
                 <category android:name="android.intent.category.DEFAULT" />
