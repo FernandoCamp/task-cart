@@ -1,0 +1,215 @@
+package com.homecore.taskcart.media.data
+
+import kotlinx.serialization.SerialName
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonElement
+
+@Serializable
+data class MediaTitleSummary(
+    val id: String = "",
+    @SerialName("imdb_id") val imdbId: String? = null,
+    val type: String = "movie",
+    val title: String = "",
+    val year: Int? = null,
+    val overview: String? = null,
+    @SerialName("poster_url") val posterUrl: String? = null,
+    @SerialName("backdrop_url") val backdropUrl: String? = null,
+    val rating: Double? = null,
+    val genres: List<String> = emptyList(),
+    @SerialName("season_count") val seasonCount: Int? = null
+)
+
+@Serializable
+data class MediaEpisode(
+    val id: String = "",
+    val season: Int = 1,
+    val episode: Int = 1,
+    val title: String = "",
+    val overview: String? = null,
+    @SerialName("thumbnail_url") val thumbnailUrl: String? = null,
+    @SerialName("runtime_minutes") val runtimeMinutes: Int? = null,
+    @SerialName("air_date") val airDate: String? = null
+)
+
+@Serializable
+data class MediaTitleDetail(
+    val id: String = "",
+    @SerialName("imdb_id") val imdbId: String? = null,
+    val type: String = "movie",
+    val title: String = "",
+    val year: Int? = null,
+    val overview: String? = null,
+    @SerialName("poster_url") val posterUrl: String? = null,
+    @SerialName("backdrop_url") val backdropUrl: String? = null,
+    val rating: Double? = null,
+    val genres: List<String> = emptyList(),
+    @SerialName("runtime_minutes") val runtimeMinutes: Int? = null,
+    val episodes: List<MediaEpisode> = emptyList()
+)
+
+@Serializable
+data class MediaStream(
+    val id: String = "",
+    val title: String = "",
+    val name: String? = null,
+    val url: String? = null,
+    @SerialName("info_hash") val infoHash: String? = null,
+    @SerialName("file_idx") val fileIdx: Int? = null,
+    val quality: String? = null,
+    val size: String? = null,
+    val seeders: Int? = null,
+    val language: String? = null,
+    val cached: Boolean? = null,
+    val source: String? = null
+)
+
+@Serializable
+data class MediaResolveRequest(
+    @SerialName("stream_id") val streamId: String? = null,
+    @SerialName("info_hash") val infoHash: String? = null,
+    @SerialName("file_idx") val fileIdx: Int? = null,
+    val url: String? = null,
+    val title: String? = null,
+    val season: Int? = null,
+    val episode: Int? = null
+)
+
+@Serializable
+data class MediaResolveResponse(
+    val url: String = "",
+    @SerialName("mime_type") val mimeType: String? = null,
+    val filename: String? = null,
+    val headers: Map<String, String> = emptyMap(),
+    val subtitles: List<MediaSubtitle> = emptyList()
+)
+
+@Serializable
+data class MediaSubtitle(
+    val id: String = "",
+    val lang: String = "pt-BR",
+    val label: String? = null,
+    val url: String = "",
+    val format: String? = null,
+    val source: String? = null,
+    @SerialName("offset_ms") val offsetMs: Long = 0L,
+    @SerialName("is_default") val isDefault: Boolean = false
+)
+
+@Serializable
+data class WatchHistoryEntry(
+    val id: String = "",
+    @SerialName("title_id") val titleId: String = "",
+    val title: String = "",
+    val type: String = "movie",
+    @SerialName("poster_url") val posterUrl: String? = null,
+    @SerialName("backdrop_url") val backdropUrl: String? = null,
+    val season: Int? = null,
+    val episode: Int? = null,
+    @SerialName("episode_title") val episodeTitle: String? = null,
+    @SerialName("position_ms") val positionMs: Long = 0L,
+    @SerialName("duration_ms") val durationMs: Long = 0L,
+    @SerialName("subtitle_offset_ms") val subtitleOffsetMs: Long = 0L,
+    @SerialName("subtitle_id") val subtitleId: String? = null,
+    @SerialName("updated_at") val updatedAt: String? = null
+)
+
+@Serializable
+data class WatchProgressUpdate(
+    @SerialName("title_id") val titleId: String,
+    val title: String? = null,
+    val type: String = "movie",
+    val season: Int? = null,
+    val episode: Int? = null,
+    @SerialName("position_ms") val positionMs: Long,
+    @SerialName("duration_ms") val durationMs: Long,
+    @SerialName("subtitle_offset_ms") val subtitleOffsetMs: Long = 0L,
+    @SerialName("subtitle_id") val subtitleId: String? = null
+)
+
+@Serializable
+data class MediaConfig(
+    @SerialName("preferred_quality") val preferredQuality: String = "1080p",
+    @SerialName("preferred_audio_lang") val preferredAudioLang: String = "en",
+    @SerialName("preferred_subtitle_lang") val preferredSubtitleLang: String = "pt-BR",
+    @SerialName("auto_play_next") val autoPlayNext: Boolean = true,
+    @SerialName("debrid_provider") val debridProvider: String = "",
+    @SerialName("debrid_configured") val debridConfigured: Boolean = false,
+    @SerialName("subtitle_auto_sync") val subtitleAutoSync: Boolean = true,
+    @SerialName("tv_device_id") val tvDeviceId: String? = null,
+    @SerialName("extra") val extra: Map<String, JsonElement> = emptyMap()
+)
+
+@Serializable
+data class MediaConfigPatch(
+    @SerialName("preferred_quality") val preferredQuality: String? = null,
+    @SerialName("preferred_audio_lang") val preferredAudioLang: String? = null,
+    @SerialName("preferred_subtitle_lang") val preferredSubtitleLang: String? = null,
+    @SerialName("auto_play_next") val autoPlayNext: Boolean? = null,
+    @SerialName("subtitle_auto_sync") val subtitleAutoSync: Boolean? = null,
+    @SerialName("tv_device_id") val tvDeviceId: String? = null
+)
+
+@Serializable
+data class MediaWsEnvelope(
+    val type: String,
+    @SerialName("device_id") val deviceId: String? = null,
+    @SerialName("target_device_id") val targetDeviceId: String? = null,
+    val role: String? = null,
+    val payload: JsonElement? = null,
+    val timestamp: Long? = null
+)
+
+@Serializable
+data class PlaybackStatePayload(
+    @SerialName("title_id") val titleId: String = "",
+    val title: String = "",
+    val type: String = "movie",
+    val season: Int? = null,
+    val episode: Int? = null,
+    @SerialName("stream_url") val streamUrl: String? = null,
+    @SerialName("position_ms") val positionMs: Long = 0L,
+    @SerialName("duration_ms") val durationMs: Long = 0L,
+    @SerialName("is_playing") val isPlaying: Boolean = false,
+    @SerialName("subtitle_id") val subtitleId: String? = null,
+    @SerialName("subtitle_offset_ms") val subtitleOffsetMs: Long = 0L
+)
+
+@Serializable
+data class ControlCommandPayload(
+    val command: String,
+    @SerialName("position_ms") val positionMs: Long? = null,
+    @SerialName("delta_ms") val deltaMs: Long? = null,
+    val volume: Int? = null,
+    @SerialName("subtitle_offset_ms") val subtitleOffsetMs: Long? = null,
+    @SerialName("subtitle_id") val subtitleId: String? = null
+)
+
+@Serializable
+data class HandoffRequestPayload(
+    val target: String = "tv",
+    @SerialName("title_id") val titleId: String = "",
+    val title: String = "",
+    val type: String = "movie",
+    val season: Int? = null,
+    val episode: Int? = null,
+    @SerialName("stream_url") val streamUrl: String = "",
+    @SerialName("position_ms") val positionMs: Long = 0L,
+    @SerialName("subtitle_id") val subtitleId: String? = null,
+    @SerialName("subtitle_offset_ms") val subtitleOffsetMs: Long = 0L
+)
+
+@Serializable
+data class SubtitleSyncResultPayload(
+    @SerialName("subtitle_id") val subtitleId: String? = null,
+    @SerialName("offset_ms") val offsetMs: Long = 0L,
+    val confidence: Double? = null,
+    val status: String? = null
+)
+
+@Serializable
+data class SubtitleSwitchPayload(
+    @SerialName("subtitle_id") val subtitleId: String = "",
+    val url: String? = null,
+    val lang: String? = null,
+    @SerialName("offset_ms") val offsetMs: Long = 0L
+)
