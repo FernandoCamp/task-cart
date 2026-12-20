@@ -16,25 +16,31 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.outlined.ReceiptLong
+import androidx.compose.material.icons.automirrored.outlined.KeyboardArrowRight
+import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.CalendarMonth
 import androidx.compose.material.icons.outlined.Check
-import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.Close
-import androidx.compose.material.icons.outlined.ShoppingCart
+import androidx.compose.material.icons.outlined.Remove
+import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.TextFieldColors
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -43,16 +49,290 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardCapitalization
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
-import com.homecore.taskcart.data.model.RecordType
 import com.homecore.taskcart.data.model.TaskCartUser
 import com.homecore.taskcart.data.model.computeReminderDelayMillis
 import com.homecore.taskcart.data.model.formatReminderDateTimePtBr
 import com.homecore.taskcart.data.model.parseIsoInstant
 import java.time.ZoneId
 import java.time.ZonedDateTime
+import java.util.Locale
+
+const val MAX_ITEM_TITLE_LENGTH = 200
+const val MAX_QUANTITY_SUBTITLE_LENGTH = 200
+const val MAX_TIMER_MINUTES = 10_080
+
+private val LEADING_INT_REGEX = Regex("^(\\s*)(\\d+)(.*)$")
+
+fun capitalizeFirstChar(value: String): String {
+    val firstIndex = value.indexOfFirst { !it.isWhitespace() }
+    if (firstIndex < 0) return value
+    val ch = value[firstIndex]
+    val upper = ch.titlecase(Locale.getDefault())
+    if (upper == ch.toString()) return value
+    return value.substring(0, firstIndex) + upper + value.substring(firstIndex + 1)
+}
+
+fun adjustQuantityString(current: String, delta: Int): String {
+    if (current.isBlank()) {
+        return if (delta > 0) "1" else current
+    }
+    val match = LEADING_INT_REGEX.matchEntire(current) ?: return current
+    val prefix = match.groupValues[1]
+    val num = match.groupValues[2].toIntOrNull() ?: return current
+    val suffix = match.groupValues[3]
+    val next = (num + delta).coerceIn(1, 9999)
+    return "$prefix$next$suffix"
+}
+
+fun canDecrementQuantity(current: String): Boolean {
+    val match = LEADING_INT_REGEX.matchEntire(current) ?: return false
+    val num = match.groupValues[2].toIntOrNull() ?: return false
+    return num > 1
+}
+
+fun canIncrementQuantity(current: String): Boolean {
+    if (current.isBlank()) return true
+    val match = LEADING_INT_REGEX.matchEntire(current) ?: return false
+    val num = match.groupValues[2].toIntOrNull() ?: return false
+    return num in 0..9998
+}
+
+fun parseTimerMinutesInput(raw: String): Int? {
+    val trimmed = raw.trim()
+    if (trimmed.isEmpty()) return null
+    return trimmed.toIntOrNull()?.takeIf { it in 1..MAX_TIMER_MINUTES }
+}
+
+fun isTimerMinutesInputValid(raw: String): Boolean =
+    raw.isBlank() || parseTimerMinutesInput(raw) != null
+
+@Composable
+fun QuantityOrSubtitleField(
+    value: String,
+    onValueChange: (String) -> Unit,
+    isShopping: Boolean,
+    fieldColors: TextFieldColors,
+    modifier: Modifier = Modifier
+) {
+    val label = if (isShopping) "Quantidade (opcional)" else "Subtítulo / Quantidade (opcional)"
+    val placeholder = if (isShopping) {
+        "Ex: 2 un, 500 g, 1 caixa"
+    } else {
+        "Ex: Cozinha, 2x por semana, Vencimento hoje"
+    }
+    val helperText = if (isShopping) {
+        "Use -/+ para ajustar ou digite livremente (ex: 500 g, 2 caixas)"
+    } else {
+        "Detalhe curto exibido abaixo do título na lista"
+    }
+    val clearDesc = if (isShopping) "Limpar quantidade" else "Limpar subtítulo"
+
+    Column(
+        modifier = modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        if (isShopping) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                FilledTonalIconButton(
+                    onClick = { onValueChange(adjustQuantityString(value, -1)) },
+                    enabled = canDecrementQuantity(value),
+                    shape = CircleShape,
+                    colors = IconButtonDefaults.filledTonalIconButtonColors(
+                        containerColor = MaterialTheme.colorScheme.secondaryContainer,
+                        contentColor = MaterialTheme.colorScheme.onSecondaryContainer
+                    ),
+                    modifier = Modifier.size(44.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.Remove,
+                        contentDescription = "Diminuir quantidade",
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+
+                OutlinedTextField(
+                    value = value,
+                    onValueChange = {
+                        if (it.length <= MAX_QUANTITY_SUBTITLE_LENGTH) {
+                            onValueChange(capitalizeFirstChar(it))
+                        }
+                    },
+                    placeholder = { Text(placeholder) },
+                    singleLine = true,
+                    trailingIcon = if (value.isNotEmpty()) {
+                        {
+                            IconButton(onClick = { onValueChange("") }) {
+                                Icon(
+                                    imageVector = Icons.Outlined.Close,
+                                    contentDescription = clearDesc,
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        }
+                    } else {
+                        null
+                    },
+                    keyboardOptions = KeyboardOptions(
+                        capitalization = KeyboardCapitalization.Sentences,
+                        imeAction = ImeAction.Next
+                    ),
+                    colors = fieldColors,
+                    modifier = Modifier.weight(1f)
+                )
+
+                FilledTonalIconButton(
+                    onClick = { onValueChange(adjustQuantityString(value, +1)) },
+                    enabled = canIncrementQuantity(value),
+                    shape = CircleShape,
+                    colors = IconButtonDefaults.filledTonalIconButtonColors(
+                        containerColor = MaterialTheme.colorScheme.secondaryContainer,
+                        contentColor = MaterialTheme.colorScheme.onSecondaryContainer
+                    ),
+                    modifier = Modifier.size(44.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.Add,
+                        contentDescription = "Aumentar quantidade",
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+            }
+        } else {
+            OutlinedTextField(
+                value = value,
+                onValueChange = {
+                    if (it.length <= MAX_QUANTITY_SUBTITLE_LENGTH) {
+                        onValueChange(capitalizeFirstChar(it))
+                    }
+                },
+                placeholder = { Text(placeholder) },
+                singleLine = true,
+                trailingIcon = if (value.isNotEmpty()) {
+                    {
+                        IconButton(onClick = { onValueChange("") }) {
+                            Icon(
+                                imageVector = Icons.Outlined.Close,
+                                contentDescription = clearDesc,
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+                } else {
+                    null
+                },
+                keyboardOptions = KeyboardOptions(
+                    capitalization = KeyboardCapitalization.Sentences,
+                    imeAction = ImeAction.Next
+                ),
+                colors = fieldColors,
+                modifier = Modifier.fillMaxWidth()
+            )
+        }
+        Text(
+            text = helperText,
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun TimerMinutesField(
+    value: String,
+    onValueChange: (String) -> Unit,
+    hasDateTimeReminder: Boolean,
+    fieldColors: TextFieldColors,
+    modifier: Modifier = Modifier
+) {
+    val isValid = isTimerMinutesInputValid(value)
+    val parsed = parseTimerMinutesInput(value)
+    val presets = listOf(15, 30, 60, 120)
+
+    Column(
+        modifier = modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Text(
+            text = "Timer em minutos (opcional)",
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        OutlinedTextField(
+            value = value,
+            onValueChange = { raw -> onValueChange(raw.filter(Char::isDigit).take(5)) },
+            placeholder = { Text("Ex: 15, 30, 60") },
+            suffix = if (value.isNotBlank()) {
+                { Text("min") }
+            } else {
+                null
+            },
+            trailingIcon = if (value.isNotBlank()) {
+                {
+                    IconButton(onClick = { onValueChange("") }) {
+                        Icon(
+                            imageVector = Icons.Outlined.Close,
+                            contentDescription = "Limpar timer",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                }
+            } else {
+                null
+            },
+            isError = !isValid,
+            singleLine = true,
+            keyboardOptions = KeyboardOptions(
+                keyboardType = KeyboardType.Number,
+                imeAction = ImeAction.Next
+            ),
+            colors = fieldColors,
+            modifier = Modifier.fillMaxWidth()
+        )
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            presets.forEach { preset ->
+                val presetStr = preset.toString()
+                val selected = value == presetStr
+                TaskCartFilterChip(
+                    label = "$preset min",
+                    selected = selected,
+                    onClick = { onValueChange(if (selected) "" else presetStr) }
+                )
+            }
+        }
+        Text(
+            text = when {
+                !isValid -> "Informe um valor entre 1 e 10080 minutos"
+                parsed != null && hasDateTimeReminder -> "Lembrete com data e hora tem prioridade sobre o timer"
+                parsed != null -> "Notificação em $parsed min após salvar"
+                else -> "Alerta rápido em minutos após salvar (opcional)"
+            },
+            style = MaterialTheme.typography.bodySmall,
+            color = if (!isValid) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant
+        )
+    }
+}
 
 @Composable
 fun SectionHeaderWithBadge(
@@ -64,10 +344,23 @@ fun SectionHeaderWithBadge(
     badgeContainerColor: Color = MaterialTheme.colorScheme.primaryContainer,
     badgeContentColor: Color = MaterialTheme.colorScheme.onPrimaryContainer,
     mutedTitle: Boolean = false,
+    onClick: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
+    val rowModifier = modifier
+        .fillMaxWidth()
+        .let { base ->
+            if (onClick != null) {
+                base
+                    .clip(MaterialTheme.shapes.small)
+                    .clickable(onClick = onClick)
+                    .padding(vertical = 6.dp)
+            } else {
+                base
+            }
+        }
     Row(
-        modifier = modifier.fillMaxWidth(),
+        modifier = rowModifier,
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween
     ) {
@@ -89,27 +382,41 @@ fun SectionHeaderWithBadge(
                 color = if (mutedTitle) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface
             )
         }
-        Surface(
-            shape = RoundedCornerShape(8.dp),
-            color = badgeContainerColor
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
         ) {
-            Row(
-                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            Surface(
+                modifier = Modifier.defaultMinSize(minWidth = 24.dp),
+                shape = MaterialTheme.shapes.small,
+                color = badgeContainerColor
             ) {
-                if (badgeIcon != null) {
-                    Icon(
-                        imageVector = badgeIcon,
-                        contentDescription = null,
-                        tint = badgeContentColor,
-                        modifier = Modifier.size(14.dp)
+                Row(
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally)
+                ) {
+                    if (badgeIcon != null) {
+                        Icon(
+                            imageVector = badgeIcon,
+                            contentDescription = null,
+                            tint = badgeContentColor,
+                            modifier = Modifier.size(14.dp)
+                        )
+                    }
+                    Text(
+                        text = badgeText,
+                        style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+                        color = badgeContentColor
                     )
                 }
-                Text(
-                    text = badgeText,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = badgeContentColor
+            }
+            if (onClick != null) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Outlined.KeyboardArrowRight,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(18.dp)
                 )
             }
         }
@@ -153,101 +460,6 @@ fun TaskCartFilterChip(
                 } else {
                     MaterialTheme.colorScheme.onSurfaceVariant
                 }
-            )
-        }
-    }
-}
-
-@Composable
-fun RecordTypeSelector(
-    selectedType: RecordType,
-    onSelectType: (RecordType) -> Unit,
-    modifier: Modifier = Modifier
-) {
-    Column(
-        modifier = modifier.fillMaxWidth(),
-        verticalArrangement = Arrangement.spacedBy(8.dp)
-    ) {
-        Text(
-            text = "Tipo de Registro",
-            style = MaterialTheme.typography.labelMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant
-        )
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            RecordTypePill(
-                label = "Compra",
-                icon = Icons.Outlined.ShoppingCart,
-                selected = selectedType == RecordType.SHOPPING,
-                onClick = { onSelectType(RecordType.SHOPPING) },
-                modifier = Modifier.weight(1f)
-            )
-            RecordTypePill(
-                label = "Tarefa",
-                icon = Icons.Outlined.CheckCircle,
-                selected = selectedType == RecordType.TASK,
-                onClick = { onSelectType(RecordType.TASK) },
-                modifier = Modifier.weight(1f)
-            )
-            RecordTypePill(
-                label = "Reembolso",
-                icon = Icons.AutoMirrored.Outlined.ReceiptLong,
-                selected = selectedType == RecordType.REIMBURSEMENT,
-                onClick = { onSelectType(RecordType.REIMBURSEMENT) },
-                modifier = Modifier.weight(1f)
-            )
-        }
-        Text(
-            text = "Escolha entre lista de compras, afazeres ou reembolso",
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant
-        )
-    }
-}
-
-@Composable
-private fun RecordTypePill(
-    label: String,
-    icon: ImageVector,
-    selected: Boolean,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier
-) {
-    Surface(
-        modifier = modifier
-            .height(40.dp)
-            .clip(CircleShape)
-            .clickable(onClick = onClick),
-        shape = CircleShape,
-        color = if (selected) MaterialTheme.colorScheme.secondaryContainer else Color.Transparent,
-        border = if (selected) null else BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
-    ) {
-        Row(
-            modifier = Modifier.padding(horizontal = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally)
-        ) {
-            Icon(
-                imageVector = icon,
-                contentDescription = null,
-                tint = if (selected) {
-                    MaterialTheme.colorScheme.onSecondaryContainer
-                } else {
-                    MaterialTheme.colorScheme.onSurfaceVariant
-                },
-                modifier = Modifier.size(18.dp)
-            )
-            Text(
-                text = label,
-                style = MaterialTheme.typography.labelMedium,
-                color = if (selected) {
-                    MaterialTheme.colorScheme.onSecondaryContainer
-                } else {
-                    MaterialTheme.colorScheme.onSurfaceVariant
-                },
-                maxLines = 1
             )
         }
     }
@@ -437,9 +649,14 @@ fun ReminderDateTimeField(
         }
 
         val zone = ZoneId.systemDefault()
-        val initialZdt = parseIsoInstant(reminderAtIso)
-            ?.atZone(zone)
-            ?: ZonedDateTime.now(zone).plusHours(1).withSecond(0).withNano(0)
+        val now = ZonedDateTime.now(zone)
+        val defaultZdt = now.plusHours(1).withSecond(0).withNano(0)
+        val parsedZdt = parseIsoInstant(reminderAtIso)?.atZone(zone)
+        val initialZdt = if (parsedZdt != null && !parsedZdt.isBefore(now)) {
+            parsedZdt
+        } else {
+            defaultZdt
+        }
 
         val dateDialog = DatePickerDialog(
             context,

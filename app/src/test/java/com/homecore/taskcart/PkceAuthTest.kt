@@ -40,4 +40,16 @@ class PkceAuthTest {
 
         assertNull(PkceAuth.parseCallbackUri("https://evil.com/callback?code=1"))
     }
+
+    @Test
+    fun buildAuthStartUrl_forcesHttpsExternalWhenLanServerSaved() {
+        val session = PkceSession(
+            state = "state_lan",
+            codeVerifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk",
+            codeChallenge = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
+            serverUrl = "http://192.168.0.56:8090"
+        )
+        val url = PkceAuth.buildAuthStartUrl(session)
+        assertTrue(url.startsWith("https://kazooie.tplinkdns.com/api/taskcart/auth/start?"))
+    }
 }

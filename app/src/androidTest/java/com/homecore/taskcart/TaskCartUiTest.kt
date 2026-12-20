@@ -8,13 +8,21 @@ import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.captureToImage
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.isRoot
+import androidx.compose.ui.test.isToggleable
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.longClick
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTextReplacement
+import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.swipeDown
+import androidx.compose.ui.test.swipeLeft
+import androidx.compose.ui.test.swipeRight
+import androidx.compose.ui.test.swipeUp
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import java.io.File
@@ -53,7 +61,7 @@ class TaskCartUiTest {
 
     private val fernando = TaskCartUser(
         id = 1L,
-        email = "fernando.campanate@hotmail.com",
+        email = "fernandocampanatevieira@gmail.com",
         displayName = "Fernando",
         initial = "F",
         role = "admin"
@@ -83,8 +91,8 @@ class TaskCartUiTest {
             }
         }
 
-        composeTestRule.onNodeWithText("Autenticação segura via kazooie.tplinkdns.com").assertIsDisplayed()
-        composeTestRule.onNodeWithText("Entrar com kazooie.tplinkdns.com").performScrollTo().performClick()
+        composeTestRule.onNodeWithText("Autenticação segura via Google OAuth").assertIsDisplayed()
+        composeTestRule.onNodeWithText("Entrar com Google").performScrollTo().performClick()
 
         composeTestRule.waitUntil(3_000L) {
             vm.uiState.value.pendingBrowserAuthUrl != null
@@ -99,13 +107,13 @@ class TaskCartUiTest {
         vm.handleAuthCallback("taskcart://auth/callback?code=valid_code&state=$stateParam")
 
         composeTestRule.waitUntil(5_000L) {
-            composeTestRule.onAllNodesWithText("Lista de Supermercado").fetchSemanticsNodes().isNotEmpty()
+            composeTestRule.onAllNodesWithText("Tarefas Pendentes").fetchSemanticsNodes().isNotEmpty()
         }
-        composeTestRule.onNodeWithText("Lista de Supermercado").assertIsDisplayed()
+        composeTestRule.onNodeWithText("Tarefas Pendentes").assertIsDisplayed()
     }
 
     @Test
-    fun authenticatedFlow_drawerNavigationEditAndSettings() {
+    fun authenticatedFlow_bottomNavQuickTapToggleLongPressEditAndSettings() {
         val repo = FakeAndroidRepo(authenticated = true, listOf(fernando, cristhinne))
         val vm = TaskCartViewModel(
             repository = repo,
@@ -121,28 +129,71 @@ class TaskCartUiTest {
         }
 
         composeTestRule.waitForIdle()
-        composeTestRule.onNodeWithText("Café em grãos Arábica").assertIsDisplayed()
+        // Lands on TaskListScreen ("Tarefas")
+        composeTestRule.onNodeWithText("Tarefas Pendentes").assertIsDisplayed()
         composeTestRule.onNodeWithText("Ligar para o pet shop").assertIsDisplayed()
-        composeTestRule.onNodeWithText("Conta de internet").assertIsDisplayed()
 
-        // Open Edit screen by tapping item and check date/time reminder picker exists
+        // Quick tap on task card toggles completion without opening Edit popup
+        composeTestRule.onNodeWithText("Ligar para o pet shop").performClick()
+        composeTestRule.waitForIdle()
+        assert(composeTestRule.onAllNodesWithText("Nome do Item").fetchSemanticsNodes().isEmpty())
+        assert(vm.uiState.value.items.first { it.id == 2L }.completed)
+
+        // Navigate to Compras via bottom bar
+        composeTestRule.onNodeWithText("Compras").performClick()
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithText("Itens para Comprar").assertIsDisplayed()
+        composeTestRule.onNodeWithText("Café em grãos Arábica").assertIsDisplayed()
+
+        // Quick tap on shopping item crosses out without opening Edit popup, tap again to restore
         composeTestRule.onNodeWithText("Café em grãos Arábica").performClick()
         composeTestRule.waitForIdle()
+        assert(composeTestRule.onAllNodesWithText("Nome do Item").fetchSemanticsNodes().isEmpty())
+        assert(vm.uiState.value.items.first { it.id == 1L }.completed)
+        composeTestRule.onNodeWithText("Café em grãos Arábica").performClick()
+        composeTestRule.waitForIdle()
+        assert(!vm.uiState.value.items.first { it.id == 1L }.completed)
+
+        // Long-press on shopping item opens EditItemBottomSheet popup
+        composeTestRule.onNodeWithText("Café em grãos Arábica").performTouchInput { longClick() }
+        composeTestRule.waitUntil(3_000L) {
+            composeTestRule.onAllNodesWithText("Nome do Item").fetchSemanticsNodes().isNotEmpty()
+        }
         composeTestRule.onNodeWithText("Nome do Item").assertIsDisplayed()
         composeTestRule.onNodeWithText("Lembrete (data e hora)").performScrollTo().assertIsDisplayed()
         composeTestRule.onNodeWithText("Fernando (Você)").performScrollTo().assertIsDisplayed()
         composeTestRule.onNodeWithText("Cristhinne").assertIsDisplayed()
-        composeTestRule.onAllNodes(hasSetTextAction())[0].performTextReplacement("Café em pó 500g")
+        composeTestRule.onAllNodes(hasSetTextAction())[0].performTextReplacement("café em pó 500g")
+        assert(composeTestRule.onAllNodesWithText("Café em pó 500g").fetchSemanticsNodes().isNotEmpty())
         composeTestRule.onNodeWithText("Salvar Item").performScrollTo().performClick()
         composeTestRule.waitUntil(5_000L) {
-            composeTestRule.onAllNodesWithText("Café em pó 500g").fetchSemanticsNodes().isNotEmpty()
+            composeTestRule.onAllNodesWithText("Nome do Item").fetchSemanticsNodes().isEmpty() &&
+                composeTestRule.onAllNodesWithText("Café em pó 500g").fetchSemanticsNodes().isNotEmpty()
         }
         composeTestRule.onNodeWithText("Café em pó 500g").assertIsDisplayed()
         composeTestRule.waitForIdle()
 
-        // Open Drawer and navigate to Ajustes: check Theme picker & location permission row
-        composeTestRule.onNodeWithContentDescription("Abrir menu lateral").performClick()
+        // Navigate to Reembolsos via bottom bar: quick tap does nothing, long press opens popup
+        composeTestRule.onNodeWithText("Reembolsos").performClick()
         composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithText("Em processamento").assertIsDisplayed()
+        composeTestRule.onNodeWithText("Conta de internet").assertIsDisplayed()
+        composeTestRule.onNodeWithText("Conta de internet").performClick()
+        composeTestRule.waitForIdle()
+        assert(composeTestRule.onAllNodesWithText("Marcar como Pago").fetchSemanticsNodes().isEmpty())
+        composeTestRule.onNodeWithText("Conta de internet").performTouchInput { longClick() }
+        composeTestRule.waitUntil(3_000L) {
+            composeTestRule.onAllNodesWithText("Marcar como Pago").fetchSemanticsNodes().isNotEmpty()
+        }
+        composeTestRule.onNodeWithText("Marcar como Pago").assertIsDisplayed()
+        composeTestRule.onNodeWithText("Excluir").assertIsDisplayed()
+        // Dismiss bottom sheet with Back via tapping outside or marking paid
+        composeTestRule.onNodeWithText("Marcar como Pago").performClick()
+        composeTestRule.waitUntil(3_000L) {
+            composeTestRule.onAllNodesWithText("Marcar como Pago").fetchSemanticsNodes().isEmpty()
+        }
+
+        // Navigate to Ajustes via bottom bar: check Theme picker & location permission row
         composeTestRule.onNodeWithText("Ajustes").performClick()
         composeTestRule.waitForIdle()
         composeTestRule.onNodeWithText("Aparência e Tema").assertIsDisplayed()
@@ -153,7 +204,7 @@ class TaskCartUiTest {
         assert(vm.uiState.value.themeConfig.color == AppThemeColor.TERRACOTTA)
 
         composeTestRule.waitUntil(6_000L) {
-            composeTestRule.onAllNodesWithText("Item atualizado").fetchSemanticsNodes().isEmpty()
+            composeTestRule.onAllNodesWithText("Reembolso marcado como pago").fetchSemanticsNodes().isEmpty()
         }
         composeTestRule.onNodeWithText("Sair da conta").performScrollTo()
         composeTestRule.onNodeWithText("Geolocalização em segundo plano").performScrollTo().assertIsDisplayed()
@@ -166,26 +217,160 @@ class TaskCartUiTest {
         composeTestRule.onNodeWithText("500 m").performClick()
         composeTestRule.waitForIdle()
         composeTestRule.onNodeWithText("500 m").performScrollTo().assertIsDisplayed()
+    }
 
-        // Open Drawer and navigate to Lista de Compras
-        composeTestRule.onNodeWithContentDescription("Abrir menu lateral").performClick()
+    @Test
+    fun horizontalSwipe_navigatesBetweenTopLevelTabs() {
+        val repo = FakeAndroidRepo(authenticated = true, listOf(fernando, cristhinne))
+        val vm = TaskCartViewModel(
+            repository = repo,
+            reminderScheduler = null,
+            enablePolling = false,
+            autoRestoreSession = true
+        )
+
+        composeTestRule.setContent {
+            TaskCartTheme {
+                TaskCartApp(viewModel = vm)
+            }
+        }
+
         composeTestRule.waitForIdle()
-        composeTestRule.onNodeWithText("Lista de Compras").performClick()
-        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithText("Tarefas Pendentes").assertIsDisplayed()
+
+        // Swipe left: Tarefas -> Compras -> Reembolsos -> Ajustes
+        composeTestRule.onRootCompat().performTouchInput { swipeLeft() }
+        composeTestRule.waitUntil(3_000L) {
+            composeTestRule.onAllNodesWithText("Itens para Comprar").fetchSemanticsNodes().isNotEmpty()
+        }
         composeTestRule.onNodeWithText("Itens para Comprar").assertIsDisplayed()
 
-        // Navigate to Adicionar Item: check Date/Time reminder field on BOTH Compra and Tarefa
-        composeTestRule.onNodeWithContentDescription("Adicionar item de compra").performClick()
-        composeTestRule.waitForIdle()
-        composeTestRule.onNodeWithText("Lembrete (data e hora)").performScrollTo().assertIsDisplayed()
-        composeTestRule.onNodeWithText("Tarefa").performScrollTo().performClick()
-        composeTestRule.waitForIdle()
-        composeTestRule.onNodeWithText("Lembrete (data e hora)").performScrollTo().assertIsDisplayed()
-        composeTestRule.onNodeWithText("Reembolso").performScrollTo().performClick()
-        composeTestRule.waitForIdle()
-        composeTestRule.waitUntil(6_000L) {
-            composeTestRule.onAllNodesWithText("Item atualizado").fetchSemanticsNodes().isEmpty()
+        composeTestRule.onRootCompat().performTouchInput { swipeLeft() }
+        composeTestRule.waitUntil(3_000L) {
+            composeTestRule.onAllNodesWithText("Em processamento").fetchSemanticsNodes().isNotEmpty()
         }
+        composeTestRule.onNodeWithText("Em processamento").assertIsDisplayed()
+
+        composeTestRule.onRootCompat().performTouchInput { swipeLeft() }
+        composeTestRule.waitUntil(3_000L) {
+            composeTestRule.onAllNodesWithText("Aparência e Tema").fetchSemanticsNodes().isNotEmpty()
+        }
+        composeTestRule.onNodeWithText("Aparência e Tema").assertIsDisplayed()
+        assert(composeTestRule.onAllNodesWithText("Abrir menu de criação").fetchSemanticsNodes().isEmpty())
+
+        // Swipe right: Ajustes -> Reembolsos -> Compras -> Tarefas
+        composeTestRule.onRootCompat().performTouchInput { swipeRight() }
+        composeTestRule.waitUntil(3_000L) {
+            composeTestRule.onAllNodesWithText("Em processamento").fetchSemanticsNodes().isNotEmpty()
+        }
+        composeTestRule.onNodeWithText("Em processamento").assertIsDisplayed()
+
+        composeTestRule.onRootCompat().performTouchInput { swipeRight() }
+        composeTestRule.waitUntil(3_000L) {
+            composeTestRule.onAllNodesWithText("Itens para Comprar").fetchSemanticsNodes().isNotEmpty()
+        }
+        composeTestRule.onNodeWithText("Itens para Comprar").assertIsDisplayed()
+
+        composeTestRule.onRootCompat().performTouchInput { swipeRight() }
+        composeTestRule.waitUntil(3_000L) {
+            composeTestRule.onAllNodesWithText("Tarefas Pendentes").fetchSemanticsNodes().isNotEmpty()
+        }
+        composeTestRule.onNodeWithText("Tarefas Pendentes").assertIsDisplayed()
+    }
+
+    @Test
+    fun scrollDown_hidesBottomBarAndScrollUp_showsBottomBar() {
+        val repo = FakeAndroidRepo(authenticated = true, listOf(fernando, cristhinne))
+        val vm = TaskCartViewModel(
+            repository = repo,
+            reminderScheduler = null,
+            enablePolling = false,
+            autoRestoreSession = true
+        )
+
+        composeTestRule.setContent {
+            TaskCartTheme {
+                TaskCartApp(viewModel = vm)
+            }
+        }
+
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithText("Ajustes").performClick()
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithText("Compras").assertIsDisplayed()
+
+        // Scroll down -> bottom bar hides
+        composeTestRule.onRootCompat().performTouchInput { swipeUp() }
+        composeTestRule.waitUntil(3_000L) {
+            composeTestRule.onAllNodesWithText("Compras").fetchSemanticsNodes().isEmpty()
+        }
+
+        // Scroll up -> bottom bar reappears
+        composeTestRule.onRootCompat().performTouchInput { swipeDown() }
+        composeTestRule.waitUntil(3_000L) {
+            composeTestRule.onAllNodesWithText("Compras").fetchSemanticsNodes().isNotEmpty()
+        }
+        composeTestRule.onNodeWithText("Compras").assertIsDisplayed()
+    }
+
+    @Test
+    fun expressiveFabMenu_opensDedicatedAddScreensWithoutTypeSelector() {
+        val repo = FakeAndroidRepo(authenticated = true, listOf(fernando, cristhinne))
+        val vm = TaskCartViewModel(
+            repository = repo,
+            reminderScheduler = null,
+            enablePolling = false,
+            autoRestoreSession = true
+        )
+
+        composeTestRule.setContent {
+            TaskCartTheme {
+                TaskCartApp(viewModel = vm)
+            }
+        }
+
+        composeTestRule.waitForIdle()
+
+        // Open FAB menu -> choose Compras
+        composeTestRule.onNodeWithContentDescription("Abrir menu de criação").performClick()
+        composeTestRule.waitForIdle()
+        composeTestRule.onAllNodesWithText("Compras").let { nodes ->
+            // Bottom bar + FAB menu pill both show "Compras"; click the FAB menu item (last)
+            assert(nodes.fetchSemanticsNodes().size >= 2)
+            nodes[nodes.fetchSemanticsNodes().lastIndex].performClick()
+        }
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithText("Novo Item de Compra").assertIsDisplayed()
+        assert(composeTestRule.onAllNodesWithText("Tipo de Registro").fetchSemanticsNodes().isEmpty())
+        composeTestRule.onAllNodes(hasSetTextAction())[0].performTextInput("galeto")
+        composeTestRule.onNodeWithText("Galeto").assertIsDisplayed()
+        composeTestRule.onNodeWithText("Lembrete (data e hora)").performScrollTo().assertIsDisplayed()
+        composeTestRule.onNodeWithContentDescription("Voltar").performClick()
+        composeTestRule.waitForIdle()
+
+        // Open FAB menu -> choose Tarefas
+        composeTestRule.onNodeWithContentDescription("Abrir menu de criação").performClick()
+        composeTestRule.waitForIdle()
+        composeTestRule.onAllNodesWithText("Tarefas").let { nodes ->
+            assert(nodes.fetchSemanticsNodes().size >= 2)
+            nodes[nodes.fetchSemanticsNodes().lastIndex].performClick()
+        }
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithText("Nova Tarefa").assertIsDisplayed()
+        assert(composeTestRule.onAllNodesWithText("Tipo de Registro").fetchSemanticsNodes().isEmpty())
+        composeTestRule.onAllNodes(hasSetTextAction())[0].performTextReplacement("escovar os dentes")
+        composeTestRule.onNodeWithText("Escovar os dentes").assertIsDisplayed()
+        composeTestRule.onNodeWithText("Lembrete (data e hora)").performScrollTo().assertIsDisplayed()
+        composeTestRule.onNodeWithContentDescription("Voltar").performClick()
+        composeTestRule.waitForIdle()
+
+        // Open FAB menu -> choose Reembolso
+        composeTestRule.onNodeWithContentDescription("Abrir menu de criação").performClick()
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithText("Reembolso").performClick()
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithText("Novo Reembolso").assertIsDisplayed()
+        assert(composeTestRule.onAllNodesWithText("Tipo de Registro").fetchSemanticsNodes().isEmpty())
         composeTestRule.onNodeWithText("Salvar Reembolso").performScrollTo().performClick()
         composeTestRule.waitUntil(3_000L) {
             composeTestRule.onAllNodesWithText("A foto do comprovante é obrigatória.").fetchSemanticsNodes().isNotEmpty()
@@ -193,6 +378,131 @@ class TaskCartUiTest {
         composeTestRule.onNodeWithText("A foto do comprovante é obrigatória.").performScrollTo().assertIsDisplayed()
         composeTestRule.onNodeWithContentDescription("Voltar").performClick()
         composeTestRule.waitForIdle()
+    }
+
+    @Test
+    fun shoppingUrgency_createFilterBadgeAndEditToggle() {
+        val repo = FakeAndroidRepo(authenticated = true, listOf(fernando, cristhinne))
+        val vm = TaskCartViewModel(
+            repository = repo,
+            reminderScheduler = null,
+            enablePolling = false,
+            autoRestoreSession = true
+        )
+
+        composeTestRule.setContent {
+            TaskCartTheme {
+                TaskCartApp(viewModel = vm)
+            }
+        }
+
+        composeTestRule.waitForIdle()
+
+        // Create an urgent shopping item via FAB menu
+        composeTestRule.onNodeWithContentDescription("Abrir menu de criação").performClick()
+        composeTestRule.waitForIdle()
+        composeTestRule.onAllNodesWithText("Compras").let { nodes ->
+            nodes[nodes.fetchSemanticsNodes().lastIndex].performClick()
+        }
+        composeTestRule.waitForIdle()
+
+        composeTestRule.onAllNodes(hasSetTextAction())[0].performTextInput("leite integral")
+        composeTestRule.onNodeWithText("Marcar como urgente").performScrollTo().assertIsDisplayed()
+        composeTestRule.onAllNodes(isToggleable())[1].performScrollTo().performClick()
+        composeTestRule.onNodeWithText("Salvar").performScrollTo().performClick()
+        composeTestRule.waitUntil(3_000L) {
+            composeTestRule.onAllNodesWithText("Novo Item de Compra").fetchSemanticsNodes().isEmpty()
+        }
+
+        // Navigate to Compras and verify Urgent badge and filter chips
+        composeTestRule.onNodeWithText("Compras").performClick()
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithText("Leite integral").assertIsDisplayed()
+        composeTestRule.onNodeWithText("Urgente").assertIsDisplayed()
+        composeTestRule.onNodeWithText("Café em grãos Arábica").assertIsDisplayed()
+
+        composeTestRule.onNodeWithText("Urgentes").performClick()
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithText("Leite integral").assertIsDisplayed()
+        assert(composeTestRule.onAllNodesWithText("Café em grãos Arábica").fetchSemanticsNodes().isEmpty())
+
+        composeTestRule.onNodeWithText("Todos").performClick()
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithText("Café em grãos Arábica").assertIsDisplayed()
+
+        // Long-press existing shopping item and toggle urgency + edit quantity & notes in EditItemBottomSheet
+        composeTestRule.onNodeWithText("Café em grãos Arábica").performTouchInput { longClick() }
+        composeTestRule.waitUntil(3_000L) {
+            composeTestRule.onAllNodesWithText("Nome do Item").fetchSemanticsNodes().isNotEmpty()
+        }
+        composeTestRule.onNodeWithText("Quantidade (opcional)").performScrollTo().assertIsDisplayed()
+        composeTestRule.onAllNodes(hasSetTextAction())[1].performScrollTo().performTextReplacement("2 caixas")
+        composeTestRule.onNodeWithContentDescription("Aumentar quantidade").performClick()
+        assert(composeTestRule.onAllNodesWithText("3 caixas").fetchSemanticsNodes().isNotEmpty())
+        composeTestRule.onNodeWithText("Marcar como urgente").performScrollTo().assertIsDisplayed()
+        composeTestRule.onAllNodes(isToggleable())[1].performScrollTo().performClick()
+        composeTestRule.onNodeWithText("Observações (opcional)").performScrollTo().assertIsDisplayed()
+        composeTestRule.onAllNodes(hasSetTextAction())[2].performScrollTo().performTextReplacement("pegar marca parmalat")
+        assert(composeTestRule.onAllNodesWithText("Pegar marca parmalat").fetchSemanticsNodes().isNotEmpty())
+        composeTestRule.onNodeWithText("Salvar Item").performScrollTo().performClick()
+        composeTestRule.waitUntil(5_000L) {
+            composeTestRule.onAllNodesWithText("Nome do Item").fetchSemanticsNodes().isEmpty() &&
+                vm.uiState.value.items.first { it.id == 1L }.urgent
+        }
+        val editedItem = vm.uiState.value.items.first { it.id == 1L }
+        assert(editedItem.urgent)
+        assert(editedItem.quantityOrSubtitle == "3 caixas")
+        assert(editedItem.notes == "Pegar marca parmalat")
+    }
+
+    @Test
+    fun taskEditBottomSheet_editsAllTaskFields() {
+        val repo = FakeAndroidRepo(authenticated = true, listOf(fernando, cristhinne))
+        val vm = TaskCartViewModel(
+            repository = repo,
+            reminderScheduler = null,
+            enablePolling = false,
+            autoRestoreSession = true
+        )
+
+        composeTestRule.setContent {
+            TaskCartTheme {
+                TaskCartApp(viewModel = vm)
+            }
+        }
+
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithText("Ligar para o pet shop").performTouchInput { longClick() }
+        composeTestRule.waitUntil(3_000L) {
+            composeTestRule.onAllNodesWithText("Título da Tarefa").fetchSemanticsNodes().isNotEmpty()
+        }
+
+        composeTestRule.onNodeWithText("Título da Tarefa").assertIsDisplayed()
+        composeTestRule.onNodeWithText("Subtítulo / Quantidade (opcional)").performScrollTo().assertIsDisplayed()
+        composeTestRule.onNodeWithText("Lembrete (data e hora)").performScrollTo().assertIsDisplayed()
+        composeTestRule.onNodeWithText("Timer em minutos (opcional)").performScrollTo().assertIsDisplayed()
+        composeTestRule.onNodeWithText("Marcar como urgente").performScrollTo().assertIsDisplayed()
+        composeTestRule.onNodeWithText("Responsável").performScrollTo().assertIsDisplayed()
+        composeTestRule.onNodeWithText("Observações (opcional)").performScrollTo().assertIsDisplayed()
+
+        // [0]=Title, [1]=Subtítulo, [2]=Timer, [3]=Observações
+        composeTestRule.onAllNodes(hasSetTextAction())[0].performScrollTo().performTextReplacement("ligar para clínica veterinária")
+        composeTestRule.onAllNodes(hasSetTextAction())[1].performScrollTo().performTextReplacement("consulta anual")
+        composeTestRule.onNodeWithText("30 min").performScrollTo().performClick()
+        composeTestRule.onNodeWithText("Cristhinne").performScrollTo().performClick()
+        composeTestRule.onAllNodes(hasSetTextAction())[3].performScrollTo().performTextReplacement("levar carteira de vacinação")
+        composeTestRule.onNodeWithText("Salvar Tarefa").performScrollTo().performClick()
+
+        composeTestRule.waitUntil(5_000L) {
+            composeTestRule.onAllNodesWithText("Título da Tarefa").fetchSemanticsNodes().isEmpty() &&
+                vm.uiState.value.items.first { it.id == 2L }.timerMinutes == 30
+        }
+        val editedTask = vm.uiState.value.items.first { it.id == 2L }
+        assert(editedTask.title == "Ligar para clínica veterinária")
+        assert(editedTask.quantityOrSubtitle == "Consulta anual")
+        assert(editedTask.timerMinutes == 30)
+        assert(editedTask.assignedToUserId == cristhinne.id)
+        assert(editedTask.notes == "Levar carteira de vacinação")
     }
 
     @Test
@@ -222,11 +532,18 @@ class TaskCartUiTest {
         }
 
         composeTestRule.waitForIdle()
-        composeTestRule.onNodeWithText("Lista de Supermercado").assertIsDisplayed()
-        capturePng("home.png")
+        composeTestRule.onNodeWithText("Tarefas Pendentes").assertIsDisplayed()
+        capturePng("tasks.png")
 
-        composeTestRule.onNodeWithContentDescription("Abrir menu lateral").performClick()
+        composeTestRule.onNodeWithText("Compras").performClick()
         composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithText("Itens para Comprar").assertIsDisplayed()
+        capturePng("shopping.png")
+
+        composeTestRule.onNodeWithText("Reembolsos").performClick()
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithText("Em processamento").assertIsDisplayed()
+        capturePng("reimbursements.png")
 
         composeTestRule.onNodeWithText("Ajustes").performClick()
         composeTestRule.waitForIdle()
@@ -242,11 +559,15 @@ class TaskCartUiTest {
         composeTestRule.onNodeWithText("Geolocalização em segundo plano").performScrollTo().assertIsDisplayed()
         capturePng("settings_location.png")
 
-        composeTestRule.onNodeWithContentDescription("Abrir menu lateral").performClick()
+        composeTestRule.onRootCompat().performTouchInput { swipeDown() }
         composeTestRule.waitForIdle()
-        composeTestRule.onNodeWithText("Início").performClick()
+        composeTestRule.onNodeWithText("Compras").performClick()
         composeTestRule.waitForIdle()
-        composeTestRule.onNodeWithContentDescription("Adicionar item ou tarefa").performClick()
+        composeTestRule.onNodeWithContentDescription("Abrir menu de criação").performClick()
+        composeTestRule.waitForIdle()
+        composeTestRule.onAllNodesWithText("Compras").let { nodes ->
+            nodes[nodes.fetchSemanticsNodes().lastIndex].performClick()
+        }
         composeTestRule.waitForIdle()
         composeTestRule.onNodeWithText("Lembrete (data e hora)").performScrollTo().assertIsDisplayed()
         capturePng("add_item.png")
@@ -257,14 +578,16 @@ class TaskCartUiTest {
 
     private class FakeAndroidRepo(
         authenticated: Boolean,
-        private val seededUsers: List<TaskCartUser>
+        private val seededUsers: List<TaskCartUser>,
+        extraItems: List<TaskCartItem> = emptyList(),
+        extraReimbursements: List<TaskCartReimbursement> = emptyList()
     ) : TaskCartRepository {
         private var storedToken: String? = if (authenticated) "fake-token" else null
         private var storedUser: TaskCartUser? = if (authenticated) seededUsers.first() else null
         private var pendingSso: PkceSession? = null
         private var settings = TaskCartSettings()
         private var themeConfig = ThemeConfig()
-        private val items = mutableListOf(
+        private val items = (mutableListOf(
             TaskCartItem(
                 id = 1L,
                 kind = ItemKind.SHOPPING,
@@ -287,8 +610,8 @@ class TaskCartUiTest {
                 createdAt = "2026-12-14T10:05:00Z",
                 updatedAt = "2026-12-14T10:05:00Z"
             )
-        )
-        private val reimbursements = mutableListOf(
+        ) + extraItems).toMutableList()
+        private val reimbursements = (mutableListOf(
             TaskCartReimbursement(
                 id = 10L,
                 title = "Conta de internet",
@@ -299,7 +622,7 @@ class TaskCartUiTest {
                 createdAt = "2026-12-14T09:00:00Z",
                 updatedAt = "2026-12-14T09:00:00Z"
             )
-        )
+        ) + extraReimbursements).toMutableList()
 
         override val sessionFlow: Flow<StoredSession> = MutableStateFlow(
             StoredSession(SessionPreferences.DEFAULT_EXTERNAL_URL, storedToken, storedUser, settings, themeConfig)
@@ -307,12 +630,6 @@ class TaskCartUiTest {
 
         override suspend fun getStoredSession(): StoredSession =
             StoredSession(SessionPreferences.DEFAULT_EXTERNAL_URL, storedToken, storedUser, settings, themeConfig)
-
-        override suspend fun login(serverUrl: String, email: String, password: String): Pair<String, TaskCartUser> {
-            storedToken = "fake-token"
-            storedUser = seededUsers.first()
-            return "fake-token" to seededUsers.first()
-        }
 
         override suspend fun savePendingSso(session: PkceSession) {
             pendingSso = session
@@ -371,7 +688,17 @@ class TaskCartUiTest {
 
         override suspend fun updateItem(serverUrl: String, token: String, id: Long, request: UpdateItemRequest): TaskCartItem {
             val idx = items.indexOfFirst { it.id == id }
-            val updated = items[idx].copy(title = request.title)
+            val updated = items[idx].copy(
+                title = request.title,
+                quantityOrSubtitle = request.quantityOrSubtitle,
+                notes = request.notes,
+                urgent = request.urgent,
+                alertAtSupermarket = request.alertAtSupermarket,
+                reminderTime = request.reminderTime,
+                reminderAt = request.reminderAt,
+                timerMinutes = request.timerMinutes,
+                assignedToUserId = request.assignedToUserId
+            )
             items[idx] = updated
             return updated
         }

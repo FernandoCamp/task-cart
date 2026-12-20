@@ -3,12 +3,18 @@ package com.homecore.taskcart.data.repository
 import com.homecore.taskcart.data.local.SessionPreferences
 import com.homecore.taskcart.data.local.StoredSession
 import com.homecore.taskcart.data.local.normalizeServerUrl
+import com.homecore.taskcart.data.model.AssistHealthResponse
+import com.homecore.taskcart.data.model.AssistIngestRequest
+import com.homecore.taskcart.data.model.AssistIngestResponse
 import com.homecore.taskcart.data.model.CreateItemRequest
+import com.homecore.taskcart.data.model.VoiceTranscribeResponse
 import com.homecore.taskcart.data.model.CreateReimbursementRequest
 import com.homecore.taskcart.data.model.ReimbursementStatus
 import com.homecore.taskcart.data.model.TaskCartItem
 import com.homecore.taskcart.data.model.TaskCartReimbursement
 import com.homecore.taskcart.data.model.TaskCartSettings
+import com.homecore.taskcart.data.model.TaskCartStreamCategory
+import com.homecore.taskcart.data.model.TaskCartStreamEvent
 import com.homecore.taskcart.data.model.TaskCartUser
 import com.homecore.taskcart.data.model.UpdateItemRequest
 import com.homecore.taskcart.data.remote.PkceSession
@@ -16,6 +22,7 @@ import com.homecore.taskcart.data.remote.SyncDelta
 import com.homecore.taskcart.data.remote.TaskCartApiClient
 import com.homecore.taskcart.ui.theme.ThemeConfig
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.emptyFlow
 
 data class RestoredAuth(
     val serverUrl: String,
@@ -28,7 +35,6 @@ interface TaskCartRepository {
     val sessionFlow: Flow<StoredSession>
 
     suspend fun getStoredSession(): StoredSession
-    suspend fun login(serverUrl: String, email: String, password: String): Pair<String, TaskCartUser>
     suspend fun savePendingSso(session: PkceSession)
     suspend fun getPendingSso(): PkceSession?
     suspend fun clearPendingSso()
@@ -70,6 +76,23 @@ interface TaskCartRepository {
     suspend fun updateSettings(serverUrl: String, token: String, settings: TaskCartSettings): TaskCartSettings
     suspend fun updateThemeConfig(config: ThemeConfig)
     fun receiptImageUrl(serverUrl: String, id: Long): String
+    fun observeCategoryStream(
+        serverUrl: String,
+        token: String,
+        category: TaskCartStreamCategory
+    ): Flow<TaskCartStreamEvent> = emptyFlow()
+    suspend fun cacheSettings(settings: TaskCartSettings) = Unit
+    suspend fun updateAssistDefaultHour(hour: Int) = Unit
+    suspend fun updateAssistModelUrl(url: String) = Unit
+    suspend fun updateAssistAutoDownload(enabled: Boolean) = Unit
+    suspend fun checkAssistHealth(serverUrl: String, token: String): AssistHealthResponse? = null
+    suspend fun transcribeVoice(serverUrl: String, token: String, wavBytes: ByteArray): VoiceTranscribeResponse =
+        VoiceTranscribeResponse(ok = false, text = "")
+    suspend fun ingestAssistCapture(
+        serverUrl: String,
+        token: String,
+        payload: AssistIngestRequest
+    ): AssistIngestResponse = throw UnsupportedOperationException("ingestAssistCapture not implemented")
 }
 
 class NetworkTaskCartRepository(
@@ -80,13 +103,6 @@ class NetworkTaskCartRepository(
     override val sessionFlow: Flow<StoredSession> = prefs.sessionFlow
 
     override suspend fun getStoredSession(): StoredSession = prefs.getSnapshot()
-
-    override suspend fun login(serverUrl: String, email: String, password: String): Pair<String, TaskCartUser> {
-        val normalized = normalizeServerUrl(serverUrl)
-        val res = api.login(normalized, email.trim(), password)
-        prefs.saveLogin(normalized, res.token, res.user)
-        return res.token to res.user
-    }
 
     override suspend fun savePendingSso(session: PkceSession) {
         prefs.savePendingSso(session)
@@ -197,4 +213,41 @@ class NetworkTaskCartRepository(
     }
 
     override fun receiptImageUrl(serverUrl: String, id: Long): String = api.receiptImageUrl(serverUrl, id)
+
+    override fun observeCategoryStream(
+        serverUrl: String,
+        token: String,
+        category: TaskCartStreamCategory
+    ): Flow<TaskCartStreamEvent> = api.streamCategory(serverUrl, token, category)
+
+    override suspend fun cacheSettings(settings: TaskCartSettings) {
+        prefs.saveSettings(settings)
+    }
+
+    override suspend fun updateAssistDefaultHour(hour: Int) {
+        prefs.saveAssistDefaultHour(hour)
+    }
+
+    override suspend fun updateAssistModelUrl(url: String) {
+        prefs.saveAssistModelUrl(url)
+    }
+
+    override suspend fun updateAssistAutoDownload(enabled: Boolean) {
+        prefs.saveAssistAutoDownload(enabled)
+    }
+
+    override suspend fun checkAssistHealth(serverUrl: String, token: String): AssistHealthResponse? =
+        runCatching { api.checkAssistHealth(serverUrl, token) }.getOrNull()
+
+    override suspend fun transcribeVoice(
+        serverUrl: String,
+        token: String,
+        wavBytes: ByteArray
+    ): VoiceTranscribeResponse = api.transcribeVoice(serverUrl, token, wavBytes)
+
+    override suspend fun ingestAssistCapture(
+        serverUrl: String,
+        token: String,
+        payload: AssistIngestRequest
+    ): AssistIngestResponse = api.ingestAssistCapture(serverUrl, token, payload)
 }

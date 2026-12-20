@@ -58,9 +58,9 @@ class SupermarketLocationWorker(
         val pendingAlertItems = runCatching {
             val delta = TaskCartApiClient().listItems(snapshot.serverUrl, token, since = null)
             when (delta) {
-                is SyncDelta.Updates -> delta.data.filter {
-                    it.kind == ItemKind.SHOPPING && !it.completed && it.alertAtSupermarket
-                }
+                is SyncDelta.Updates -> delta.data
+                    .filter { it.kind == ItemKind.SHOPPING && !it.completed && it.alertAtSupermarket }
+                    .sortedByDescending { it.urgent }
                 SyncDelta.NoChanges -> emptyList()
             }
         }.getOrElse {

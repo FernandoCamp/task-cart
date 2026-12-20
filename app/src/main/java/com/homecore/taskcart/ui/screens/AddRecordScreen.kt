@@ -28,6 +28,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ReceiptLong
@@ -51,9 +52,11 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -66,18 +69,28 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
+import com.homecore.taskcart.assist.ScreenTextExtractor
 import com.homecore.taskcart.data.model.ItemKind
 import com.homecore.taskcart.data.model.RecordType
+import com.homecore.taskcart.ui.PendingAssistReimbursement
 import com.homecore.taskcart.ui.TaskCartUiState
 import com.homecore.taskcart.ui.components.AssigneeSelector
-import com.homecore.taskcart.ui.components.RecordTypeSelector
+import com.homecore.taskcart.ui.components.MAX_ITEM_TITLE_LENGTH
+import com.homecore.taskcart.ui.components.QuantityOrSubtitleField
 import com.homecore.taskcart.ui.components.ReminderDateTimeField
 import com.homecore.taskcart.ui.components.StatusTagBadge
 import com.homecore.taskcart.ui.components.TaskCartContextualTopBar
+import com.homecore.taskcart.ui.components.TimerMinutesField
+import com.homecore.taskcart.ui.components.capitalizeFirstChar
+import com.homecore.taskcart.ui.components.isTimerMinutesInputValid
+import com.homecore.taskcart.ui.components.parseTimerMinutesInput
 import com.homecore.taskcart.ui.theme.TaskCartTheme
+import kotlinx.coroutines.launch
 import java.io.ByteArrayOutputStream
 import java.io.File
 
@@ -92,6 +105,7 @@ private data class AttachedReceipt(
 fun AddRecordScreen(
     initialType: RecordType,
     uiState: TaskCartUiState,
+    pendingAssistReimbursement: PendingAssistReimbursement? = null,
     onBack: () -> Unit,
     onSaveItem: (
         kind: ItemKind,
@@ -116,9 +130,10 @@ fun AddRecordScreen(
 ) {
     var recordType by rememberSaveable(initialType) { mutableStateOf(initialType) }
     var title by rememberSaveable { mutableStateOf("") }
-    var quantityOrDetail by rememberSaveable { mutableStateOf("") }
+    var quantityOrSubtitle by rememberSaveable { mutableStateOf("") }
     var reminderLabel by rememberSaveable { mutableStateOf("") }
     var reminderAtIso by rememberSaveable { mutableStateOf<String?>(null) }
+    var timerMinutesText by rememberSaveable { mutableStateOf("") }
     var alertAtSupermarket by rememberSaveable { mutableStateOf(true) }
     var isUrgent by rememberSaveable { mutableStateOf(false) }
     var assignedUserId by rememberSaveable { mutableStateOf<Long?>(null) }
@@ -129,9 +144,32 @@ fun AddRecordScreen(
     var notes by rememberSaveable { mutableStateOf("") }
     var photoValidationError by remember { mutableStateOf<String?>(null) }
     var attachedReceipt by remember { mutableStateOf<AttachedReceipt?>(null) }
+    val coroutineScope = rememberCoroutineScope()
+
+    LaunchedEffect(pendingAssistReimbursement) {
+        val pending = pendingAssistReimbursement ?: return@LaunchedEffect
+        if (description.isBlank() && pending.evidence.isNotBlank()) {
+            description = capitalizeFirstChar(pending.evidence.lines().firstOrNull().orEmpty().take(180))
+        }
+    }
 
     val context = LocalContext.current
     var pendingCameraFile by remember { mutableStateOf<File?>(null) }
+
+    val runReceiptOcr: (AttachedReceipt) -> Unit = { receipt ->
+        val bmp = receipt.previewBitmap
+        if (bmp != null && notes.isBlank()) {
+            coroutineScope.launch {
+                val ocrText = runCatching { ScreenTextExtractor.extractWithOcrFallback(bmp, null) }
+                    .getOrDefault("")
+                    .replace(Regex("\\s+"), " ")
+                    .trim()
+                if (ocrText.isNotBlank() && notes.isBlank()) {
+                    notes = capitalizeFirstChar(ocrText.take(240))
+                }
+            }
+        }
+    }
 
     val galleryLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.GetContent()
@@ -141,6 +179,7 @@ fun AddRecordScreen(
             if (loaded != null) {
                 attachedReceipt = loaded
                 photoValidationError = null
+                runReceiptOcr(loaded)
             } else {
                 photoValidationError = "Não foi possível ler a imagem selecionada."
             }
@@ -157,6 +196,7 @@ fun AddRecordScreen(
             if (loaded != null) {
                 attachedReceipt = loaded
                 photoValidationError = null
+                runReceiptOcr(loaded)
             }
         }
     }
@@ -172,7 +212,7 @@ fun AddRecordScreen(
         RecordType.REIMBURSEMENT -> "Processamento automático em segundo plano"
     }
     val sectionTitle = when (recordType) {
-        RecordType.SHOPPING -> "Novo Item ou Tarefa"
+        RecordType.SHOPPING -> "Novo Item de Compra"
         RecordType.TASK -> "Nova Tarefa"
         RecordType.REIMBURSEMENT -> "Novo Reembolso"
     }
@@ -213,17 +253,39 @@ fun AddRecordScreen(
                 color = MaterialTheme.colorScheme.onSurface
             )
 
-            RecordTypeSelector(
-                selectedType = recordType,
-                onSelectType = {
-                    recordType = it
-                    photoValidationError = null
-                }
-            )
-
             if (recordType == RecordType.REIMBURSEMENT) {
                 val extraColors = TaskCartTheme.extraColors
-                val outlineColor = MaterialTheme.colorScheme.outline
+                val hasReceipt = attachedReceipt != null
+
+                if (pendingAssistReimbursement != null && pendingAssistReimbursement.missingFields.isNotEmpty() && !hasReceipt) {
+                    Surface(
+                        shape = MaterialTheme.shapes.medium,
+                        color = MaterialTheme.colorScheme.secondaryContainer,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.4f)),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Text(
+                                text = "Envio pausado pelo Assistente",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer
+                            )
+                            Text(
+                                text = "Faltam: ${pendingAssistReimbursement.missingFields.joinToString(", ")}. Fotografe ou anexe o comprovante para concluir o envio ao N100.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer
+                            )
+                        }
+                    }
+                }
+                val outlineColor = if (photoValidationError != null) {
+                    MaterialTheme.colorScheme.error
+                } else {
+                    MaterialTheme.colorScheme.outline
+                }
 
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Row(
@@ -237,9 +299,17 @@ fun AddRecordScreen(
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                         StatusTagBadge(
-                            text = "Obrigatório",
-                            containerColor = MaterialTheme.colorScheme.errorContainer,
-                            contentColor = MaterialTheme.colorScheme.onErrorContainer
+                            text = if (hasReceipt) "Foto anexada" else "Obrigatório",
+                            containerColor = if (hasReceipt) {
+                                extraColors.successContainer
+                            } else {
+                                MaterialTheme.colorScheme.errorContainer
+                            },
+                            contentColor = if (hasReceipt) {
+                                extraColors.onSuccessContainer
+                            } else {
+                                MaterialTheme.colorScheme.onErrorContainer
+                            }
                         )
                     }
 
@@ -456,9 +526,13 @@ fun AddRecordScreen(
                     )
                     OutlinedTextField(
                         value = description,
-                        onValueChange = { description = it },
+                        onValueChange = { description = capitalizeFirstChar(it) },
                         placeholder = { Text("Ex: Compra na farmácia ou Conta de internet") },
                         singleLine = true,
+                        keyboardOptions = KeyboardOptions(
+                            capitalization = KeyboardCapitalization.Sentences,
+                            imeAction = ImeAction.Next
+                        ),
                         colors = fieldColors,
                         modifier = Modifier.fillMaxWidth()
                     )
@@ -478,48 +552,34 @@ fun AddRecordScreen(
                     )
                     OutlinedTextField(
                         value = title,
-                        onValueChange = { title = it },
+                        onValueChange = { if (it.length <= MAX_ITEM_TITLE_LENGTH) title = capitalizeFirstChar(it) },
                         placeholder = {
                             Text(
                                 if (recordType == RecordType.SHOPPING) {
-                                    "Ex: Comprar leite integral ou Café em grãos"
+                                    "Ex: Galeto"
                                 } else {
-                                    "Ex: Ligar para o encanador ou Pagar fatura"
+                                    "Ex: Escovar os dentes do Joey"
                                 }
                             )
                         },
                         singleLine = true,
+                        keyboardOptions = KeyboardOptions(
+                            capitalization = KeyboardCapitalization.Sentences,
+                            imeAction = ImeAction.Next
+                        ),
                         colors = fieldColors,
                         modifier = Modifier.fillMaxWidth()
                     )
-                    Text(
-                        text = if (recordType == RecordType.SHOPPING) {
-                            "Nome do produto no mercado ou da tarefa pendente"
-                        } else {
-                            "Descreva o que precisa ser feito"
-                        },
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
                 }
 
-                if (recordType == RecordType.SHOPPING) {
-                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Text(
-                            text = "Quantidade (opcional)",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        OutlinedTextField(
-                            value = quantityOrDetail,
-                            onValueChange = { quantityOrDetail = it },
-                            placeholder = { Text("Ex: 500 g ou 2 unidades") },
-                            singleLine = true,
-                            colors = fieldColors,
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                    }
+                QuantityOrSubtitleField(
+                    value = quantityOrSubtitle,
+                    onValueChange = { quantityOrSubtitle = it },
+                    isShopping = recordType == RecordType.SHOPPING,
+                    fieldColors = fieldColors
+                )
 
+                if (recordType == RecordType.SHOPPING) {
                     Surface(
                         shape = MaterialTheme.shapes.medium,
                         color = MaterialTheme.colorScheme.surfaceContainerLow,
@@ -567,65 +627,65 @@ fun AddRecordScreen(
                             )
                         }
                     }
+                }
 
-                    ReminderDateTimeField(
-                        reminderAtIso = reminderAtIso,
-                        legacyLabel = reminderLabel.takeIf { it.isNotBlank() },
-                        onSelectReminder = { iso, label ->
-                            reminderAtIso = iso
-                            reminderLabel = label
-                        },
-                        onClearReminder = {
-                            reminderAtIso = null
-                            reminderLabel = ""
-                        }
-                    )
-                } else {
-                    ReminderDateTimeField(
-                        reminderAtIso = reminderAtIso,
-                        legacyLabel = reminderLabel.takeIf { it.isNotBlank() },
-                        onSelectReminder = { iso, label ->
-                            reminderAtIso = iso
-                            reminderLabel = label
-                        },
-                        onClearReminder = {
-                            reminderAtIso = null
-                            reminderLabel = ""
-                        }
-                    )
+                ReminderDateTimeField(
+                    reminderAtIso = reminderAtIso,
+                    legacyLabel = reminderLabel.takeIf { it.isNotBlank() },
+                    onSelectReminder = { iso, label ->
+                        reminderAtIso = iso
+                        reminderLabel = label
+                    },
+                    onClearReminder = {
+                        reminderAtIso = null
+                        reminderLabel = ""
+                    }
+                )
 
-                    Surface(
-                        shape = MaterialTheme.shapes.medium,
-                        color = MaterialTheme.colorScheme.surfaceContainerLow,
-                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f)),
-                        modifier = Modifier.fillMaxWidth()
+                if (recordType == RecordType.TASK) {
+                    TimerMinutesField(
+                        value = timerMinutesText,
+                        onValueChange = { timerMinutesText = it },
+                        hasDateTimeReminder = !reminderAtIso.isNullOrBlank(),
+                        fieldColors = fieldColors
+                    )
+                }
+
+                Surface(
+                    shape = MaterialTheme.shapes.medium,
+                    color = MaterialTheme.colorScheme.surfaceContainerLow,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier.padding(14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
                     ) {
-                        Row(
-                            modifier = Modifier.padding(14.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
-                                Text(
-                                    text = "Marcar como urgente",
-                                    style = MaterialTheme.typography.titleSmall,
-                                    color = MaterialTheme.colorScheme.onSurface
-                                )
-                                Text(
-                                    text = "Destaca a tarefa nos filtros de urgência",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                            Switch(
-                                checked = isUrgent,
-                                onCheckedChange = { isUrgent = it },
-                                colors = SwitchDefaults.colors(
-                                    checkedThumbColor = MaterialTheme.colorScheme.onPrimary,
-                                    checkedTrackColor = MaterialTheme.colorScheme.primary
-                                )
+                        Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                            Text(
+                                text = "Marcar como urgente",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = if (recordType == RecordType.SHOPPING) {
+                                    "Destaca o item nos filtros de urgência"
+                                } else {
+                                    "Destaca a tarefa nos filtros de urgência"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
+                        Switch(
+                            checked = isUrgent,
+                            onCheckedChange = { isUrgent = it },
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = MaterialTheme.colorScheme.onPrimary,
+                                checkedTrackColor = MaterialTheme.colorScheme.primary
+                            )
+                        )
                     }
                 }
 
@@ -656,11 +716,11 @@ fun AddRecordScreen(
                 )
                 OutlinedTextField(
                     value = notes,
-                    onValueChange = { if (it.length <= 280) notes = it },
+                    onValueChange = { if (it.length <= 280) notes = capitalizeFirstChar(it) },
                     placeholder = {
                         Text(
                             when (recordType) {
-                                RecordType.SHOPPING -> "Ex: Pegar 2 caixas da marca preferida"
+                                RecordType.SHOPPING -> "Ex: Pegar 2 caixas da marca Parmalat"
                                 RecordType.TASK -> "Ex: Confirmar horário de atendimento antes de sair"
                                 RecordType.REIMBURSEMENT -> "Detalhes opcionais sobre o reembolso"
                             }
@@ -668,6 +728,9 @@ fun AddRecordScreen(
                     },
                     minLines = 3,
                     maxLines = 4,
+                    keyboardOptions = KeyboardOptions(
+                        capitalization = KeyboardCapitalization.Sentences
+                    ),
                     colors = fieldColors,
                     modifier = Modifier.fillMaxWidth()
                 )
@@ -713,15 +776,16 @@ fun AddRecordScreen(
                     Text("Cancelar", style = MaterialTheme.typography.labelLarge)
                 }
 
+                val timerValid = recordType != RecordType.TASK || isTimerMinutesInputValid(timerMinutesText)
                 Button(
                     onClick = {
                         when (recordType) {
                             RecordType.SHOPPING -> onSaveItem(
                                 ItemKind.SHOPPING,
                                 title,
-                                quantityOrDetail,
+                                quantityOrSubtitle,
                                 notes,
-                                false,
+                                isUrgent,
                                 alertAtSupermarket,
                                 reminderLabel.ifBlank { null },
                                 reminderAtIso,
@@ -731,13 +795,13 @@ fun AddRecordScreen(
                             RecordType.TASK -> onSaveItem(
                                 ItemKind.TASK,
                                 title,
-                                "",
+                                quantityOrSubtitle,
                                 notes,
                                 isUrgent,
                                 false,
                                 reminderLabel.ifBlank { null },
                                 reminderAtIso,
-                                null,
+                                parseTimerMinutesInput(timerMinutesText),
                                 assignedUserId
                             )
                             RecordType.REIMBURSEMENT -> {
@@ -758,7 +822,7 @@ fun AddRecordScreen(
                             }
                         }
                     },
-                    enabled = !uiState.isSaving,
+                    enabled = !uiState.isSaving && timerValid,
                     shape = CircleShape,
                     colors = ButtonDefaults.buttonColors(
                         containerColor = MaterialTheme.colorScheme.primary,

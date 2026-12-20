@@ -2,8 +2,11 @@ package com.homecore.taskcart.ui
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.homecore.taskcart.assist.AssistFlowRouter
 import com.homecore.taskcart.data.local.SessionPreferences
+import com.homecore.taskcart.data.local.isAllowedServerUrl
 import com.homecore.taskcart.data.local.normalizeServerUrl
+import com.homecore.taskcart.data.model.AssistIngestRequest
 import com.homecore.taskcart.data.model.CreateItemRequest
 import com.homecore.taskcart.data.model.CreateReimbursementRequest
 import com.homecore.taskcart.data.model.ItemKind
@@ -11,6 +14,8 @@ import com.homecore.taskcart.data.model.ReimbursementStatus
 import com.homecore.taskcart.data.model.TaskCartItem
 import com.homecore.taskcart.data.model.TaskCartReimbursement
 import com.homecore.taskcart.data.model.TaskCartSettings
+import com.homecore.taskcart.data.model.TaskCartStreamCategory
+import com.homecore.taskcart.data.model.TaskCartStreamEvent
 import com.homecore.taskcart.data.model.TaskCartUser
 import com.homecore.taskcart.data.model.UpdateItemRequest
 import com.homecore.taskcart.data.model.computeReminderDelayMillis
@@ -22,6 +27,8 @@ import com.homecore.taskcart.data.remote.UnauthorizedException
 import com.homecore.taskcart.data.repository.TaskCartRepository
 import com.homecore.taskcart.notifications.ReminderScheduler
 import com.homecore.taskcart.ui.theme.ThemeConfig
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -30,6 +37,14 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.util.TimeZone
+
+data class PendingAssistReimbursement(
+    val evidence: String,
+    val missingFields: List<String>
+)
 
 data class TaskCartUiState(
     val isCheckingSession: Boolean = true,
@@ -42,9 +57,18 @@ data class TaskCartUiState(
     val reimbursements: List<TaskCartReimbursement> = emptyList(),
     val settings: TaskCartSettings = TaskCartSettings(),
     val themeConfig: ThemeConfig = ThemeConfig(),
+    val assistDefaultHour: Int = SessionPreferences.DEFAULT_ASSIST_HOUR,
+    val assistModelUrl: String = SessionPreferences.DEFAULT_ASSIST_MODEL_URL,
+    val assistAutoDownloadModel: Boolean = true,
+    val assistServerOnline: Boolean? = null,
+    val assistServerModel: String? = null,
+    val pendingAssistReimbursement: PendingAssistReimbursement? = null,
     val isLoading: Boolean = false,
     val isSaving: Boolean = false,
     val isSyncing: Boolean = false,
+    val isProcessingVoice: Boolean = false,
+    val voiceStatusLabel: String? = null,
+    val isRedirectingSso: Boolean = false,
     val isExchangingSso: Boolean = false,
     val pendingBrowserAuthUrl: String? = null,
     val errorMessage: String? = null,
@@ -79,7 +103,9 @@ class TaskCartViewModel(
 
     private var lastItemsSyncIso: String? = null
     private var lastReimbursementsSyncIso: String? = null
-    private var pollingJob: Job? = null
+    private var streamJob: Job? = null
+    private var activeCategory: TaskCartStreamCategory = TaskCartStreamCategory.TASKS
+    private var isAppInForeground: Boolean = true
     private var autoRedirectSuppressed: Boolean = false
     private var handlingCallbackUri: String? = null
 
@@ -96,17 +122,21 @@ class TaskCartViewModel(
             val token = snapshot.token
             val user = snapshot.user
             if (token.isNullOrBlank() || user == null) {
-                val pendingSso = repository.getPendingSso()
+                val shouldAutoRedirect = autoRedirectSso && !autoRedirectSuppressed && handlingCallbackUri == null
                 _uiState.update {
                     it.copy(
                         isCheckingSession = false,
                         isAuthenticated = false,
+                        isRedirectingSso = shouldAutoRedirect,
                         serverUrl = snapshot.serverUrl,
                         settings = snapshot.settings,
-                        themeConfig = snapshot.themeConfig
+                        themeConfig = snapshot.themeConfig,
+                        assistDefaultHour = snapshot.assistDefaultHour,
+                        assistModelUrl = snapshot.assistModelUrl,
+                        assistAutoDownloadModel = snapshot.assistAutoDownloadModel
                     )
                 }
-                if (autoRedirectSso && !autoRedirectSuppressed && pendingSso == null && handlingCallbackUri == null) {
+                if (shouldAutoRedirect) {
                     initiateBrowserSso(snapshot.serverUrl)
                 }
                 return@launch
@@ -120,17 +150,26 @@ class TaskCartViewModel(
                     authToken = token,
                     currentUser = user,
                     settings = snapshot.settings,
-                    themeConfig = snapshot.themeConfig
+                    themeConfig = snapshot.themeConfig,
+                    assistDefaultHour = snapshot.assistDefaultHour,
+                    assistModelUrl = snapshot.assistModelUrl,
+                    assistAutoDownloadModel = snapshot.assistAutoDownloadModel
                 )
             }
             refreshAll(showLoader = true)
-            startPollingIfEnabled()
+            restartLiveStream()
         }
     }
 
     fun initiateBrowserSso(serverUrl: String = _uiState.value.serverUrl) {
         val cleanUrl = normalizeServerUrl(serverUrl)
         autoRedirectSuppressed = false
+        _uiState.update {
+            it.copy(
+                isRedirectingSso = true,
+                errorMessage = null
+            )
+        }
         viewModelScope.launch {
             val session = PkceAuth.generatePkceSession(cleanUrl)
             repository.updateServerUrl(cleanUrl)
@@ -139,6 +178,7 @@ class TaskCartViewModel(
             _uiState.update {
                 it.copy(
                     serverUrl = cleanUrl,
+                    isRedirectingSso = true,
                     pendingBrowserAuthUrl = startUrl,
                     errorMessage = null
                 )
@@ -148,6 +188,18 @@ class TaskCartViewModel(
 
     fun consumeBrowserAuthUrl() {
         _uiState.update { it.copy(pendingBrowserAuthUrl = null) }
+    }
+
+    fun onBrowserAuthCancelledByUser() {
+        val state = _uiState.value
+        if (!state.isAuthenticated && state.isRedirectingSso && !state.isExchangingSso && handlingCallbackUri == null) {
+            autoRedirectSuppressed = true
+            _uiState.update {
+                it.copy(
+                    isRedirectingSso = false
+                )
+            }
+        }
     }
 
     fun handleAuthCallback(uriString: String?) {
@@ -161,6 +213,7 @@ class TaskCartViewModel(
                 _uiState.update {
                     it.copy(
                         isCheckingSession = false,
+                        isRedirectingSso = false,
                         isExchangingSso = false,
                         errorMessage = "Autenticação cancelada ou recusada (${parsed.error})."
                     )
@@ -177,6 +230,7 @@ class TaskCartViewModel(
                 _uiState.update {
                     it.copy(
                         isCheckingSession = false,
+                        isRedirectingSso = false,
                         isExchangingSso = false,
                         errorMessage = "Sessão de login inválida ou expirada. Tente entrar novamente."
                     )
@@ -187,6 +241,7 @@ class TaskCartViewModel(
             _uiState.update {
                 it.copy(
                     isCheckingSession = false,
+                    isRedirectingSso = false,
                     isExchangingSso = true,
                     pendingBrowserAuthUrl = null,
                     errorMessage = null
@@ -206,6 +261,7 @@ class TaskCartViewModel(
                 _uiState.update {
                     it.copy(
                         isCheckingSession = false,
+                        isRedirectingSso = false,
                         isExchangingSso = false,
                         isAuthenticated = true,
                         serverUrl = pending.serverUrl,
@@ -215,54 +271,17 @@ class TaskCartViewModel(
                     )
                 }
                 refreshAll(showLoader = true)
-                startPollingIfEnabled()
+                restartLiveStream()
             }.onFailure { err ->
                 handlingCallbackUri = null
                 repository.clearPendingSso()
                 _uiState.update {
                     it.copy(
                         isCheckingSession = false,
+                        isRedirectingSso = false,
                         isExchangingSso = false,
                         errorMessage = err.message?.takeIf { m -> m.isNotBlank() }
-                            ?: "Falha ao concluir autenticação via kazooie.tplinkdns.com."
-                    )
-                }
-            }
-        }
-    }
-
-    fun login(serverUrl: String, email: String, password: String) {
-        val cleanEmail = email.trim()
-        if (cleanEmail.isBlank() || password.isBlank()) {
-            _uiState.update { it.copy(errorMessage = "Informe e-mail e senha para entrar.") }
-            return
-        }
-        viewModelScope.launch {
-            _uiState.update { it.copy(isLoading = true, errorMessage = null) }
-            runCatching {
-                repository.login(serverUrl, cleanEmail, password)
-            }.onSuccess { (token, user) ->
-                lastItemsSyncIso = null
-                lastReimbursementsSyncIso = null
-                _uiState.update {
-                    it.copy(
-                        isCheckingSession = false,
-                        isAuthenticated = true,
-                        isLoading = false,
-                        serverUrl = serverUrl.trim().trimEnd('/'),
-                        authToken = token,
-                        currentUser = user,
-                        errorMessage = null
-                    )
-                }
-                refreshAll(showLoader = true)
-                startPollingIfEnabled()
-            }.onFailure { err ->
-                _uiState.update {
-                    it.copy(
-                        isLoading = false,
-                        errorMessage = err.message?.takeIf { msg -> msg.isNotBlank() }
-                            ?: "Falha ao autenticar no servidor HomeCore."
+                            ?: "Falha ao concluir autenticação via Google OAuth."
                     )
                 }
             }
@@ -270,8 +289,8 @@ class TaskCartViewModel(
     }
 
     fun logout() {
-        pollingJob?.cancel()
-        pollingJob = null
+        streamJob?.cancel()
+        streamJob = null
         lastItemsSyncIso = null
         lastReimbursementsSyncIso = null
         autoRedirectSuppressed = true
@@ -296,9 +315,68 @@ class TaskCartViewModel(
         }
     }
 
+    fun openAssistReimbursement(evidence: String, missingFields: List<String>) {
+        if (evidence.isBlank()) return
+        _uiState.update {
+            it.copy(
+                pendingAssistReimbursement = PendingAssistReimbursement(
+                    evidence = evidence.trim(),
+                    missingFields = missingFields
+                )
+            )
+        }
+    }
+
+    fun consumeAssistReimbursement() {
+        _uiState.update { it.copy(pendingAssistReimbursement = null) }
+    }
+
+    fun updateAssistDefaultHour(hour: Int) {
+        val safeHour = hour.coerceIn(0, 23)
+        _uiState.update { it.copy(assistDefaultHour = safeHour) }
+        viewModelScope.launch {
+            repository.updateAssistDefaultHour(safeHour)
+        }
+    }
+
+    fun updateAssistModelUrl(url: String) {
+        val clean = url.trim().ifBlank { SessionPreferences.DEFAULT_ASSIST_MODEL_URL }
+        _uiState.update { it.copy(assistModelUrl = clean, snackbarMessage = "URL do modelo atualizada") }
+        viewModelScope.launch {
+            repository.updateAssistModelUrl(clean)
+        }
+    }
+
+    fun updateAssistAutoDownload(enabled: Boolean) {
+        _uiState.update { it.copy(assistAutoDownloadModel = enabled) }
+        viewModelScope.launch {
+            repository.updateAssistAutoDownload(enabled)
+        }
+    }
+
+    fun refreshAssistHealth() {
+        val state = _uiState.value
+        val token = state.authToken ?: return
+        viewModelScope.launch {
+            val health = repository.checkAssistHealth(state.serverUrl, token)
+            _uiState.update {
+                it.copy(
+                    assistServerOnline = health?.llamaServerOnline ?: false,
+                    assistServerModel = health?.model?.takeIf { m -> m.isNotBlank() }
+                )
+            }
+        }
+    }
+
     fun updateServerUrl(newUrl: String) {
         val clean = newUrl.trim().trimEnd('/')
         if (clean.isBlank()) return
+        if (!isAllowedServerUrl(clean)) {
+            _uiState.update {
+                it.copy(snackbarMessage = "URL inválida. Use HTTPS ou servidor local permitido.")
+            }
+            return
+        }
         viewModelScope.launch {
             repository.updateServerUrl(clean)
             _uiState.update { it.copy(serverUrl = clean, snackbarMessage = "Servidor atualizado") }
@@ -306,6 +384,7 @@ class TaskCartViewModel(
                 lastItemsSyncIso = null
                 lastReimbursementsSyncIso = null
                 refreshAll(showLoader = true)
+                restartLiveStream()
             }
         }
     }
@@ -429,7 +508,7 @@ class TaskCartViewModel(
     ) {
         val state = _uiState.value
         val token = state.authToken ?: return
-        val cleanTitle = title.trim()
+        val cleanTitle = title.trim().take(200)
         if (cleanTitle.isBlank()) {
             _uiState.update { it.copy(snackbarMessage = "Informe um título antes de salvar") }
             return
@@ -444,13 +523,13 @@ class TaskCartViewModel(
                     CreateItemRequest(
                         kind = kind,
                         title = cleanTitle,
-                        quantityOrSubtitle = quantityOrSubtitle.trim(),
+                        quantityOrSubtitle = quantityOrSubtitle.trim().take(200),
                         notes = notes.trim().take(280),
                         urgent = urgent,
                         alertAtSupermarket = alertAtSupermarket,
                         reminderTime = reminderTime?.trim()?.takeIf { it.isNotBlank() },
                         reminderAt = reminderAt?.trim()?.takeIf { it.isNotBlank() },
-                        timerMinutes = timerMinutes?.takeIf { it > 0 },
+                        timerMinutes = timerMinutes?.takeIf { it in 1..10_080 },
                         assignedToUserId = assignedToUserId
                     )
                 )
@@ -492,7 +571,7 @@ class TaskCartViewModel(
     ) {
         val state = _uiState.value
         val token = state.authToken ?: return
-        val cleanTitle = title.trim()
+        val cleanTitle = title.trim().take(200)
         if (cleanTitle.isBlank()) {
             _uiState.update { it.copy(snackbarMessage = "O nome do item não pode ficar vazio") }
             return
@@ -507,13 +586,13 @@ class TaskCartViewModel(
                     id,
                     UpdateItemRequest(
                         title = cleanTitle,
-                        quantityOrSubtitle = quantityOrSubtitle.trim(),
+                        quantityOrSubtitle = quantityOrSubtitle.trim().take(200),
                         notes = notes.trim().take(280),
                         urgent = urgent,
                         alertAtSupermarket = alertAtSupermarket,
                         reminderTime = reminderTime?.trim()?.takeIf { it.isNotBlank() },
                         reminderAt = reminderAt?.trim()?.takeIf { it.isNotBlank() },
-                        timerMinutes = timerMinutes?.takeIf { it > 0 },
+                        timerMinutes = timerMinutes?.takeIf { it in 1..10_080 },
                         assignedToUserId = assignedToUserId
                     )
                 )
@@ -522,10 +601,11 @@ class TaskCartViewModel(
                     it.copy(
                         isSaving = false,
                         items = sortItems(mergeById(it.items, listOf(updated)) { item -> item.id }),
-                        snackbarMessage = "Item atualizado"
+                        snackbarMessage = if (updated.kind == ItemKind.SHOPPING) "Item atualizado" else "Tarefa atualizada"
                     )
                 }
                 syncItemReminder(updated)
+                syncNotificationSchedules()
                 onSuccess()
             }.onFailure { err ->
                 if (err is UnauthorizedException) {
@@ -697,6 +777,119 @@ class TaskCartViewModel(
         }
     }
 
+    fun submitVoiceCapture(wavFile: File) {
+        val state = _uiState.value
+        val token = state.authToken
+        if (token.isNullOrBlank()) {
+            wavFile.delete()
+            _uiState.update { it.copy(snackbarMessage = "Faça login para usar o comando de voz.") }
+            return
+        }
+        if (state.isProcessingVoice) {
+            wavFile.delete()
+            return
+        }
+
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    isProcessingVoice = true,
+                    voiceStatusLabel = "Transcrevendo áudio…"
+                )
+            }
+            try {
+                val wavBytes = withContext(Dispatchers.IO) {
+                    runCatching { wavFile.readBytes() }.also { wavFile.delete() }.getOrThrow()
+                }
+                val transcription = repository.transcribeVoice(state.serverUrl, token, wavBytes)
+                val transcript = transcription.text.trim()
+                if (transcript.isBlank()) {
+                    _uiState.update {
+                        it.copy(
+                            isProcessingVoice = false,
+                            voiceStatusLabel = null,
+                            snackbarMessage = "Não entendi o áudio. Tente falar novamente."
+                        )
+                    }
+                    return@launch
+                }
+
+                val preview = if (transcript.length > 42) transcript.take(42) + "…" else transcript
+                _uiState.update {
+                    it.copy(voiceStatusLabel = "Processando: \"$preview\"")
+                }
+
+                val tzOffsetMinutes = TimeZone.getDefault().getOffset(System.currentTimeMillis()) / 60_000
+                val ingest = repository.ingestAssistCapture(
+                    serverUrl = state.serverUrl,
+                    token = token,
+                    payload = AssistIngestRequest(
+                        intent = "indefinido",
+                        evidencia = transcript,
+                        rawText = transcript,
+                        defaultHour = state.assistDefaultHour,
+                        timezoneOffsetMinutes = tzOffsetMinutes,
+                        autoCreate = true
+                    )
+                )
+
+                val allCreated = ingest.createdItems.ifEmpty { listOfNotNull(ingest.createdItem) }
+                val allUpdated = ingest.updatedItems.ifEmpty { listOfNotNull(ingest.updatedItem) }
+                val allDuplicates = ingest.duplicateItems.ifEmpty { listOfNotNull(ingest.duplicateItem) }
+                val resolved = ingest.resolvedItems
+                val touchedItems = allCreated + allUpdated + resolved
+
+                val message = when {
+                    resolved.isNotEmpty() -> {
+                        val titles = resolved.joinToString(", ") { it.title }
+                        if (resolved.size == 1) "Concluído: $titles"
+                        else "${resolved.size} ações concluídas: $titles"
+                    }
+                    else -> {
+                        AssistFlowRouter.formatBatchResultMessage(
+                            created = allCreated,
+                            updated = allUpdated,
+                            duplicates = allDuplicates,
+                            assignedToName = ingest.assignedToName
+                        )?.bannerMessage ?: "Nenhuma ação encontrada em: \"$preview\""
+                    }
+                }
+
+                _uiState.update { current ->
+                    val mergedItems = if (touchedItems.isNotEmpty()) {
+                        sortItems(mergeById(current.items, touchedItems) { it.id })
+                    } else {
+                        current.items
+                    }
+                    current.copy(
+                        items = mergedItems,
+                        isProcessingVoice = false,
+                        voiceStatusLabel = null,
+                        snackbarMessage = message
+                    )
+                }
+                if (touchedItems.isNotEmpty()) {
+                    syncAllItemReminders(touchedItems)
+                    syncNotificationSchedules()
+                }
+            } catch (err: Throwable) {
+                if (err is CancellationException) throw err
+                if (err is UnauthorizedException) {
+                    _uiState.update { it.copy(isProcessingVoice = false, voiceStatusLabel = null) }
+                    handleUnauthorized(err.message)
+                } else {
+                    _uiState.update {
+                        it.copy(
+                            isProcessingVoice = false,
+                            voiceStatusLabel = null,
+                            snackbarMessage = err.message ?: "Erro ao processar áudio"
+                        )
+                    }
+                }
+            }
+        }
+    }
+
     fun updateSettings(newSettings: TaskCartSettings) {
         val state = _uiState.value
         val token = state.authToken ?: return
@@ -733,34 +926,171 @@ class TaskCartViewModel(
         _uiState.update { it.copy(errorMessage = null) }
     }
 
-    private fun startPollingIfEnabled() {
-        if (!enablePolling) return
-        pollingJob?.cancel()
-        pollingJob = viewModelScope.launch {
+    fun setActiveCategory(category: TaskCartStreamCategory) {
+        if (activeCategory == category && streamJob?.isActive == true) return
+        activeCategory = category
+        restartLiveStream()
+    }
+
+    fun setAppForeground(inForeground: Boolean) {
+        if (isAppInForeground == inForeground) return
+        isAppInForeground = inForeground
+        if (inForeground) {
+            restartLiveStream()
+        } else {
+            streamJob?.cancel()
+            streamJob = null
+        }
+    }
+
+    override fun onCleared() {
+        super.onCleared()
+        streamJob?.cancel()
+        streamJob = null
+    }
+
+    private fun restartLiveStream() {
+        streamJob?.cancel()
+        streamJob = null
+        if (!enablePolling || !isAppInForeground) return
+        val state = _uiState.value
+        val token = state.authToken
+        if (!state.isAuthenticated || token.isNullOrBlank()) return
+
+        val serverUrl = state.serverUrl
+        val category = activeCategory
+        streamJob = viewModelScope.launch {
+            var retryDelayMs = 1_000L
             while (isActive) {
-                delay(15_000L)
-                pollUpdatesOnce()
+                try {
+                    repository.observeCategoryStream(serverUrl, token, category).collect { event ->
+                        retryDelayMs = 1_000L
+                        applyStreamEvent(event)
+                    }
+                    if (!isActive) break
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: UnauthorizedException) {
+                    handleUnauthorized(e.message)
+                    break
+                } catch (_: Exception) {
+                    // Exponential backoff reconnect below
+                }
+                if (!isActive) break
+                delay(retryDelayMs)
+                retryDelayMs = (retryDelayMs * 2L).coerceAtMost(10_000L)
+            }
+        }
+    }
+
+    private suspend fun applyStreamEvent(event: TaskCartStreamEvent) {
+        if (event.category != activeCategory.queryValue) return
+
+        val incomingUsers = event.users
+        if (incomingUsers != null) {
+            _uiState.update { state ->
+                val resolvedId = event.currentUserId ?: state.currentUser?.id
+                val resolvedUser = resolvedId?.let { id ->
+                    incomingUsers.firstOrNull { it.id == id }
+                } ?: state.currentUser
+                state.copy(users = incomingUsers, currentUser = resolvedUser)
+            }
+        }
+
+        when (event.category) {
+            TaskCartStreamCategory.TASKS.queryValue,
+            TaskCartStreamCategory.SHOPPING.queryValue -> {
+                val targetKind = if (event.category == TaskCartStreamCategory.TASKS.queryValue) {
+                    ItemKind.TASK
+                } else {
+                    ItemKind.SHOPPING
+                }
+                val incomingItems = event.items
+                val deletedIds = event.deletedItemIds.orEmpty()
+                if (incomingItems != null || deletedIds.isNotEmpty()) {
+                    val removedIds = mutableListOf<Long>()
+                    _uiState.update { state ->
+                        val updatedItems = if (event.incremental == false) {
+                            val newList = incomingItems.orEmpty()
+                            val newIdSet = newList.mapTo(HashSet(newList.size)) { it.id }
+                            state.items
+                                .filter { it.kind == targetKind && it.id !in newIdSet }
+                                .forEach { removedIds.add(it.id) }
+                            val preservedOther = state.items.filter { it.kind != targetKind }
+                            sortItems(preservedOther + newList)
+                        } else {
+                            val deleteSet = deletedIds.toHashSet()
+                            removedIds.addAll(deletedIds)
+                            val remaining = if (deleteSet.isEmpty()) {
+                                state.items
+                            } else {
+                                state.items.filterNot { it.id in deleteSet }
+                            }
+                            sortItems(mergeById(remaining, incomingItems.orEmpty()) { it.id })
+                        }
+                        state.copy(items = updatedItems)
+                    }
+                    lastItemsSyncIso = event.serverTime
+                    removedIds.forEach { reminderScheduler?.cancelItemReminder(it) }
+                    syncAllItemReminders(incomingItems.orEmpty())
+                    syncNotificationSchedules()
+                }
+            }
+
+            TaskCartStreamCategory.REIMBURSEMENTS.queryValue -> {
+                val incomingReimb = event.reimbursements
+                val deletedIds = event.deletedReimbursementIds.orEmpty()
+                if (incomingReimb != null || deletedIds.isNotEmpty()) {
+                    _uiState.update { state ->
+                        val updatedReimb = if (event.incremental == false) {
+                            sortReimbursements(incomingReimb.orEmpty())
+                        } else {
+                            val deleteSet = deletedIds.toHashSet()
+                            val remaining = if (deleteSet.isEmpty()) {
+                                state.reimbursements
+                            } else {
+                                state.reimbursements.filterNot { it.id in deleteSet }
+                            }
+                            sortReimbursements(mergeById(remaining, incomingReimb.orEmpty()) { it.id })
+                        }
+                        state.copy(reimbursements = updatedReimb)
+                    }
+                    lastReimbursementsSyncIso = event.serverTime
+                }
+            }
+
+            TaskCartStreamCategory.SETTINGS.queryValue -> {
+                val incomingSettings = event.settings
+                if (incomingSettings != null) {
+                    _uiState.update { it.copy(settings = incomingSettings) }
+                    repository.cacheSettings(incomingSettings)
+                    syncNotificationSchedules()
+                }
             }
         }
     }
 
     private fun handleUnauthorized(message: String?) {
-        pollingJob?.cancel()
-        pollingJob = null
+        streamJob?.cancel()
+        streamJob = null
         lastItemsSyncIso = null
         lastReimbursementsSyncIso = null
-        autoRedirectSuppressed = true
         viewModelScope.launch {
+            val serverUrl = _uiState.value.serverUrl
             repository.clearPendingSso()
             repository.logout()
             _uiState.update { state ->
                 TaskCartUiState(
                     isCheckingSession = false,
                     isAuthenticated = false,
+                    isRedirectingSso = autoRedirectSso,
                     serverUrl = state.serverUrl,
                     themeConfig = state.themeConfig,
-                    errorMessage = message?.takeIf { it.isNotBlank() } ?: "Sessão expirada. Entre novamente."
+                    errorMessage = if (autoRedirectSso) null else (message?.takeIf { it.isNotBlank() } ?: "Sessão expirada. Entre novamente.")
                 )
+            }
+            if (autoRedirectSso) {
+                initiateBrowserSso(serverUrl)
             }
         }
     }

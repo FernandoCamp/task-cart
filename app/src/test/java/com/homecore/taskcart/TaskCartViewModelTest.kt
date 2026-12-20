@@ -9,10 +9,13 @@ import com.homecore.taskcart.data.model.ReimbursementStatus
 import com.homecore.taskcart.data.model.TaskCartItem
 import com.homecore.taskcart.data.model.TaskCartReimbursement
 import com.homecore.taskcart.data.model.TaskCartSettings
+import com.homecore.taskcart.data.model.TaskCartStreamCategory
+import com.homecore.taskcart.data.model.TaskCartStreamEvent
 import com.homecore.taskcart.data.model.TaskCartUser
 import com.homecore.taskcart.data.model.UpdateItemRequest
 import com.homecore.taskcart.data.remote.PkceSession
 import com.homecore.taskcart.data.remote.SyncDelta
+import com.homecore.taskcart.data.remote.UnauthorizedException
 import com.homecore.taskcart.data.repository.TaskCartRepository
 import com.homecore.taskcart.notifications.ReminderScheduler
 import com.homecore.taskcart.ui.TaskCartViewModel
@@ -23,10 +26,14 @@ import com.homecore.taskcart.ui.theme.ThemeConfig
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
 import org.junit.After
@@ -44,7 +51,7 @@ class TaskCartViewModelTest {
 
     private val fernando = TaskCartUser(
         id = 1L,
-        email = "fernando.campanate@hotmail.com",
+        email = "fernandocampanatevieira@gmail.com",
         displayName = "Fernando",
         initial = "F",
         role = "admin"
@@ -67,6 +74,18 @@ class TaskCartViewModelTest {
         Dispatchers.resetMain()
     }
 
+    private fun kotlinx.coroutines.test.TestScope.authenticateViaSso(
+        vm: TaskCartViewModel,
+        serverUrl: String = SessionPreferences.DEFAULT_EXTERNAL_URL
+    ) {
+        vm.initiateBrowserSso(serverUrl)
+        advanceUntilIdle()
+        val authUrl = vm.uiState.value.pendingBrowserAuthUrl!!
+        val state = authUrl.substringAfter("state=").substringBefore("&")
+        vm.handleAuthCallback("taskcart://auth/callback?code=sso_code_ok&state=$state")
+        advanceUntilIdle()
+    }
+
     @Test
     fun login_loadsRealDatabaseUsersAndInitialData() = runTest(testDispatcher) {
         val repo = InMemoryFakeRepository(listOf(fernando, cristhinne))
@@ -77,8 +96,7 @@ class TaskCartViewModelTest {
             autoRestoreSession = false
         )
 
-        vm.login("http://192.168.0.56:8090", "fernando.campanate@hotmail.com", "secret123")
-        advanceUntilIdle()
+        authenticateViaSso(vm)
 
         val state = vm.uiState.value
         assertTrue(state.isAuthenticated)
@@ -99,8 +117,7 @@ class TaskCartViewModelTest {
             autoRestoreSession = false
         )
 
-        vm.login("http://192.168.0.56:8090", "fernando.campanate@hotmail.com", "secret123")
-        advanceUntilIdle()
+        authenticateViaSso(vm)
 
         // First poll returns NoChanges (HTTP 200 empty body)
         repo.nextItemsDelta = SyncDelta.NoChanges
@@ -137,8 +154,7 @@ class TaskCartViewModelTest {
             autoRestoreSession = false
         )
 
-        vm.login("http://192.168.0.56:8090", "fernando.campanate@hotmail.com", "secret123")
-        advanceUntilIdle()
+        authenticateViaSso(vm)
 
         val futureIso = java.time.Instant.now().plusSeconds(3600).toString()
         var createdTaskOk = false
@@ -203,8 +219,7 @@ class TaskCartViewModelTest {
             autoRestoreSession = false
         )
 
-        vm.login("http://192.168.0.56:8090", "fernando.campanate@hotmail.com", "secret123")
-        advanceUntilIdle()
+        authenticateViaSso(vm)
 
         val customTheme = ThemeConfig(
             style = AppThemeStyle.HEARTH,
@@ -233,8 +248,7 @@ class TaskCartViewModelTest {
             autoRestoreSession = false
         )
 
-        vm.login("http://192.168.0.56:8090", "fernando.campanate@hotmail.com", "secret123")
-        advanceUntilIdle()
+        authenticateViaSso(vm)
 
         var called = false
         vm.createReimbursement(
@@ -316,6 +330,423 @@ class TaskCartViewModelTest {
         assertEquals(2, vm.uiState.value.users.size)
     }
 
+    @Test
+    fun coldStartWithStalePendingSso_stillAutoRedirects_andCancelClearsFlag() = runTest(testDispatcher) {
+        val repo = InMemoryFakeRepository(listOf(fernando, cristhinne))
+        repo.savePendingSso(
+            PkceSession(
+                state = "stale_state",
+                codeVerifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk",
+                codeChallenge = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
+                serverUrl = "http://192.168.0.56:8090"
+            )
+        )
+        val vm = TaskCartViewModel(
+            repository = repo,
+            reminderScheduler = null,
+            enablePolling = false,
+            autoRestoreSession = true,
+            autoRedirectSso = true
+        )
+
+        advanceUntilIdle()
+        assertTrue(vm.uiState.value.isRedirectingSso)
+        val authUrl = vm.uiState.value.pendingBrowserAuthUrl
+        assertNotNull(authUrl)
+        assertTrue(authUrl!!.startsWith("${SessionPreferences.DEFAULT_EXTERNAL_URL}/api/taskcart/auth/start?"))
+
+        vm.consumeBrowserAuthUrl()
+        vm.onBrowserAuthCancelledByUser()
+        assertFalse(vm.uiState.value.isRedirectingSso)
+        assertFalse(vm.uiState.value.isAuthenticated)
+    }
+
+    @Test
+    fun sseCategoryStream_switchesCategoriesAppliesDeltasAndRespectsForeground() = runTest(testDispatcher) {
+        val repo = InMemoryFakeRepository(listOf(fernando, cristhinne))
+        val scheduler = FakeScheduler()
+        val vm = TaskCartViewModel(
+            repository = repo,
+            reminderScheduler = scheduler,
+            enablePolling = true,
+            autoRestoreSession = false
+        )
+
+        authenticateViaSso(vm)
+        runCurrent()
+
+        // Default active category is TASKS
+        assertEquals(listOf(TaskCartStreamCategory.TASKS), repo.requestedCategories)
+        assertEquals(1, repo.activeStreamCount)
+
+        // Emit snapshot for TASKS replacing task 2 with task 50 while preserving shopping item 1
+        val newTask = TaskCartItem(
+            id = 50L,
+            kind = ItemKind.TASK,
+            title = "Nova tarefa via SSE",
+            reminderAt = java.time.Instant.now().plusSeconds(7200).toString(),
+            createdByUserId = cristhinne.id,
+            assignedToUserId = fernando.id,
+            createdAt = "2026-12-15T00:00:00Z",
+            updatedAt = "2026-12-15T00:00:00Z"
+        )
+        repo.streamEvents.emit(
+            TaskCartStreamEvent(
+                category = "tasks",
+                serverTime = "2026-12-15T00:00:01Z",
+                incremental = false,
+                items = listOf(newTask)
+            )
+        )
+        runCurrent()
+
+        assertTrue(vm.uiState.value.items.any { it.id == 1L && it.kind == ItemKind.SHOPPING })
+        assertTrue(vm.uiState.value.items.any { it.id == 50L && it.kind == ItemKind.TASK })
+        assertFalse(vm.uiState.value.items.any { it.id == 2L })
+        assertTrue(scheduler.cancelledIds.contains(2L))
+        assertTrue(scheduler.scheduledItems.any { it.first == 50L })
+
+        // Incremental deletion on TASKS removes item 50 and cancels reminder
+        repo.streamEvents.emit(
+            TaskCartStreamEvent(
+                category = "tasks",
+                serverTime = "2026-12-15T00:00:02Z",
+                incremental = true,
+                deletedItemIds = listOf(50L)
+            )
+        )
+        runCurrent()
+        assertFalse(vm.uiState.value.items.any { it.id == 50L })
+        assertTrue(scheduler.cancelledIds.contains(50L))
+
+        // Switch to SHOPPING -> old stream cancelled, new SHOPPING stream opened
+        vm.setActiveCategory(TaskCartStreamCategory.SHOPPING)
+        runCurrent()
+        assertEquals(
+            listOf(TaskCartStreamCategory.TASKS, TaskCartStreamCategory.SHOPPING),
+            repo.requestedCategories
+        )
+        assertEquals(1, repo.activeStreamCount)
+
+        // Stale event for "tasks" while on "shopping" is ignored
+        repo.streamEvents.emit(
+            TaskCartStreamEvent(
+                category = "tasks",
+                serverTime = "2026-12-15T00:00:03Z",
+                incremental = true,
+                items = listOf(newTask)
+            )
+        )
+        runCurrent()
+        assertFalse(vm.uiState.value.items.any { it.id == 50L })
+
+        // Switch to REIMBURSEMENTS and apply update
+        vm.setActiveCategory(TaskCartStreamCategory.REIMBURSEMENTS)
+        runCurrent()
+        val updatedReimb = TaskCartReimbursement(
+            id = 10L,
+            title = "Conta de internet",
+            description = "Fatura mensal",
+            status = ReimbursementStatus.PAID,
+            createdByUserId = fernando.id,
+            recipientUserId = cristhinne.id,
+            createdAt = "2026-12-14T09:00:00Z",
+            updatedAt = "2026-12-15T00:00:04Z"
+        )
+        repo.streamEvents.emit(
+            TaskCartStreamEvent(
+                category = "reimbursements",
+                serverTime = "2026-12-15T00:00:04Z",
+                incremental = true,
+                reimbursements = listOf(updatedReimb)
+            )
+        )
+        runCurrent()
+        assertEquals(ReimbursementStatus.PAID, vm.uiState.value.reimbursements.first { it.id == 10L }.status)
+
+        // Switch to SETTINGS and apply update -> caches settings
+        vm.setActiveCategory(TaskCartStreamCategory.SETTINGS)
+        runCurrent()
+        val newSettings = TaskCartSettings(
+            backgroundGeofenceEnabled = false,
+            taskTimerAlertsEnabled = true,
+            supermarketRadiusMeters = 750,
+            dailyPushEnabled = false
+        )
+        repo.streamEvents.emit(
+            TaskCartStreamEvent(
+                category = "settings",
+                serverTime = "2026-12-15T00:00:05Z",
+                settings = newSettings
+            )
+        )
+        runCurrent()
+        assertEquals(750, vm.uiState.value.settings.supermarketRadiusMeters)
+        assertEquals(750, repo.cachedSettingsCount)
+
+        // Backgrounding closes active stream; foregrounding reopens it
+        vm.setAppForeground(false)
+        runCurrent()
+        assertEquals(0, repo.activeStreamCount)
+
+        vm.setAppForeground(true)
+        runCurrent()
+        assertEquals(1, repo.activeStreamCount)
+        assertEquals(TaskCartStreamCategory.SETTINGS, repo.requestedCategories.last())
+
+        vm.logout()
+        advanceUntilIdle()
+        assertEquals(0, repo.activeStreamCount)
+    }
+
+    @Test
+    fun sseCategoryStream_unauthorizedTriggersLogout() = runTest(testDispatcher) {
+        val repo = InMemoryFakeRepository(listOf(fernando, cristhinne))
+        repo.streamError = UnauthorizedException("Token expirado")
+        val vm = TaskCartViewModel(
+            repository = repo,
+            reminderScheduler = null,
+            enablePolling = true,
+            autoRestoreSession = false,
+            autoRedirectSso = false
+        )
+
+        authenticateViaSso(vm)
+        advanceUntilIdle()
+
+        assertFalse(vm.uiState.value.isAuthenticated)
+        assertEquals("Token expirado", vm.uiState.value.errorMessage)
+        assertEquals(0, repo.activeStreamCount)
+    }
+
+    @Test
+    fun urgentShoppingItem_createdSortedFirstAndToggledViaUpdate() = runTest(testDispatcher) {
+        val repo = InMemoryFakeRepository(listOf(fernando, cristhinne))
+        val vm = TaskCartViewModel(
+            repository = repo,
+            reminderScheduler = null,
+            enablePolling = false,
+            autoRestoreSession = false
+        )
+
+        authenticateViaSso(vm)
+
+        var createdOk = false
+        vm.createItem(
+            kind = ItemKind.SHOPPING,
+            title = "Leite sem lactose",
+            quantityOrSubtitle = "2 L",
+            notes = "",
+            urgent = true,
+            alertAtSupermarket = true,
+            reminderTime = null,
+            reminderAt = null,
+            timerMinutes = null,
+            assignedToUserId = fernando.id,
+            onSuccess = { createdOk = true }
+        )
+        advanceUntilIdle()
+        assertTrue(createdOk)
+
+        val pendingShoppingAfterCreate = vm.uiState.value.items.filter {
+            it.kind == ItemKind.SHOPPING && !it.completed
+        }
+        assertEquals(2, pendingShoppingAfterCreate.size)
+        assertEquals("Leite sem lactose", pendingShoppingAfterCreate.first().title)
+        assertTrue(pendingShoppingAfterCreate.first().urgent)
+
+        val created = pendingShoppingAfterCreate.first()
+        var updatedOk = false
+        vm.updateItem(
+            id = created.id,
+            title = created.title,
+            quantityOrSubtitle = created.quantityOrSubtitle,
+            notes = created.notes,
+            urgent = false,
+            alertAtSupermarket = created.alertAtSupermarket,
+            reminderTime = created.reminderTime,
+            reminderAt = created.reminderAt,
+            timerMinutes = created.timerMinutes,
+            assignedToUserId = created.assignedToUserId,
+            onSuccess = { updatedOk = true }
+        )
+        advanceUntilIdle()
+        assertTrue(updatedOk)
+
+        val storedAfterUnset = vm.uiState.value.items.first { it.id == created.id }
+        assertFalse(storedAfterUnset.urgent)
+
+        var reUrgentOk = false
+        vm.updateItem(
+            id = created.id,
+            title = created.title,
+            quantityOrSubtitle = created.quantityOrSubtitle,
+            notes = "Pegar 2 caixas da marca Parmalat",
+            urgent = true,
+            alertAtSupermarket = created.alertAtSupermarket,
+            reminderTime = created.reminderTime,
+            reminderAt = created.reminderAt,
+            timerMinutes = created.timerMinutes,
+            assignedToUserId = created.assignedToUserId,
+            onSuccess = { reUrgentOk = true }
+        )
+        advanceUntilIdle()
+        assertTrue(reUrgentOk)
+
+        val pendingShoppingAfterReUrgent = vm.uiState.value.items.filter {
+            it.kind == ItemKind.SHOPPING && !it.completed
+        }
+        assertEquals(created.id, pendingShoppingAfterReUrgent.first().id)
+        assertTrue(pendingShoppingAfterReUrgent.first().urgent)
+        assertEquals("Pegar 2 caixas da marca Parmalat", pendingShoppingAfterReUrgent.first().notes)
+    }
+
+    @Test
+    fun updateItem_editsAllFieldsForShoppingAndTaskItems() = runTest(testDispatcher) {
+        val repo = InMemoryFakeRepository(listOf(fernando, cristhinne))
+        val scheduler = FakeScheduler()
+        val vm = TaskCartViewModel(
+            repository = repo,
+            reminderScheduler = scheduler,
+            enablePolling = false,
+            autoRestoreSession = false
+        )
+
+        authenticateViaSso(vm)
+
+        val futureIso = java.time.Instant.now().plusSeconds(7200).toString()
+
+        // 1. Shopping item: create with quantity "1", edit every field, then clear optional fields
+        var shopCreatedOk = false
+        vm.createItem(
+            kind = ItemKind.SHOPPING,
+            title = "Sabão da lava louças",
+            quantityOrSubtitle = "1",
+            notes = "",
+            urgent = false,
+            alertAtSupermarket = true,
+            reminderTime = null,
+            reminderAt = null,
+            timerMinutes = null,
+            assignedToUserId = null,
+            onSuccess = { shopCreatedOk = true }
+        )
+        advanceUntilIdle()
+        assertTrue(shopCreatedOk)
+
+        val shoppingItem = vm.uiState.value.items.first { it.title == "Sabão da lava louças" }
+        assertEquals("1", shoppingItem.quantityOrSubtitle)
+
+        var shopUpdatedOk = false
+        vm.updateItem(
+            id = shoppingItem.id,
+            title = "Sabão líquido lava louças",
+            quantityOrSubtitle = "3 un",
+            notes = "Finish Powerball",
+            urgent = true,
+            alertAtSupermarket = false,
+            reminderTime = "20/12/2026 19:00",
+            reminderAt = futureIso,
+            timerMinutes = null,
+            assignedToUserId = cristhinne.id,
+            onSuccess = { shopUpdatedOk = true }
+        )
+        advanceUntilIdle()
+        assertTrue(shopUpdatedOk)
+
+        val editedShop = vm.uiState.value.items.first { it.id == shoppingItem.id }
+        assertEquals("Sabão líquido lava louças", editedShop.title)
+        assertEquals("3 un", editedShop.quantityOrSubtitle)
+        assertEquals("Finish Powerball", editedShop.notes)
+        assertTrue(editedShop.urgent)
+        assertFalse(editedShop.alertAtSupermarket)
+        assertEquals("20/12/2026 19:00", editedShop.reminderTime)
+        assertEquals(futureIso, editedShop.reminderAt)
+        assertEquals(cristhinne.id, editedShop.assignedToUserId)
+        assertTrue(scheduler.scheduledItems.any { it.first == shoppingItem.id && it.second == ItemKind.SHOPPING })
+
+        // Clear optional shopping fields back to empty/null
+        var shopClearedOk = false
+        vm.updateItem(
+            id = shoppingItem.id,
+            title = "Sabão líquido lava louças",
+            quantityOrSubtitle = "",
+            notes = "",
+            urgent = false,
+            alertAtSupermarket = true,
+            reminderTime = null,
+            reminderAt = null,
+            timerMinutes = null,
+            assignedToUserId = null,
+            onSuccess = { shopClearedOk = true }
+        )
+        advanceUntilIdle()
+        assertTrue(shopClearedOk)
+
+        val clearedShop = vm.uiState.value.items.first { it.id == shoppingItem.id }
+        assertEquals("", clearedShop.quantityOrSubtitle)
+        assertEquals("", clearedShop.notes)
+        assertFalse(clearedShop.urgent)
+        assertTrue(clearedShop.alertAtSupermarket)
+        assertEquals(null, clearedShop.reminderTime)
+        assertEquals(null, clearedShop.reminderAt)
+        assertEquals(null, clearedShop.assignedToUserId)
+        assertTrue(scheduler.cancelledIds.contains(shoppingItem.id))
+
+        // 2. Task item: edit all fields including quantityOrSubtitle and timerMinutes, then clear timer
+        val taskItem = vm.uiState.value.items.first { it.kind == ItemKind.TASK }
+        var taskUpdatedOk = false
+        vm.updateItem(
+            id = taskItem.id,
+            title = "Pagar fatura do cartão Nubank",
+            quantityOrSubtitle = "App do banco",
+            notes = "Conferir fechamento antes",
+            urgent = true,
+            alertAtSupermarket = false,
+            reminderTime = null,
+            reminderAt = null,
+            timerMinutes = 45,
+            assignedToUserId = cristhinne.id,
+            onSuccess = { taskUpdatedOk = true }
+        )
+        advanceUntilIdle()
+        assertTrue(taskUpdatedOk)
+
+        val editedTask = vm.uiState.value.items.first { it.id == taskItem.id }
+        assertEquals("Pagar fatura do cartão Nubank", editedTask.title)
+        assertEquals("App do banco", editedTask.quantityOrSubtitle)
+        assertEquals("Conferir fechamento antes", editedTask.notes)
+        assertTrue(editedTask.urgent)
+        assertEquals(45, editedTask.timerMinutes)
+        assertEquals(cristhinne.id, editedTask.assignedToUserId)
+        assertTrue(scheduler.scheduledItems.any { it.first == taskItem.id && it.second == ItemKind.TASK })
+
+        var taskClearedOk = false
+        vm.updateItem(
+            id = taskItem.id,
+            title = editedTask.title,
+            quantityOrSubtitle = "",
+            notes = "",
+            urgent = false,
+            alertAtSupermarket = false,
+            reminderTime = null,
+            reminderAt = null,
+            timerMinutes = null,
+            assignedToUserId = null,
+            onSuccess = { taskClearedOk = true }
+        )
+        advanceUntilIdle()
+        assertTrue(taskClearedOk)
+
+        val clearedTask = vm.uiState.value.items.first { it.id == taskItem.id }
+        assertEquals("", clearedTask.quantityOrSubtitle)
+        assertEquals("", clearedTask.notes)
+        assertFalse(clearedTask.urgent)
+        assertEquals(null, clearedTask.timerMinutes)
+        assertEquals(null, clearedTask.assignedToUserId)
+        assertTrue(scheduler.cancelledIds.contains(taskItem.id))
+    }
+
     private class FakeScheduler : ReminderScheduler {
         val scheduledItems = mutableListOf<Pair<Long, ItemKind>>()
         val cancelledIds = mutableListOf<Long>()
@@ -385,6 +816,11 @@ class TaskCartViewModelTest {
         var nextItemsDelta: SyncDelta<TaskCartItem>? = null
         var nextReimbDelta: SyncDelta<TaskCartReimbursement>? = null
         var lastCapturedSince: String? = null
+        val streamEvents = MutableSharedFlow<TaskCartStreamEvent>(extraBufferCapacity = 16)
+        val requestedCategories = mutableListOf<TaskCartStreamCategory>()
+        var activeStreamCount = 0
+        var cachedSettingsCount = 0
+        var streamError: Throwable? = null
 
         override val sessionFlow: Flow<StoredSession> = MutableStateFlow(
             StoredSession(SessionPreferences.DEFAULT_EXTERNAL_URL, null, null, settings, themeConfig)
@@ -392,9 +828,6 @@ class TaskCartViewModelTest {
 
         override suspend fun getStoredSession(): StoredSession =
             StoredSession(SessionPreferences.DEFAULT_EXTERNAL_URL, null, null, settings, themeConfig)
-
-        override suspend fun login(serverUrl: String, email: String, password: String): Pair<String, TaskCartUser> =
-            "fake-jwt-token" to seededUsers.first()
 
         override suspend fun savePendingSso(session: PkceSession) {
             pendingSso = session
@@ -459,7 +892,17 @@ class TaskCartViewModelTest {
             request: UpdateItemRequest
         ): TaskCartItem {
             val idx = items.indexOfFirst { it.id == id }
-            val updated = items[idx].copy(title = request.title, notes = request.notes)
+            val updated = items[idx].copy(
+                title = request.title,
+                quantityOrSubtitle = request.quantityOrSubtitle,
+                notes = request.notes,
+                urgent = request.urgent,
+                alertAtSupermarket = request.alertAtSupermarket,
+                reminderTime = request.reminderTime,
+                reminderAt = request.reminderAt,
+                timerMinutes = request.timerMinutes,
+                assignedToUserId = request.assignedToUserId
+            )
             items[idx] = updated
             return updated
         }
@@ -539,5 +982,25 @@ class TaskCartViewModelTest {
 
         override fun receiptImageUrl(serverUrl: String, id: Long): String =
             "$serverUrl/api/taskcart/reimbursements/$id/receipt"
+
+        override fun observeCategoryStream(
+            serverUrl: String,
+            token: String,
+            category: TaskCartStreamCategory
+        ): Flow<TaskCartStreamEvent> = flow {
+            requestedCategories.add(category)
+            activeStreamCount += 1
+            try {
+                streamError?.let { throw it }
+                streamEvents.collect { emit(it) }
+            } finally {
+                activeStreamCount -= 1
+            }
+        }
+
+        override suspend fun cacheSettings(settings: TaskCartSettings) {
+            this.settings = settings
+            this.cachedSettingsCount = settings.supermarketRadiusMeters
+        }
     }
 }

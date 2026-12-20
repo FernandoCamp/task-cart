@@ -1,5 +1,6 @@
 package com.homecore.taskcart.data.remote
 
+import com.homecore.taskcart.data.local.SessionPreferences
 import com.homecore.taskcart.data.local.normalizeServerUrl
 import java.net.URI
 import java.net.URLDecoder
@@ -50,11 +51,12 @@ object PkceAuth {
     }
 
     fun buildAuthStartUrl(session: PkceSession): String {
-        val base = normalizeServerUrl(session.serverUrl)
+        val normalized = normalizeServerUrl(session.serverUrl)
+        val authBase = if (normalized.startsWith("https://")) normalized else SessionPreferences.DEFAULT_EXTERNAL_URL
         val cc = urlEncode(session.codeChallenge)
         val st = urlEncode(session.state)
         val redir = urlEncode(TASKCART_CALLBACK_URI)
-        return "$base/api/taskcart/auth/start?code_challenge=$cc&code_challenge_method=S256&state=$st&redirect_uri=$redir"
+        return "$authBase/api/taskcart/auth/start?code_challenge=$cc&code_challenge_method=S256&state=$st&redirect_uri=$redir"
     }
 
     fun parseCallbackUri(uriString: String?): AuthCallbackParams? {

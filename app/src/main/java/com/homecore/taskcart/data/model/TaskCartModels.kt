@@ -43,12 +43,6 @@ data class TaskCartUser(
 )
 
 @Serializable
-data class TaskCartLoginRequest(
-    val email: String,
-    val password: String
-)
-
-@Serializable
 data class TaskCartExchangeRequest(
     val code: String,
     val codeVerifier: String,
@@ -184,6 +178,91 @@ data class TaskCartSettingsResponse(
 @Serializable
 data class ApiErrorResponse(
     val error: String = ""
+)
+
+@Serializable
+data class AssistIngestRequest(
+    val intent: String,
+    val evidencia: String,
+    val rawText: String? = null,
+    val defaultHour: Int = 8,
+    val timezoneOffsetMinutes: Int = 0,
+    val autoCreate: Boolean = true,
+    val amount: String? = null,
+    val date: String? = null,
+    val recipientUserId: Long? = null,
+    val receiptFilename: String? = null,
+    val receiptMime: String? = null,
+    val receiptBase64: String? = null
+)
+
+@Serializable
+data class AssistExtractedData(
+    val titulo: String = "",
+    val dataHora: String? = null,
+    val prioridade: String = "media",
+    val tags: List<String> = emptyList(),
+    val local: String? = null,
+    val quantidadeOuSubtitulo: String? = null,
+    val observacoes: String? = null,
+    val valor: String? = null,
+    val beneficiarioNome: String? = null
+)
+
+@Serializable
+data class AssistIngestResponse(
+    val ok: Boolean = false,
+    val intent: String = "indefinido",
+    val extracted: AssistExtractedData = AssistExtractedData(),
+    val usedFallback: Boolean = false,
+    val needsMoreInfo: Boolean = false,
+    val missingFields: List<String> = emptyList(),
+    val createdItem: TaskCartItem? = null,
+    val createdItems: List<TaskCartItem> = emptyList(),
+    val updatedItem: TaskCartItem? = null,
+    val updatedItems: List<TaskCartItem> = emptyList(),
+    val duplicateItem: TaskCartItem? = null,
+    val duplicateItems: List<TaskCartItem> = emptyList(),
+    val createdReimbursement: TaskCartReimbursement? = null,
+    val resolvedItems: List<TaskCartItem> = emptyList(),
+    val recipientName: String? = null,
+    val assignedToName: String? = null
+)
+
+@Serializable
+data class AssistHealthResponse(
+    val ok: Boolean = false,
+    val llamaServerOnline: Boolean = false,
+    val llamaServerUrl: String = "",
+    val model: String = ""
+)
+
+@Serializable
+data class VoiceTranscribeResponse(
+    val ok: Boolean = false,
+    val text: String = "",
+    val elapsedMs: Long = 0L
+)
+
+enum class TaskCartStreamCategory(val queryValue: String) {
+    TASKS("tasks"),
+    SHOPPING("shopping"),
+    REIMBURSEMENTS("reimbursements"),
+    SETTINGS("settings")
+}
+
+@Serializable
+data class TaskCartStreamEvent(
+    val category: String,
+    val serverTime: String,
+    val incremental: Boolean? = null,
+    val items: List<TaskCartItem>? = null,
+    val deletedItemIds: List<Long>? = null,
+    val reimbursements: List<TaskCartReimbursement>? = null,
+    val deletedReimbursementIds: List<Long>? = null,
+    val settings: TaskCartSettings? = null,
+    val users: List<TaskCartUser>? = null,
+    val currentUserId: Long? = null
 )
 
 fun parseIsoInstant(isoTimestamp: String?): Instant? {

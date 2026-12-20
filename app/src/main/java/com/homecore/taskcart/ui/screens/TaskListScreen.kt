@@ -1,22 +1,20 @@
 package com.homecore.taskcart.ui.screens
 
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.Add
-import androidx.compose.material.icons.outlined.Timer
-import androidx.compose.material3.FloatingActionButton
-import androidx.compose.material3.Icon
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.runtime.Composable
@@ -30,6 +28,7 @@ import com.homecore.taskcart.data.model.ItemKind
 import com.homecore.taskcart.data.model.TaskCartItem
 import com.homecore.taskcart.data.model.isWithinLastDays
 import com.homecore.taskcart.ui.TaskCartUiState
+import com.homecore.taskcart.ui.components.EmptySectionCard
 import com.homecore.taskcart.ui.components.SectionHeaderWithBadge
 import com.homecore.taskcart.ui.components.TaskCartFilterChip
 import com.homecore.taskcart.ui.components.TaskCartMainTopBar
@@ -43,10 +42,8 @@ private enum class TaskFilter(val label: String) {
 @Composable
 fun TaskListScreen(
     uiState: TaskCartUiState,
-    onOpenDrawer: () -> Unit,
     onToggleItem: (TaskCartItem) -> Unit,
-    onOpenEditItem: (TaskCartItem) -> Unit,
-    onAddClick: () -> Unit
+    onOpenEditItem: (TaskCartItem) -> Unit
 ) {
     var selectedFilter by rememberSaveable { mutableStateOf(TaskFilter.ALL) }
 
@@ -61,38 +58,30 @@ fun TaskListScreen(
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.surface,
-        contentWindowInsets = WindowInsets.navigationBars,
+        contentWindowInsets = WindowInsets(0, 0, 0, 0),
         topBar = {
             TaskCartMainTopBar(
                 title = "Lista de Tarefas",
                 subtitle = "Afazeres com notificações por timer",
-                currentUser = uiState.currentUser,
-                onOpenDrawer = onOpenDrawer
+                currentUser = uiState.currentUser
             )
-        },
-        floatingActionButton = {
-            FloatingActionButton(
-                onClick = onAddClick,
-                shape = MaterialTheme.shapes.large,
-                containerColor = MaterialTheme.colorScheme.primaryContainer,
-                contentColor = MaterialTheme.colorScheme.onPrimaryContainer
-            ) {
-                Icon(
-                    imageVector = Icons.Outlined.Add,
-                    contentDescription = "Adicionar nova tarefa"
-                )
-            }
         }
     ) { innerPadding ->
+        val navBarBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
         LazyColumn(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding),
-            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 96.dp),
+            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 168.dp + navBarBottom),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             item {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
                     TaskFilter.entries.forEach { filter ->
                         TaskCartFilterChip(
                             label = filter.label,
@@ -106,8 +95,7 @@ fun TaskListScreen(
             item {
                 SectionHeaderWithBadge(
                     title = "Tarefas Pendentes",
-                    badgeText = "Por timer",
-                    badgeIcon = Icons.Outlined.Timer,
+                    badgeText = pending.size.toString(),
                     badgeContainerColor = MaterialTheme.colorScheme.tertiaryContainer,
                     badgeContentColor = MaterialTheme.colorScheme.onTertiaryContainer
                 )
@@ -129,7 +117,7 @@ fun TaskListScreen(
                         item = item,
                         usersById = usersById,
                         onToggle = { onToggleItem(item) },
-                        onClick = { onOpenEditItem(item) }
+                        onLongClick = { onOpenEditItem(item) }
                     )
                 }
             }
@@ -155,7 +143,7 @@ fun TaskListScreen(
                         item = item,
                         usersById = usersById,
                         onToggle = { onToggleItem(item) },
-                        onClick = { onOpenEditItem(item) }
+                        onLongClick = { onOpenEditItem(item) }
                     )
                 }
             }

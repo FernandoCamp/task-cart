@@ -1,12 +1,14 @@
 package com.homecore.taskcart.ui.screens
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -14,19 +16,14 @@ import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.Add
-import androidx.compose.material.icons.outlined.Autorenew
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FloatingActionButton
-import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
@@ -42,11 +39,12 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
+import coil.request.CachePolicy
 import coil.request.ImageRequest
 import com.homecore.taskcart.data.model.ReimbursementStatus
-import com.homecore.taskcart.data.model.TaskCartReimbursement
 import com.homecore.taskcart.ui.TaskCartUiState
 import com.homecore.taskcart.ui.components.AssignmentFlowBadge
+import com.homecore.taskcart.ui.components.EmptySectionCard
 import com.homecore.taskcart.ui.components.ReimbursementCard
 import com.homecore.taskcart.ui.components.SectionHeaderWithBadge
 import com.homecore.taskcart.ui.components.StatusTagBadge
@@ -65,18 +63,11 @@ private enum class ReimbursementFilter(val label: String) {
 fun ReimbursementListScreen(
     uiState: TaskCartUiState,
     receiptUrlProvider: (Long) -> String,
-    onOpenDrawer: () -> Unit,
     onMarkStatus: (Long, ReimbursementStatus) -> Unit,
-    onDeleteReimbursement: (Long) -> Unit,
-    onAddClick: () -> Unit,
-    initialSelectedId: Long? = null
+    onDeleteReimbursement: (Long) -> Unit
 ) {
     var selectedFilter by rememberSaveable { mutableStateOf(ReimbursementFilter.ALL) }
-    var selectedReimbursement by remember {
-        mutableStateOf(
-            initialSelectedId?.let { id -> uiState.reimbursements.firstOrNull { it.id == id } }
-        )
-    }
+    var selectedReimbursementId by remember { mutableStateOf<Long?>(null) }
 
     val currentUserId = uiState.currentUser?.id
     val usersById = uiState.usersById
@@ -93,38 +84,30 @@ fun ReimbursementListScreen(
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.surface,
-        contentWindowInsets = WindowInsets.navigationBars,
+        contentWindowInsets = WindowInsets(0, 0, 0, 0),
         topBar = {
             TaskCartMainTopBar(
                 title = "Lista de Reembolsos",
                 subtitle = "Processamento automático",
-                currentUser = uiState.currentUser,
-                onOpenDrawer = onOpenDrawer
+                currentUser = uiState.currentUser
             )
-        },
-        floatingActionButton = {
-            FloatingActionButton(
-                onClick = onAddClick,
-                shape = MaterialTheme.shapes.large,
-                containerColor = MaterialTheme.colorScheme.primaryContainer,
-                contentColor = MaterialTheme.colorScheme.onPrimaryContainer
-            ) {
-                Icon(
-                    imageVector = Icons.Outlined.Add,
-                    contentDescription = "Adicionar novo reembolso"
-                )
-            }
         }
     ) { innerPadding ->
+        val navBarBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
         LazyColumn(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding),
-            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 96.dp),
+            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 168.dp + navBarBottom),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             item {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
                     ReimbursementFilter.entries.forEach { filter ->
                         TaskCartFilterChip(
                             label = filter.label,
@@ -138,8 +121,7 @@ fun ReimbursementListScreen(
             item {
                 SectionHeaderWithBadge(
                     title = "Em processamento",
-                    badgeText = "Automático",
-                    badgeIcon = Icons.Outlined.Autorenew,
+                    badgeText = processing.size.toString(),
                     badgeContainerColor = MaterialTheme.colorScheme.secondaryContainer,
                     badgeContentColor = MaterialTheme.colorScheme.onSecondaryContainer
                 )
@@ -154,7 +136,7 @@ fun ReimbursementListScreen(
                     ReimbursementCard(
                         reimbursement = reimbursement,
                         usersById = usersById,
-                        onClick = { selectedReimbursement = reimbursement }
+                        onLongClick = { selectedReimbursementId = reimbursement.id }
                     )
                 }
             }
@@ -177,14 +159,16 @@ fun ReimbursementListScreen(
                     ReimbursementCard(
                         reimbursement = reimbursement,
                         usersById = usersById,
-                        onClick = { selectedReimbursement = reimbursement }
+                        onLongClick = { selectedReimbursementId = reimbursement.id }
                     )
                 }
             }
         }
     }
 
-    val activeSheetItem = selectedReimbursement
+    val activeSheetItem = selectedReimbursementId?.let { id ->
+        uiState.reimbursements.firstOrNull { it.id == id }
+    }
     if (activeSheetItem != null) {
         val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
         val extraColors = TaskCartTheme.extraColors
@@ -193,7 +177,7 @@ fun ReimbursementListScreen(
         val context = LocalContext.current
 
         ModalBottomSheet(
-            onDismissRequest = { selectedReimbursement = null },
+            onDismissRequest = { selectedReimbursementId = null },
             sheetState = sheetState,
             containerColor = MaterialTheme.colorScheme.surfaceContainer,
             contentColor = MaterialTheme.colorScheme.onSurface
@@ -250,6 +234,7 @@ fun ReimbursementListScreen(
                     val request = ImageRequest.Builder(context)
                         .data(receiptUrlProvider(activeSheetItem.id))
                         .addHeader("Authorization", "Bearer ${uiState.authToken}")
+                        .diskCachePolicy(CachePolicy.DISABLED)
                         .crossfade(true)
                         .build()
 
@@ -269,14 +254,15 @@ fun ReimbursementListScreen(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
-                    OutlinedButton(
+                    Button(
                         onClick = {
                             onDeleteReimbursement(activeSheetItem.id)
-                            selectedReimbursement = null
+                            selectedReimbursementId = null
                         },
                         shape = CircleShape,
-                        colors = ButtonDefaults.outlinedButtonColors(
-                            contentColor = MaterialTheme.colorScheme.error
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = MaterialTheme.colorScheme.errorContainer,
+                            contentColor = MaterialTheme.colorScheme.onErrorContainer
                         ),
                         modifier = Modifier
                             .weight(1f)
@@ -293,7 +279,7 @@ fun ReimbursementListScreen(
                     Button(
                         onClick = {
                             onMarkStatus(activeSheetItem.id, nextStatus)
-                            selectedReimbursement = null
+                            selectedReimbursementId = null
                         },
                         shape = CircleShape,
                         modifier = Modifier

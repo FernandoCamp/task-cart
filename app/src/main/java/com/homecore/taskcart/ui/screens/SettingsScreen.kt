@@ -1,7 +1,9 @@
 package com.homecore.taskcart.ui.screens
 
 import android.Manifest
+import android.content.Intent
 import android.os.Build
+import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
@@ -16,6 +18,7 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -25,6 +28,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.AutoAwesome
@@ -34,6 +38,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -44,6 +49,8 @@ import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -55,11 +62,15 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
+import com.homecore.taskcart.assist.LocalModelManager
+import com.homecore.taskcart.assist.ModelDownloadState
+import com.homecore.taskcart.assist.TaskCartAccessibilityService
 import com.homecore.taskcart.data.model.TaskCartSettings
 import com.homecore.taskcart.location.LocationPermissionHelper
 import com.homecore.taskcart.location.LocationPermissionState
@@ -78,10 +89,13 @@ import com.homecore.taskcart.ui.theme.ThemeConfig
 @Composable
 fun SettingsScreen(
     uiState: TaskCartUiState,
-    onOpenDrawer: () -> Unit,
     onUpdateSettings: (TaskCartSettings) -> Unit,
     onUpdateThemeConfig: (ThemeConfig) -> Unit,
     onUpdateServerUrl: (String) -> Unit,
+    onUpdateAssistDefaultHour: (Int) -> Unit = {},
+    onUpdateAssistModelUrl: (String) -> Unit = {},
+    onUpdateAssistAutoDownload: (Boolean) -> Unit = {},
+    onRefreshAssistHealth: () -> Unit = {},
     onLogout: () -> Unit
 ) {
     val context = LocalContext.current
@@ -91,13 +105,25 @@ fun SettingsScreen(
 
     var showRadiusDialog by remember { mutableStateOf(false) }
     var showServerDialog by remember { mutableStateOf(false) }
+    var showAssistModelUrlDialog by remember { mutableStateOf(false) }
     var showBackgroundLocationRationale by remember { mutableStateOf(false) }
     var locationPermState by remember {
         mutableStateOf(LocationPermissionHelper.getLocationPermissionState(context))
     }
+    var accessibilityEnabled by remember {
+        mutableStateOf(TaskCartAccessibilityService.isServiceEnabled(context))
+    }
+    val modelDownloadState by LocalModelManager.state.collectAsState()
+
+    LaunchedEffect(Unit) {
+        LocalModelManager.refreshState(context)
+        onRefreshAssistHealth()
+    }
 
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
         locationPermState = LocationPermissionHelper.getLocationPermissionState(context)
+        accessibilityEnabled = TaskCartAccessibilityService.isServiceEnabled(context)
+        LocalModelManager.refreshState(context)
     }
 
     val backgroundLocationLauncher = rememberLauncherForActivityResult(
@@ -143,23 +169,23 @@ fun SettingsScreen(
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.surface,
-        contentWindowInsets = WindowInsets.navigationBars,
+        contentWindowInsets = WindowInsets(0, 0, 0, 0),
         topBar = {
             TaskCartMainTopBar(
                 title = "Ajustes",
                 subtitle = "Aparência, localização e preferências",
-                currentUser = uiState.currentUser,
-                onOpenDrawer = onOpenDrawer
+                currentUser = uiState.currentUser
             )
         }
     ) { innerPadding ->
+        val navBarBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
         Column(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = 16.dp, vertical = 8.dp)
-                .padding(bottom = 32.dp),
+                .padding(bottom = 104.dp + navBarBottom),
             verticalArrangement = Arrangement.spacedBy(24.dp)
         ) {
             // Group 0: Aparência e Tema
@@ -508,7 +534,255 @@ fun SettingsScreen(
                 }
             }
 
-            // Group 2: Conta e Notificações
+            // Group 2: Assistente de Captura (IA)
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    text = "Assistente de Captura (IA)",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = MaterialTheme.colorScheme.primary
+                )
+
+                Surface(
+                    shape = MaterialTheme.shapes.medium,
+                    color = MaterialTheme.colorScheme.surfaceContainerLow,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    runCatching {
+                                        context.startActivity(
+                                            Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).apply {
+                                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                            }
+                                        )
+                                    }
+                                }
+                                .padding(16.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .padding(end = 12.dp),
+                                verticalArrangement = Arrangement.spacedBy(2.dp)
+                            ) {
+                                Text(
+                                    text = "Botão de acessibilidade",
+                                    style = MaterialTheme.typography.bodyLarge,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                                Text(
+                                    text = if (accessibilityEnabled) {
+                                        "Serviço ativo para leitura por toque ou seleção de área"
+                                    } else {
+                                        "Toque para ativar em Acessibilidade > Apps instalados"
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            StatusTagBadge(
+                                text = if (accessibilityEnabled) "Ativo" else "Ativar",
+                                containerColor = if (accessibilityEnabled) {
+                                    extraColors.successContainer
+                                } else {
+                                    MaterialTheme.colorScheme.secondaryContainer
+                                },
+                                contentColor = if (accessibilityEnabled) {
+                                    extraColors.onSuccessContainer
+                                } else {
+                                    MaterialTheme.colorScheme.onSecondaryContainer
+                                }
+                            )
+                        }
+
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
+
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Column(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .padding(end = 12.dp),
+                                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                                ) {
+                                    Text(
+                                        text = "Modelo local 4-bit (MediaPipe)",
+                                        style = MaterialTheme.typography.bodyLarge,
+                                        color = MaterialTheme.colorScheme.onSurface
+                                    )
+                                    val modelDesc = when (val st = modelDownloadState) {
+                                        is ModelDownloadState.NotInstalled ->
+                                            if (uiState.assistAutoDownloadModel) {
+                                                "Download automático agendado no Wi-Fi (~521 MB)"
+                                            } else {
+                                                "Usando fallback heurístico até o download do modelo"
+                                            }
+                                        is ModelDownloadState.Downloading -> {
+                                            val mbDone = st.bytesDownloaded / (1024 * 1024)
+                                            val mbTotal = (st.totalBytes / (1024 * 1024)).coerceAtLeast(0L)
+                                            if (mbTotal > 0L) "Baixando $mbDone MB de $mbTotal MB..." else "Baixando $mbDone MB..."
+                                        }
+                                        is ModelDownloadState.Installed ->
+                                            "Instalado: ${st.fileName} (${st.sizeBytes / (1024 * 1024)} MB)"
+                                        is ModelDownloadState.Error ->
+                                            "Erro: ${st.message}"
+                                    }
+                                    Text(
+                                        text = modelDesc,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                when (modelDownloadState) {
+                                    is ModelDownloadState.Installed -> {
+                                        TextButton(
+                                            onClick = {
+                                                onUpdateAssistAutoDownload(false)
+                                                LocalModelManager.deleteModel(context)
+                                            }
+                                        ) {
+                                            Text("Remover", color = MaterialTheme.colorScheme.error)
+                                        }
+                                    }
+                                    is ModelDownloadState.Downloading -> {
+                                        StatusTagBadge(
+                                            text = "${((modelDownloadState as ModelDownloadState.Downloading).progress * 100).toInt()}%",
+                                            containerColor = MaterialTheme.colorScheme.secondaryContainer,
+                                            contentColor = MaterialTheme.colorScheme.onSecondaryContainer
+                                        )
+                                    }
+                                    else -> {
+                                        TextButton(
+                                            onClick = {
+                                                LocalModelManager.enqueueAutoDownload(context, forceNow = true)
+                                            }
+                                        ) {
+                                            Text("Baixar")
+                                        }
+                                    }
+                                }
+                            }
+
+                            if (modelDownloadState is ModelDownloadState.Downloading) {
+                                val progress = (modelDownloadState as ModelDownloadState.Downloading).progress
+                                if (progress > 0f) {
+                                    LinearProgressIndicator(
+                                        progress = { progress },
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                } else {
+                                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                                }
+                            }
+
+                            Text(
+                                text = "Alterar URL do modelo (.task)",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.clickable { showAssistModelUrlDialog = true }
+                            )
+                        }
+
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
+
+                        SettingsSwitchRow(
+                            title = "Download automático no Wi-Fi",
+                            subtitle = "Baixa o modelo local em segundo plano automaticamente quando conectado ao Wi-Fi",
+                            checked = uiState.assistAutoDownloadModel,
+                            onCheckedChange = { enabled ->
+                                onUpdateAssistAutoDownload(enabled)
+                                if (enabled) {
+                                    LocalModelManager.enqueueAutoDownload(context, forceNow = false)
+                                } else {
+                                    LocalModelManager.cancelScheduledDownload(context)
+                                }
+                            }
+                        )
+
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
+
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text(
+                                text = "Horário padrão para datas relativas",
+                                style = MaterialTheme.typography.bodyLarge,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = "Aplicado quando o texto diz apenas \"amanhã\" sem horário explícito",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                listOf(8, 12).forEach { hour ->
+                                    TaskCartFilterChip(
+                                        label = String.format("%02d:00", hour),
+                                        selected = uiState.assistDefaultHour == hour,
+                                        onClick = { onUpdateAssistDefaultHour(hour) }
+                                    )
+                                }
+                            }
+                        }
+
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
+
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { onRefreshAssistHealth() }
+                                .padding(16.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .padding(end = 12.dp),
+                                verticalArrangement = Arrangement.spacedBy(2.dp)
+                            ) {
+                                val modelLabel = uiState.assistServerModel?.takeIf { it.isNotBlank() } ?: "Qwen3-4B"
+                                Text(
+                                    text = "LLM Servidor N100 ($modelLabel)",
+                                    style = MaterialTheme.typography.bodyLarge,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                                Text(
+                                    text = "Toque para verificar conexão com llama-server",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            val (statusLabel, bg, fg) = when (uiState.assistServerOnline) {
+                                true -> Triple("Online", extraColors.successContainer, extraColors.onSuccessContainer)
+                                false -> Triple("Offline", MaterialTheme.colorScheme.errorContainer, MaterialTheme.colorScheme.onErrorContainer)
+                                null -> Triple("Verificar", MaterialTheme.colorScheme.secondaryContainer, MaterialTheme.colorScheme.onSecondaryContainer)
+                            }
+                            StatusTagBadge(text = statusLabel, containerColor = bg, contentColor = fg)
+                        }
+                    }
+                }
+            }
+
+            // Group 3: Conta e Notificações
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(
                     text = "Conta e Notificações",
@@ -713,6 +987,7 @@ fun SettingsScreen(
                         value = editedUrl,
                         onValueChange = { editedUrl = it },
                         singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
                         modifier = Modifier.fillMaxWidth()
                     )
                 }
@@ -729,6 +1004,45 @@ fun SettingsScreen(
             },
             dismissButton = {
                 TextButton(onClick = { showServerDialog = false }) {
+                    Text("Cancelar")
+                }
+            }
+        )
+    }
+
+    if (showAssistModelUrlDialog) {
+        var editedModelUrl by remember(uiState.assistModelUrl) { mutableStateOf(uiState.assistModelUrl) }
+        AlertDialog(
+            onDismissRequest = { showAssistModelUrlDialog = false },
+            title = { Text("URL do Modelo Local (.task)") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "Informe a URL HTTPS ou LAN do arquivo .task/.litertlm para o MediaPipe:",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                    OutlinedTextField(
+                        value = editedModelUrl,
+                        onValueChange = { editedModelUrl = it },
+                        singleLine = false,
+                        maxLines = 4,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        onUpdateAssistModelUrl(editedModelUrl)
+                        showAssistModelUrlDialog = false
+                    }
+                ) {
+                    Text("Salvar")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showAssistModelUrlDialog = false }) {
                     Text("Cancelar")
                 }
             }

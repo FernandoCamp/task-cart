@@ -23,12 +23,11 @@ Guia de contexto, arquitetura e sincronização para agentes trabalhando no repo
 ### Mapa de Telas no Stitch (`16383061672882518073`)
 | Tela no App | Screen ID no Stitch | Descrição |
 |---|---|---|
-| `HomeScreen` | `node_5080941076856701979` | **Início** — Abas (`Todas`, `Supermercado`, `Tarefas`), chips de filtro e resumo |
-| `ShoppingListScreen` | `node_13207875534561804711` | **Lista de Compras** — Itens pendentes, alerta por mercado e lembretes |
-| `TaskListScreen` | `node_2636226693267823880` | **Lista de Tarefas** — Afazeres, filtro de urgência e lembretes agendados |
+| `TaskListScreen` | `node_2636226693267823880` | **Lista de Tarefas** (tela inicial) — Afazeres, filtro de urgência e lembretes agendados |
+| `ShoppingListScreen` | `node_13207875534561804711` | **Lista de Compras** — Itens pendentes, filtro de urgência, alerta por mercado e lembretes |
 | `ReimbursementListScreen` | `node_9712516075373538165` | **Lista de Reembolsos** — Comprovantes em processamento e pagos |
-| `AddRecordScreen` (Compra) | `node_204940482824712413` | **Adicionar Item** — Compra com supermercado, data/hora e responsável |
-| `EditItemScreen` | `node_204940482824713612` | **Editar Item** — Edição/exclusão de compra ou tarefa, data/hora e responsável |
+| `AddRecordScreen` (Compra) | `node_204940482824712413` | **Adicionar Item** — Compra com supermercado, urgência, data/hora e responsável |
+| `EditItemScreen` (`EditItemBottomSheet`) | `node_204940482824713612` | **Editar Item** — Edição/exclusão de compra ou tarefa, urgência, data/hora e responsável |
 | `AddRecordScreen` (Tarefa) | `node_6666887932139431309` | **Adicionar Tarefa** — Tarefa com data/hora, urgência e responsável |
 | `AddRecordScreen` (Reembolso) | `node_8408877295473961183` | **Adicionar Reembolso** — Upload obrigatório de foto de comprovante e recebedor |
 | `SettingsScreen` | `node_6790233061106609830` | **Ajustes** — Aparência/Tema (M3 & Hearth + cor), localização permanente, raio, notificações e servidor |
@@ -53,15 +52,24 @@ Guia de contexto, arquitetura e sincronização para agentes trabalhando no repo
   - **Material Design 3** (incluindo cores dinâmicas Material You no Android 12+) e **Hearth** (superfícies cream quentes no modo claro / obsidian-umber no modo escuro, acentos Terracota/Sálvia/Mel/Violeta/Oceano/Coral, cantos arredondados amplos via `MaterialTheme.shapes` e tipografia Hearth).
   - Modo de brilho selecionável: **Sistema**, **Claro** e **Escuro** (sincronizado com `enableEdgeToEdge` e `SystemBarStyle`).
   - Componentes nunca devem fixar cores ou raios de borda literais quando houver tokens em `MaterialTheme.colorScheme`, `MaterialTheme.shapes` ou `TaskCartTheme.extraColors`.
+- **Navegação Principal, FAB Expressivo e Gestos de Cartão**:
+  - Navegação inferior (`TaskCartBottomBar`) sincronizada com deslize horizontal (`HorizontalPager`) nas 4 telas de topo: `Tarefas` (início), `Compras`, `Reembolsos` e `Ajustes` separado por divisor sutil; a barra oculta suavemente (`150 ms`) ao rolar para baixo e reaparece ao rolar para cima (estilo YouTube).
+  - Menu FAB M3 Expressivo (`TaskCartExpressiveFabMenu`) nas 3 telas de lista (`Tarefas`, `Compras`, `Reembolsos`), abrindo os botões `Compras`, `Tarefas` e `Reembolso` sobre scrim translúcido para criação direta sem seletor intermediário de tipo.
+  - Toque rápido em itens de **Compras** ou **Tarefas** risca/alterna a conclusão imediatamente; toque longo (segurar) em itens de **Compras**, **Tarefas** ou **Reembolsos** dispara feedback tátil bem leve (`HapticFeedbackConstants.CLOCK_TICK`) e abre o pop-up (`ModalBottomSheet`) de edição/detalhes.
 - **WindowInsets / Barra Superior**:
   - O `Scaffold` raiz autenticado em `TaskCartApp.kt` DEVE usar `contentWindowInsets = WindowInsets(0, 0, 0, 0)` para evitar duplicação da altura da status bar.
-  - Apenas `TaskCartTopBar.kt` aplica `.statusBarsPadding()` uma única vez, e cada `Scaffold` interno usa `contentWindowInsets = WindowInsets.navigationBars`.
+  - Apenas `TaskCartTopBar.kt` aplica `.statusBarsPadding()` uma única vez; as 4 telas de topo com barra inferior usam `contentWindowInsets = WindowInsets(0, 0, 0, 0)` no `Scaffold` interno, enquanto telas sem barra inferior (`AddRecordScreen`, `EditItemScreen`) usam `WindowInsets.navigationBars`.
 - **Date & Time Picker (Tarefas e Compras)**:
   - Tanto **Compras** quanto **Tarefas** possuem agendamento de lembrete com seleção padrão do Android (`DatePickerDialog` + `TimePickerDialog` 24h `HH:mm`), armazenado como ISO-8601 em `reminderAt` (`TIMESTAMPTZ` no Postgres) + rótulo `reminderTime` (`dd/MM/yyyy HH:mm`) e agendado via `WorkManager`.
 - **Localização Permanente em Background**:
   - Declarar `ACCESS_BACKGROUND_LOCATION` no manifest.
   - Seguir o fluxo oficial em duas etapas do Android 11+: permissão em uso (`ACCESS_FINE_LOCATION`/`ACCESS_COARSE_LOCATION`) -> diálogo explicativo -> solicitação de `ACCESS_BACKGROUND_LOCATION` ("Permitir o tempo todo") ou abertura dos ajustes do app.
   - `SupermarketLocationWorker` verifica periodicamente supermercados no raio configurado via Overpass API e envia notificação local quando há compras marcadas com `alertAtSupermarket = true`.
+- **Transições de Tela e Animações de UI (Máximo 150 ms)**:
+  - **Regra Obrigatória**: Toda transição de tela no `NavHost` (`enterTransition`, `exitTransition`, `popEnterTransition`, `popExitTransition`) e animações de exibição/transição na UI (`AnimatedVisibility`, `AnimatedContent`, `Crossfade`, etc.) devem ter duração máxima de **150 ms** (`tween(150)` ou menor).
+  - Nunca deixar o `NavHost` sem transições explícitas, pois o padrão do `navigation-compose` é 700 ms.
+- **Capitalização da Primeira Letra em Campos de Texto**:
+  - Todo campo de texto de conteúdo (`Título`, `Título da Tarefa`, `Nome do Item`, `Descrição`, `Observações`) deve usar `KeyboardCapitalization.Sentences` e aplicar `capitalizeFirstChar(...)` no `onValueChange`, garantindo a primeira letra maiúscula mesmo em teclados sem auto-capitalização ou entradas coladas (exceto campos técnicos como e-mail, senha e URL).
 
 ---
 

@@ -1,6 +1,11 @@
 package com.homecore.taskcart.ui.screens
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -19,28 +24,21 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Dns
-import androidx.compose.material.icons.outlined.Email
 import androidx.compose.material.icons.outlined.ExpandLess
 import androidx.compose.material.icons.outlined.ExpandMore
-import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.OpenInBrowser
 import androidx.compose.material.icons.outlined.ShoppingCart
-import androidx.compose.material.icons.outlined.Visibility
-import androidx.compose.material.icons.outlined.VisibilityOff
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
@@ -54,10 +52,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.ui.text.input.PasswordVisualTransformation
-import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import com.homecore.taskcart.data.local.SessionPreferences
@@ -66,17 +61,14 @@ import com.homecore.taskcart.data.local.SessionPreferences
 fun LoginScreen(
     initialServerUrl: String,
     isLoading: Boolean,
+    isRedirectingSso: Boolean = false,
     isExchangingSso: Boolean,
     errorMessage: String?,
     onStartBrowserSso: (serverUrl: String) -> Unit,
-    onLogin: (serverUrl: String, email: String, password: String) -> Unit,
     onClearError: () -> Unit
 ) {
     var serverUrl by rememberSaveable(initialServerUrl) { mutableStateOf(initialServerUrl) }
-    var email by rememberSaveable { mutableStateOf("") }
-    var password by rememberSaveable { mutableStateOf("") }
-    var passwordVisible by rememberSaveable { mutableStateOf(false) }
-    var showManualLogin by rememberSaveable { mutableStateOf(false) }
+    var showServerConfig by rememberSaveable { mutableStateOf(false) }
 
     val fieldColors = OutlinedTextFieldDefaults.colors(
         focusedContainerColor = MaterialTheme.colorScheme.surfaceContainerHighest,
@@ -91,6 +83,35 @@ fun LoginScreen(
         modifier = Modifier.fillMaxSize(),
         color = MaterialTheme.colorScheme.surface
     ) {
+        if ((isRedirectingSso || isExchangingSso) && errorMessage.isNullOrBlank()) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .statusBarsPadding()
+                    .navigationBarsPadding(),
+                contentAlignment = Alignment.Center
+            ) {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(14.dp),
+                    modifier = Modifier.padding(horizontal = 24.dp)
+                ) {
+                    CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
+                    Text(
+                        text = if (isExchangingSso) {
+                            "Autenticando via Google..."
+                        } else {
+                            "Redirecionando para o Google..."
+                        },
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        textAlign = TextAlign.Center
+                    )
+                }
+            }
+            return@Surface
+        }
+
         Column(
             modifier = Modifier
                 .fillMaxSize()
@@ -125,7 +146,7 @@ fun LoginScreen(
                 color = MaterialTheme.colorScheme.onSurface
             )
             Text(
-                text = "Autenticação segura via kazooie.tplinkdns.com",
+                text = "Autenticação segura via Google OAuth",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 textAlign = TextAlign.Center
@@ -143,56 +164,38 @@ fun LoginScreen(
                     modifier = Modifier.padding(20.dp),
                     verticalArrangement = Arrangement.spacedBy(14.dp)
                 ) {
-                    if (isExchangingSso) {
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(vertical = 12.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(12.dp)
-                        ) {
-                            CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
-                            Text(
-                                text = "Autenticando via kazooie.tplinkdns.com...",
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                textAlign = TextAlign.Center
-                            )
-                        }
-                    } else {
-                        Text(
-                            text = "Se você já estiver logado em kazooie.tplinkdns.com no navegador, o acesso ao TaskCart é automático.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
+                    Text(
+                        text = "Entre com sua conta Google autorizada em kazooie.tplinkdns.com para acessar o TaskCart.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
 
-                        Button(
-                            onClick = {
-                                if (errorMessage != null) onClearError()
-                                onStartBrowserSso(serverUrl)
-                            },
-                            enabled = !isLoading,
-                            shape = CircleShape,
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = MaterialTheme.colorScheme.primary,
-                                contentColor = MaterialTheme.colorScheme.onPrimary
-                            ),
+                    Button(
+                        onClick = {
+                            if (errorMessage != null) onClearError()
+                            onStartBrowserSso(serverUrl)
+                        },
+                        enabled = !isLoading,
+                        shape = CircleShape,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = MaterialTheme.colorScheme.primary,
+                            contentColor = MaterialTheme.colorScheme.onPrimary
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.OpenInBrowser,
+                            contentDescription = null,
                             modifier = Modifier
-                                .fillMaxWidth()
-                                .height(48.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Outlined.OpenInBrowser,
-                                contentDescription = null,
-                                modifier = Modifier
-                                    .padding(end = 8.dp)
-                                    .size(18.dp)
-                            )
-                            Text(
-                                text = "Entrar com kazooie.tplinkdns.com",
-                                style = MaterialTheme.typography.labelLarge
-                            )
-                        }
+                                .padding(end = 8.dp)
+                                .size(18.dp)
+                        )
+                        Text(
+                            text = "Entrar com Google",
+                            style = MaterialTheme.typography.labelLarge
+                        )
                     }
 
                     if (!errorMessage.isNullOrBlank()) {
@@ -211,16 +214,16 @@ fun LoginScreen(
                     }
 
                     TextButton(
-                        onClick = { showManualLogin = !showManualLogin },
+                        onClick = { showServerConfig = !showServerConfig },
                         modifier = Modifier.align(Alignment.CenterHorizontally)
                     ) {
                         Text(
-                            text = "Entrar com e-mail e senha",
+                            text = "Configurar servidor",
                             style = MaterialTheme.typography.labelMedium,
                             color = MaterialTheme.colorScheme.primary
                         )
                         Icon(
-                            imageVector = if (showManualLogin) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore,
+                            imageVector = if (showServerConfig) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore,
                             contentDescription = null,
                             tint = MaterialTheme.colorScheme.primary,
                             modifier = Modifier
@@ -229,139 +232,52 @@ fun LoginScreen(
                         )
                     }
 
-                    AnimatedVisibility(visible = showManualLogin) {
-                        Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                    AnimatedVisibility(
+                        visible = showServerConfig,
+                        enter = fadeIn(animationSpec = tween(150)) + expandVertically(animationSpec = tween(150)),
+                        exit = fadeOut(animationSpec = tween(150)) + shrinkVertically(animationSpec = tween(150))
+                    ) {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text(
+                                text = "Servidor HomeCore",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                FilterChip(
+                                    selected = serverUrl.trim().trimEnd('/') == SessionPreferences.DEFAULT_EXTERNAL_URL,
+                                    onClick = { serverUrl = SessionPreferences.DEFAULT_EXTERNAL_URL },
+                                    label = { Text("Externo (HTTPS)") },
+                                    colors = FilterChipDefaults.filterChipColors(
+                                        selectedContainerColor = MaterialTheme.colorScheme.secondaryContainer,
+                                        selectedLabelColor = MaterialTheme.colorScheme.onSecondaryContainer
+                                    )
+                                )
+                                FilterChip(
+                                    selected = serverUrl.trim().trimEnd('/') == SessionPreferences.DEFAULT_LAN_URL,
+                                    onClick = { serverUrl = SessionPreferences.DEFAULT_LAN_URL },
+                                    label = { Text("Rede local (LAN)") },
+                                    colors = FilterChipDefaults.filterChipColors(
+                                        selectedContainerColor = MaterialTheme.colorScheme.secondaryContainer,
+                                        selectedLabelColor = MaterialTheme.colorScheme.onSecondaryContainer
+                                    )
+                                )
+                            }
                             OutlinedTextField(
-                                value = email,
-                                onValueChange = {
-                                    email = it
-                                    if (errorMessage != null) onClearError()
-                                },
-                                label = { Text("E-mail") },
-                                placeholder = { Text("seu.email@exemplo.com") },
+                                value = serverUrl,
+                                onValueChange = { serverUrl = it },
                                 leadingIcon = {
                                     Icon(
-                                        imageVector = Icons.Outlined.Email,
+                                        imageVector = Icons.Outlined.Dns,
                                         contentDescription = null,
-                                        tint = MaterialTheme.colorScheme.primary
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
                                 },
                                 singleLine = true,
-                                keyboardOptions = KeyboardOptions(
-                                    keyboardType = KeyboardType.Email,
-                                    imeAction = ImeAction.Next
-                                ),
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
                                 colors = fieldColors,
                                 modifier = Modifier.fillMaxWidth()
                             )
-
-                            OutlinedTextField(
-                                value = password,
-                                onValueChange = {
-                                    password = it
-                                    if (errorMessage != null) onClearError()
-                                },
-                                label = { Text("Senha") },
-                                leadingIcon = {
-                                    Icon(
-                                        imageVector = Icons.Outlined.Lock,
-                                        contentDescription = null,
-                                        tint = MaterialTheme.colorScheme.primary
-                                    )
-                                },
-                                trailingIcon = {
-                                    IconButton(onClick = { passwordVisible = !passwordVisible }) {
-                                        Icon(
-                                            imageVector = if (passwordVisible) {
-                                                Icons.Outlined.VisibilityOff
-                                            } else {
-                                                Icons.Outlined.Visibility
-                                            },
-                                            contentDescription = if (passwordVisible) "Ocultar senha" else "Mostrar senha"
-                                        )
-                                    }
-                                },
-                                visualTransformation = if (passwordVisible) {
-                                    VisualTransformation.None
-                                } else {
-                                    PasswordVisualTransformation()
-                                },
-                                singleLine = true,
-                                keyboardOptions = KeyboardOptions(
-                                    keyboardType = KeyboardType.Password,
-                                    imeAction = ImeAction.Done
-                                ),
-                                keyboardActions = KeyboardActions(
-                                    onDone = { onLogin(serverUrl, email, password) }
-                                ),
-                                colors = fieldColors,
-                                modifier = Modifier.fillMaxWidth()
-                            )
-
-                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                Text(
-                                    text = "Servidor HomeCore",
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    FilterChip(
-                                        selected = serverUrl.trim().trimEnd('/') == SessionPreferences.DEFAULT_EXTERNAL_URL,
-                                        onClick = { serverUrl = SessionPreferences.DEFAULT_EXTERNAL_URL },
-                                        label = { Text("Externo (HTTPS)") },
-                                        colors = FilterChipDefaults.filterChipColors(
-                                            selectedContainerColor = MaterialTheme.colorScheme.secondaryContainer,
-                                            selectedLabelColor = MaterialTheme.colorScheme.onSecondaryContainer
-                                        )
-                                    )
-                                    FilterChip(
-                                        selected = serverUrl.trim().trimEnd('/') == SessionPreferences.DEFAULT_LAN_URL,
-                                        onClick = { serverUrl = SessionPreferences.DEFAULT_LAN_URL },
-                                        label = { Text("Rede local (LAN)") },
-                                        colors = FilterChipDefaults.filterChipColors(
-                                            selectedContainerColor = MaterialTheme.colorScheme.secondaryContainer,
-                                            selectedLabelColor = MaterialTheme.colorScheme.onSecondaryContainer
-                                        )
-                                    )
-                                }
-                                OutlinedTextField(
-                                    value = serverUrl,
-                                    onValueChange = { serverUrl = it },
-                                    leadingIcon = {
-                                        Icon(
-                                            imageVector = Icons.Outlined.Dns,
-                                            contentDescription = null,
-                                            tint = MaterialTheme.colorScheme.onSurfaceVariant
-                                        )
-                                    },
-                                    singleLine = true,
-                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
-                                    colors = fieldColors,
-                                    modifier = Modifier.fillMaxWidth()
-                                )
-                            }
-
-                            OutlinedButton(
-                                onClick = { onLogin(serverUrl, email, password) },
-                                enabled = !isLoading,
-                                shape = CircleShape,
-                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(44.dp)
-                            ) {
-                                if (isLoading) {
-                                    CircularProgressIndicator(
-                                        modifier = Modifier.size(18.dp),
-                                        strokeWidth = 2.dp
-                                    )
-                                } else {
-                                    Text(
-                                        text = "Entrar manualmente",
-                                        style = MaterialTheme.typography.labelLarge
-                                    )
-                                }
-                            }
                         }
                     }
                 }

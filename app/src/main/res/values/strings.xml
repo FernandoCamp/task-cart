@@ -1,4 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">TaskCart</string>
+    <string name="accessibility_service_label">TaskCart Assistente de Captura</string>
+    <string name="accessibility_service_description">Captura texto da tela por toque rápido ou seleção de área para classificar e salvar compras, tarefas ou reembolsos no TaskCart.</string>
 </resources>
