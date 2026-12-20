@@ -30,6 +30,7 @@ import com.homecore.taskcart.ui.TaskCartViewModel
 import com.homecore.taskcart.ui.theme.TaskCartTheme
 import com.homecore.taskcart.ui.theme.resolveIsDarkTheme
 import com.homecore.taskcart.update.UpdateCheckResult
+import com.homecore.taskcart.update.UpdateInstallFailureDialog
 import com.homecore.taskcart.update.UpdateManager
 import kotlinx.coroutines.launch
 
@@ -74,6 +75,7 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             val uiState by taskCartViewModel.uiState.collectAsState()
+            val installFailure by UpdateManager.installFailure.collectAsState()
             val isDark = resolveIsDarkTheme(uiState.themeConfig.mode)
             SideEffect {
                 val barStyle = if (isDark) {
@@ -93,6 +95,20 @@ class MainActivity : ComponentActivity() {
             }
             TaskCartTheme(themeConfig = uiState.themeConfig) {
                 TaskCartApp(viewModel = taskCartViewModel)
+                installFailure?.let { failure ->
+                    UpdateInstallFailureDialog(
+                        failure = failure,
+                        onOpenSecurity = {
+                            UpdateManager.openSecuritySettings(this@MainActivity)
+                        },
+                        onRetry = {
+                            UpdateManager.retryFailedInstall(this@MainActivity)
+                        },
+                        onDismiss = {
+                            UpdateManager.dismissInstallFailure()
+                        }
+                    )
+                }
             }
         }
     }

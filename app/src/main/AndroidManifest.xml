@@ -50,6 +50,10 @@
                 android:resource="@xml/file_paths" />
         </provider>
 
+        <receiver
+            android:name=".update.UpdateInstallResultReceiver"
+            android:exported="false" />
+
         <service
             android:name=".assist.TaskCartAccessibilityService"
             android:exported="true"

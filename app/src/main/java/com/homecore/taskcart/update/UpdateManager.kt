@@ -1,12 +1,15 @@
 package com.homecore.taskcart.update
 
 import android.app.Activity
+import android.app.PendingIntent
+import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageInstaller
 import android.net.Uri
+import android.os.Build
 import android.provider.Settings
 import android.util.Log
-import androidx.core.content.FileProvider
 import androidx.work.Constraints
 import androidx.work.ExistingPeriodicWorkPolicy
 import androidx.work.NetworkType
@@ -14,10 +17,17 @@ import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import com.homecore.taskcart.BuildConfig
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
 import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -28,14 +38,26 @@ object UpdateManager {
     private const val TAG = "TaskCartUpdateManager"
     private const val UPDATES_SUBDIR = "updates"
     private const val PERIODIC_WORK_NAME = "taskcart_auto_update_check"
-    private const val APK_MIME_TYPE = "application/vnd.android.package-archive"
     private const val DOWNLOAD_BUFFER_BYTES = 16 * 1024
+    private const val SAMSUNG_SETTINGS_PACKAGE = "com.android.settings"
+    private const val SAMSUNG_SECURITY_PRIVACY_ACTIVITY =
+        "com.android.settings.Settings\$SecurityAndPrivacySettingsActivity"
 
     const val EXTRA_INSTALL_READY_UPDATE = "com.homecore.taskcart.extra.INSTALL_READY_UPDATE"
     const val EXTRA_READY_VERSION_CODE = "com.homecore.taskcart.extra.READY_VERSION_CODE"
 
     private val checkMutex = Mutex()
     private val sessionIgnoreTracker = SessionIgnoreTracker()
+    private val installScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    private val _installFailure = MutableStateFlow<UpdateInstallFailure?>(null)
+    val installFailure: StateFlow<UpdateInstallFailure?> = _installFailure.asStateFlow()
+
+    @Volatile
+    private var lastAttemptedUpdate: ReadyUpdate? = null
+
+    @Volatile
+    private var isInstallInFlight: Boolean = false
 
     private val httpClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
@@ -226,8 +248,9 @@ object UpdateManager {
     }
 
     /**
-     * Opens the Android package installer via FileProvider if permission is granted.
-     * Otherwise redirects to Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES and resumes on return.
+     * Commits the verified APK via PackageInstaller if unknown-sources permission is granted.
+     * Results (success, cancel, block, signature mismatch) are delivered through
+     * [UpdateInstallResultReceiver] to avoid loops and show targeted guidance.
      */
     fun promptInstallIfAllowed(
         activity: Activity,
@@ -239,6 +262,10 @@ object UpdateManager {
         }
         if (!forceFromNotification && sessionIgnoreTracker.isIgnored(update.versionCode)) {
             Log.i(TAG, "Skipping install prompt for v${update.versionCode} (ignored in current session)")
+            return false
+        }
+        if (isInstallInFlight) {
+            Log.i(TAG, "Install session already in progress; skipping duplicate request")
             return false
         }
 
@@ -265,25 +292,191 @@ object UpdateManager {
             }.getOrDefault(false)
         }
 
-        return runCatching {
-            val contentUri = FileProvider.getUriForFile(
-                activity,
-                "${activity.packageName}.fileprovider",
-                apkFile
+        val appContext = activity.applicationContext
+        _installFailure.value = null
+        lastAttemptedUpdate = update
+        isInstallInFlight = true
+        awaitingInstallerReturnVersionCode = update.versionCode
+        UpdateNotifier.cancelUpdateReadyNotification(appContext)
+
+        installScope.launch {
+            commitPackageInstallerSession(
+                appContext = appContext,
+                update = update,
+                apkFile = apkFile
             )
-            val installIntent = Intent(Intent.ACTION_VIEW).apply {
-                setDataAndType(contentUri, APK_MIME_TYPE)
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        return true
+    }
+
+    private fun commitPackageInstallerSession(
+        appContext: Context,
+        update: ReadyUpdate,
+        apkFile: File
+    ) {
+        val packageInstaller = appContext.packageManager.packageInstaller
+        var sessionId: Int? = null
+        try {
+            val params = PackageInstaller.SessionParams(
+                PackageInstaller.SessionParams.MODE_FULL_INSTALL
+            ).apply {
+                setAppPackageName(appContext.packageName)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    setRequireUserAction(PackageInstaller.SessionParams.USER_ACTION_REQUIRED)
+                }
             }
-            UpdateNotifier.cancelUpdateReadyNotification(activity.applicationContext)
-            awaitingInstallerReturnVersionCode = update.versionCode
-            activity.startActivity(installIntent)
-            Log.i(TAG, "Launched package installer for TaskCart v${update.versionName} (${update.versionCode})")
-            true
-        }.onFailure { err ->
+
+            sessionId = packageInstaller.createSession(params)
+            packageInstaller.openSession(sessionId).use { session ->
+                session.openWrite("taskcart-update.apk", 0, apkFile.length()).use { out ->
+                    FileInputStream(apkFile).use { input ->
+                        input.copyTo(out)
+                    }
+                    session.fsync(out)
+                }
+
+                val resultIntent = Intent(appContext, UpdateInstallResultReceiver::class.java).apply {
+                    action = UpdateInstallResultReceiver.ACTION_INSTALL_RESULT
+                    putExtra(EXTRA_READY_VERSION_CODE, update.versionCode)
+                }
+                val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
+                } else {
+                    PendingIntent.FLAG_UPDATE_CURRENT
+                }
+                val pendingIntent = PendingIntent.getBroadcast(
+                    appContext,
+                    update.versionCode,
+                    resultIntent,
+                    flags
+                )
+                session.commit(pendingIntent.intentSender)
+            }
+            Log.i(TAG, "Committed PackageInstaller session $sessionId for TaskCart v${update.versionName} (${update.versionCode})")
+        } catch (err: Throwable) {
+            Log.e(TAG, "Failed to commit PackageInstaller session", err)
+            if (sessionId != null) {
+                runCatching { packageInstaller.abandonSession(sessionId) }
+            }
+            isInstallInFlight = false
             awaitingInstallerReturnVersionCode = null
-            Log.e(TAG, "Failed to launch package installer", err)
-        }.getOrDefault(false)
+            sessionIgnoreTracker.markIgnored(update.versionCode)
+            _installFailure.value = UpdateInstallFailure(
+                update = update,
+                reason = UpdateInstallFailureReason.AUTO_BLOCKER_OR_SYSTEM,
+                statusCode = PackageInstaller.STATUS_FAILURE,
+                statusMessage = err.message
+            )
+        }
+    }
+
+    internal fun onPackageInstallResult(
+        context: Context,
+        versionCode: Int,
+        status: Int,
+        legacyStatus: Int,
+        statusMessage: String?
+    ) {
+        isInstallInFlight = false
+        awaitingInstallerReturnVersionCode = null
+
+        if (status == PackageInstaller.STATUS_SUCCESS) {
+            Log.i(TAG, "PackageInstaller reported STATUS_SUCCESS for v$versionCode")
+            _installFailure.value = null
+            lastAttemptedUpdate = null
+            UpdateNotifier.cancelUpdateReadyNotification(context)
+            return
+        }
+
+        val reason = UpdateInstallFailureClassifier.classify(
+            status = status,
+            legacyStatus = legacyStatus,
+            statusMessage = statusMessage
+        ) ?: return
+
+        val failedVersionCode = versionCode.takeIf { it > 0 } ?: lastAttemptedUpdate?.versionCode
+        if (failedVersionCode != null) {
+            sessionIgnoreTracker.markIgnored(failedVersionCode)
+        }
+
+        val update = lastAttemptedUpdate
+            ?.takeIf { failedVersionCode == null || it.versionCode == failedVersionCode }
+        if (update != null) {
+            Log.w(
+                TAG,
+                "Install failed for v${update.versionCode} (reason=$reason, status=$status, legacy=$legacyStatus, msg=$statusMessage)"
+            )
+            _installFailure.value = UpdateInstallFailure(
+                update = update,
+                reason = reason,
+                statusCode = status,
+                statusMessage = statusMessage
+            )
+            return
+        }
+
+        installScope.launch {
+            val storedUpdate = getValidReadyUpdate(context) ?: return@launch
+            sessionIgnoreTracker.markIgnored(storedUpdate.versionCode)
+            _installFailure.value = UpdateInstallFailure(
+                update = storedUpdate,
+                reason = reason,
+                statusCode = status,
+                statusMessage = statusMessage
+            )
+        }
+    }
+
+    fun dismissInstallFailure() {
+        val current = _installFailure.value
+        if (current != null) {
+            sessionIgnoreTracker.markIgnored(current.update.versionCode)
+        }
+        _installFailure.value = null
+    }
+
+    fun retryFailedInstall(activity: Activity): Boolean {
+        val failed = _installFailure.value ?: return false
+        _installFailure.value = null
+        return promptInstallIfAllowed(
+            activity = activity,
+            update = failed.update,
+            forceFromNotification = true
+        )
+    }
+
+    /**
+     * Opens Security / Auto Blocker settings with safe fallbacks so ActivityNotFoundException
+     * never crashes the app.
+     */
+    fun openSecuritySettings(context: Context): Boolean {
+        val candidates = listOf(
+            Intent().apply {
+                setClassName(SAMSUNG_SETTINGS_PACKAGE, SAMSUNG_SECURITY_PRIVACY_ACTIVITY)
+            },
+            Intent(Settings.ACTION_SECURITY_SETTINGS),
+            Intent(Settings.ACTION_SETTINGS)
+        )
+
+        val packageManager = context.packageManager
+        for (intent in candidates) {
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            try {
+                if (intent.resolveActivity(packageManager) != null) {
+                    context.startActivity(intent)
+                    return true
+                }
+            } catch (e: ActivityNotFoundException) {
+                Log.w(TAG, "Settings activity not found for intent: $intent", e)
+            } catch (e: SecurityException) {
+                Log.w(TAG, "Permission denied opening settings intent: $intent", e)
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed opening settings intent: $intent", e)
+            }
+        }
+
+        Log.e(TAG, "No security or settings activity could be opened")
+        return false
     }
 
     fun markIgnoredInSession(versionCode: Int) {

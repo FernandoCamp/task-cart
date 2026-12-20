@@ -1,6 +1,8 @@
 package com.homecore.taskcart
 
 import com.homecore.taskcart.update.SessionIgnoreTracker
+import com.homecore.taskcart.update.UpdateInstallFailureClassifier
+import com.homecore.taskcart.update.UpdateInstallFailureReason
 import com.homecore.taskcart.update.UpdateVerifier
 import java.io.File
 import org.junit.Assert.assertEquals
@@ -115,5 +117,49 @@ class UpdateVerifierTest {
         } finally {
             dir.deleteRecursively()
         }
+    }
+
+    @Test
+    fun installFailureClassifier_distinguishesSignatureMismatchFromAutoBlocker() {
+        assertNull(
+            UpdateInstallFailureClassifier.classify(
+                status = UpdateInstallFailureClassifier.STATUS_SUCCESS
+            )
+        )
+        assertNull(
+            UpdateInstallFailureClassifier.classify(
+                status = UpdateInstallFailureClassifier.STATUS_PENDING_USER_ACTION
+            )
+        )
+
+        assertEquals(
+            UpdateInstallFailureReason.SIGNATURE_MISMATCH,
+            UpdateInstallFailureClassifier.classify(
+                status = UpdateInstallFailureClassifier.STATUS_FAILURE_CONFLICT,
+                legacyStatus = UpdateInstallFailureClassifier.LEGACY_STATUS_UPDATE_INCOMPATIBLE,
+                statusMessage = "INSTALL_FAILED_UPDATE_INCOMPATIBLE"
+            )
+        )
+        assertEquals(
+            UpdateInstallFailureReason.SIGNATURE_MISMATCH,
+            UpdateInstallFailureClassifier.classify(
+                status = UpdateInstallFailureClassifier.STATUS_FAILURE,
+                statusMessage = "Existing package signatures do not match: INSTALL_FAILED_UPDATE_INCOMPATIBLE"
+            )
+        )
+
+        assertEquals(
+            UpdateInstallFailureReason.AUTO_BLOCKER_OR_SYSTEM,
+            UpdateInstallFailureClassifier.classify(
+                status = UpdateInstallFailureClassifier.STATUS_FAILURE_BLOCKED,
+                statusMessage = "Blocked by Auto Blocker"
+            )
+        )
+        assertEquals(
+            UpdateInstallFailureReason.AUTO_BLOCKER_OR_SYSTEM,
+            UpdateInstallFailureClassifier.classify(
+                status = UpdateInstallFailureClassifier.STATUS_FAILURE_ABORTED
+            )
+        )
     }
 }
