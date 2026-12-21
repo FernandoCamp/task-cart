@@ -123,15 +123,57 @@ class MpvPlayerEngine(
         Log.w(TAG, "Failed to export AndroidCAStore: ${err.message}")
     }.getOrNull()
 
+    private fun ensureSubtitleFontDir(context: Context): String? = runCatching {
+        val fontsDir = File(context.filesDir, "mpv-fonts").apply { mkdirs() }
+        val dest = File(fontsDir, "Roboto-Regular.ttf")
+        if (!dest.exists() || dest.length() < 10_000L) {
+            val candidates = listOf(
+                File("/system/fonts/Roboto-Regular.ttf"),
+                File("/system/fonts/NotoSans-Regular.ttf"),
+                File("/system/fonts/DroidSans.ttf")
+            )
+            val src = candidates.firstOrNull { it.exists() && it.canRead() }
+            if (src != null) {
+                src.copyTo(dest, overwrite = true)
+            }
+        }
+        val fallback = File(context.filesDir, "subfont.ttf")
+        if (dest.exists() && (!fallback.exists() || fallback.length() < 10_000L)) {
+            dest.copyTo(fallback, overwrite = true)
+        }
+        if (dest.exists() && dest.length() > 10_000L) {
+            Log.i(TAG, "Subtitle font ready: ${dest.absolutePath} (${dest.length()} bytes)")
+            fontsDir.absolutePath
+        } else {
+            null
+        }
+    }.onFailure { err ->
+        Log.w(TAG, "Failed to setup subtitle font: ${err.message}")
+    }.getOrNull()
+
     override fun initialize(context: Context) {
         if (initialized) return
         initialized = true
         runCatching {
             val caBundlePath = exportSystemCaBundle(context.applicationContext)
+            val fontsDirPath = ensureSubtitleFontDir(context.applicationContext)
             MPVLib.create(context.applicationContext)
             if (caBundlePath != null) {
                 MPVLib.setOptionString("tls-ca-file", caBundlePath)
                 MPVLib.setOptionString("tls-verify", "yes")
+            }
+            if (fontsDirPath != null) {
+                MPVLib.setOptionString("config", "yes")
+                MPVLib.setOptionString("config-dir", context.filesDir.absolutePath)
+                MPVLib.setOptionString("sub-font-provider", "none")
+                MPVLib.setOptionString("sub-fonts-dir", fontsDirPath)
+                MPVLib.setOptionString("sub-font", "Roboto")
+                MPVLib.setOptionString("osd-fonts-dir", fontsDirPath)
+                MPVLib.setOptionString("osd-font", "Roboto")
+                MPVLib.setOptionString("sub-font-size", "46")
+                MPVLib.setOptionString("sub-border-size", "2.5")
+                MPVLib.setOptionString("sub-shadow-offset", "1.5")
+                MPVLib.setOptionString("sub-margin-y", "38")
             }
             MPVLib.setOptionString("ytdl", "no")
             MPVLib.setOptionString("user-agent", "Mozilla/5.0 (Linux; Android 15) HomeCoreMedia/1.0")
