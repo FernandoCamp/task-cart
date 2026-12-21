@@ -1086,7 +1086,7 @@ private fun MediaDetailScreen(
                     }
                 }
 
-                items(seasonEpisodes, key = { it.id.ifBlank { "${it.season}-${it.episode}" } }) { ep ->
+                items(seasonEpisodes, key = { "ep-${it.season}-${it.episode}" }) { ep ->
                     val isCurrentEp = state.selectedEpisode?.season == ep.season && state.selectedEpisode?.episode == ep.episode
                     Row(
                         modifier = Modifier
@@ -1993,7 +1993,7 @@ private fun MediaPlayerScreen(
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                     modifier = Modifier.height(380.dp)
                 ) {
-                    items(seasonEpisodes, key = { it.id.ifBlank { "${it.season}-${it.episode}" } }) { ep ->
+                    items(seasonEpisodes, key = { "ep-${it.season}-${it.episode}" }) { ep ->
                         val active = state.selectedEpisode?.season == ep.season && state.selectedEpisode?.episode == ep.episode
                         Row(
                             modifier = Modifier

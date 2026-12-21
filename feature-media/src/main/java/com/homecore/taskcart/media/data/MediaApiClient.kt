@@ -205,7 +205,7 @@ class MediaApiClient(
             originalLanguage = item.originalLanguage,
             episodes = item.episodes.map { ep ->
                 MediaEpisode(
-                    id = ep.imdbId ?: "${item.imdbId}:${ep.season}:${ep.episode}",
+                    id = "${item.imdbId}:${ep.season}:${ep.episode}",
                     season = ep.season,
                     episode = ep.episode,
                     title = ep.title?.takeIf { it.isNotBlank() } ?: "Episódio ${ep.episode}",
