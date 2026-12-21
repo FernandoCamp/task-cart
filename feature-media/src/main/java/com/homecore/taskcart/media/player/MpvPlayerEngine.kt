@@ -41,6 +41,7 @@ interface MediaPlayerEngine {
     val state: StateFlow<PlayerSnapshot>
     fun initialize(context: Context)
     fun attachSurface(surface: Surface?)
+    fun updateSurfaceSize(width: Int, height: Int) {}
     fun load(url: String, headers: Map<String, String> = emptyMap(), startPositionMs: Long = 0L)
     fun play()
     fun pause()
@@ -73,6 +74,12 @@ class MpvPlayerEngine(
     private var currentSurface: Surface? = null
 
     @Volatile
+    private var lastSurfaceWidth: Int = 0
+
+    @Volatile
+    private var lastSurfaceHeight: Int = 0
+
+    @Volatile
     private var pendingUrl: String? = null
 
     @Volatile
@@ -92,6 +99,8 @@ class MpvPlayerEngine(
             MPVLib.setOptionString("cache", "yes")
             MPVLib.setOptionString("demuxer-max-bytes", "64MiB")
             MPVLib.setOptionString("cache-secs", options.cacheSecs.toString())
+            MPVLib.setOptionString("keepaspect", "yes")
+            MPVLib.setOptionString("keepaspect-window", "no")
             MPVLib.setOptionString("sub-auto", "fuzzy")
             MPVLib.init()
 
@@ -104,6 +113,9 @@ class MpvPlayerEngine(
                 if (surface.isValid) {
                     MPVLib.attachSurface(surface)
                     MPVLib.setOptionString("force-window", "yes")
+                    if (lastSurfaceWidth > 0 && lastSurfaceHeight > 0) {
+                        MPVLib.setPropertyString("android-surface-size", "${lastSurfaceWidth}x${lastSurfaceHeight}")
+                    }
                 }
             }
 
@@ -129,18 +141,37 @@ class MpvPlayerEngine(
     }
 
     override fun attachSurface(surface: Surface?) {
+        val isSame = currentSurface === surface
         currentSurface = surface
         if (!initialized) return
         runCatching {
             if (surface != null && surface.isValid) {
-                MPVLib.attachSurface(surface)
-                MPVLib.setPropertyString("vo", options.vo)
+                if (!isSame) {
+                    MPVLib.attachSurface(surface)
+                    MPVLib.setPropertyString("force-window", "yes")
+                    MPVLib.setPropertyString("vo", options.vo)
+                }
+                if (lastSurfaceWidth > 0 && lastSurfaceHeight > 0) {
+                    MPVLib.setPropertyString("android-surface-size", "${lastSurfaceWidth}x${lastSurfaceHeight}")
+                }
             } else {
                 MPVLib.setPropertyString("vo", "null")
                 MPVLib.detachSurface()
             }
         }.onFailure { err ->
             Log.w(TAG, "attachSurface erro: ${err.message}")
+        }
+    }
+
+    override fun updateSurfaceSize(width: Int, height: Int) {
+        if (width <= 0 || height <= 0) return
+        lastSurfaceWidth = width
+        lastSurfaceHeight = height
+        if (!initialized) return
+        runCatching {
+            MPVLib.setPropertyString("android-surface-size", "${width}x${height}")
+        }.onFailure { err ->
+            Log.w(TAG, "android-surface-size erro: ${err.message}")
         }
     }
 

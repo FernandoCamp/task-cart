@@ -2,6 +2,8 @@ package com.homecore.taskcart.media.ui
 
 import android.app.Activity
 import android.content.Context
+import android.content.pm.ActivityInfo
+import android.content.res.Configuration
 import android.media.AudioManager
 import android.view.SurfaceHolder
 import android.view.SurfaceView
@@ -52,6 +54,8 @@ import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Forward10
+import androidx.compose.material.icons.filled.Fullscreen
+import androidx.compose.material.icons.filled.FullscreenExit
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Lock
@@ -111,6 +115,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
@@ -234,6 +239,7 @@ fun MediaRootApp(
                             onBack = viewModel::navigateBack,
                             onEnterPip = onEnterPip,
                             onAttachSurface = { surface -> viewModel.playerEngine.attachSurface(surface) },
+                            onSurfaceSizeChanged = { w, h -> viewModel.playerEngine.updateSurfaceSize(w, h) },
                             onTogglePlayPause = viewModel::togglePlayPause,
                             onSeekBy = viewModel::seekBy,
                             onSeekTo = viewModel::seekTo,
@@ -1026,6 +1032,7 @@ private fun MediaPlayerScreen(
     onBack: () -> Unit,
     onEnterPip: () -> Unit,
     onAttachSurface: (android.view.Surface?) -> Unit,
+    onSurfaceSizeChanged: (Int, Int) -> Unit,
     onTogglePlayPause: () -> Unit,
     onSeekBy: (Long) -> Unit,
     onSeekTo: (Long) -> Unit,
@@ -1041,10 +1048,21 @@ private fun MediaPlayerScreen(
 ) {
     val context = LocalContext.current
     val view = LocalView.current
+    val configuration = LocalConfiguration.current
+    val isLandscape = configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
     val audioManager = remember { context.getSystemService(Context.AUDIO_SERVICE) as AudioManager }
     val maxVolume = remember { audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1) }
 
-    // Fullscreen immersive system bars while in Player
+    val toggleOrientation: (Boolean) -> Unit = { toLandscape ->
+        val activity = context as? Activity
+        activity?.requestedOrientation = if (toLandscape) {
+            ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        } else {
+            ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+        }
+    }
+
+    // Fullscreen immersive system bars while in Player; restore orientation on exit
     DisposableEffect(view) {
         val window = (view.context as? Activity)?.window
         val controller = window?.let { WindowCompat.getInsetsController(it, view) }
@@ -1052,6 +1070,7 @@ private fun MediaPlayerScreen(
         controller?.hide(WindowInsetsCompat.Type.systemBars())
         onDispose {
             controller?.show(WindowInsetsCompat.Type.systemBars())
+            (view.context as? Activity)?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
         }
     }
 
@@ -1129,16 +1148,38 @@ private fun MediaPlayerScreen(
                     }
                 )
             }
-            .pointerInput(isLocked) {
+            .pointerInput(isLocked, isLandscape) {
                 if (isLocked) return@pointerInput
-                var draggingLeft = false
+                var zone = 0 // -1 = left (brightness), 0 = center (swipe up/down fullscreen), 1 = right (volume)
+                var centerAccumY = 0f
+                var centerTriggered = false
                 detectVerticalDragGestures(
                     onDragStart = { startOffset ->
-                        draggingLeft = startOffset.x < size.width / 2f
+                        val relX = startOffset.x / size.width.coerceAtLeast(1)
+                        zone = when {
+                            relX < 0.28f -> -1
+                            relX > 0.72f -> 1
+                            else -> 0
+                        }
+                        centerAccumY = 0f
+                        centerTriggered = false
                     },
                     onVerticalDrag = { _, dragAmount ->
+                        if (zone == 0) {
+                            centerAccumY += dragAmount
+                            if (!centerTriggered) {
+                                if (!isLandscape && centerAccumY < -110f) {
+                                    centerTriggered = true
+                                    toggleOrientation(true)
+                                } else if (isLandscape && centerAccumY > 110f) {
+                                    centerTriggered = true
+                                    toggleOrientation(false)
+                                }
+                            }
+                            return@detectVerticalDragGestures
+                        }
                         val delta = -dragAmount / size.height.coerceAtLeast(1) * 1.4f
-                        if (draggingLeft) {
+                        if (zone == -1) {
                             val next = (brightnessLevel + delta).coerceIn(0.05f, 1f)
                             brightnessLevel = next
                             val window = (context as? Activity)?.window
@@ -1164,9 +1205,25 @@ private fun MediaPlayerScreen(
                 modifier = Modifier.fillMaxSize(),
                 factory = { ctx ->
                     SurfaceView(ctx).apply {
+                        addOnLayoutChangeListener { _, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom ->
+                            val w = right - left
+                            val h = bottom - top
+                            if (w > 0 && h > 0 && (w != oldRight - oldLeft || h != oldBottom - oldTop)) {
+                                onSurfaceSizeChanged(w, h)
+                            }
+                        }
                         holder.addCallback(object : SurfaceHolder.Callback {
-                            override fun surfaceCreated(holder: SurfaceHolder) = onAttachSurface(holder.surface)
-                            override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) = onAttachSurface(holder.surface)
+                            override fun surfaceCreated(holder: SurfaceHolder) {
+                                onAttachSurface(holder.surface)
+                                val frame = holder.surfaceFrame
+                                if (frame.width() > 0 && frame.height() > 0) {
+                                    onSurfaceSizeChanged(frame.width(), frame.height())
+                                }
+                            }
+                            override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+                                onAttachSurface(holder.surface)
+                                onSurfaceSizeChanged(width, height)
+                            }
                             override fun surfaceDestroyed(holder: SurfaceHolder) = onAttachSurface(null)
                         })
                     }
@@ -1383,6 +1440,13 @@ private fun MediaPlayerScreen(
                             PlayerActionButton(Icons.AutoMirrored.Filled.PlaylistPlay, "Episódios") {
                                 showEpisodesSheet = true
                             }
+                        }
+                        PlayerActionButton(
+                            icon = if (isLandscape) Icons.Default.FullscreenExit else Icons.Default.Fullscreen,
+                            label = if (isLandscape) "Sair" else "Tela cheia"
+                        ) {
+                            toggleOrientation(!isLandscape)
+                            interactionTick++
                         }
                     }
                 }
