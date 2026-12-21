@@ -164,6 +164,12 @@ class MediaApiClient(
         execute(path = "/api/media/history", method = "PUT", bodyJson = payload)
     }
 
+    suspend fun deleteWatchHistory(titleId: String) = withContext(Dispatchers.IO) {
+        val clean = titleId.trim()
+        require(clean.isNotBlank()) { "titleId obrigatório" }
+        execute(path = "/api/media/history/$clean", method = "DELETE")
+    }
+
     suspend fun getCatalog(query: String? = null, type: String? = null): List<MediaTitleSummary> =
         withContext(Dispatchers.IO) {
             val trimmed = query?.trim().orEmpty()

@@ -27,16 +27,20 @@ import androidx.compose.material.icons.filled.Cast
 import androidx.compose.material.icons.filled.CastConnected
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -57,9 +61,11 @@ fun MediaHomeScreen(
     onSearchClick: () -> Unit,
     onCastClick: () -> Unit,
     onOpenHistory: (WatchHistoryEntry) -> Unit,
+    onRemoveHistory: (WatchHistoryEntry) -> Unit,
     onOpenTitleDetail: (String, Int?, Int?) -> Unit,
     onQuickPlayTitle: (String) -> Unit
 ) {
+    var pendingRemoveEntry by remember { mutableStateOf<WatchHistoryEntry?>(null) }
     val listState = rememberLazyListState()
     val isScrolled by remember {
         derivedStateOf { listState.firstVisibleItemIndex > 0 || listState.firstVisibleItemScrollOffset > 60 }
@@ -195,7 +201,8 @@ fun MediaHomeScreen(
                                     ContinueWatchingCard(
                                         entry = entry,
                                         onPlayClick = { onOpenHistory(entry) },
-                                        onDetailClick = { onOpenTitleDetail(entry.titleId, entry.season, entry.episode) }
+                                        onDetailClick = { onOpenTitleDetail(entry.titleId, entry.season, entry.episode) },
+                                        onRemoveClick = { pendingRemoveEntry = entry }
                                     )
                                 }
                             }
@@ -320,6 +327,32 @@ fun MediaHomeScreen(
                 }
             }
         }
+    }
+
+    pendingRemoveEntry?.let { target ->
+        AlertDialog(
+            onDismissRequest = { pendingRemoveEntry = null },
+            containerColor = MediaTokens.SurfaceLow,
+            titleContentColor = Color.White,
+            textContentColor = MediaTokens.TextSecondary,
+            title = { Text("Remover do histórico?") },
+            text = { Text("Remover \"${target.title}\" do Continuar assistindo e do histórico de reprodução?") },
+            dismissButton = {
+                TextButton(onClick = { pendingRemoveEntry = null }) {
+                    Text("Cancelar", color = MediaTokens.TextMuted)
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        pendingRemoveEntry = null
+                        onRemoveHistory(target)
+                    }
+                ) {
+                    Text("Remover", color = Color(0xFFF87171), fontWeight = FontWeight.SemiBold)
+                }
+            }
+        )
     }
 }
 

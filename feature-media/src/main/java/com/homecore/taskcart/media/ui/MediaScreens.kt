@@ -217,6 +217,7 @@ fun MediaRootApp(
                                 onSearchClick = viewModel::openSearch,
                                 onCastClick = viewModel::toggleCastToTv,
                                 onOpenHistory = viewModel::openHistoryEntry,
+                                onRemoveHistory = viewModel::removeFromContinueWatching,
                                 onOpenTitleDetail = { id, s, e -> viewModel.openTitleDetailOnly(id, s, e) },
                                 onQuickPlayTitle = viewModel::quickPlayTitle
                             )

@@ -32,6 +32,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.PlayArrow
@@ -447,7 +448,8 @@ fun HeroSpotlightCard(
 fun ContinueWatchingCard(
     entry: WatchHistoryEntry,
     onPlayClick: () -> Unit,
-    onDetailClick: () -> Unit
+    onDetailClick: () -> Unit,
+    onRemoveClick: () -> Unit
 ) {
     val progress = if (entry.durationMs > 0L) {
         (entry.positionMs.toFloat() / entry.durationMs.toFloat()).coerceIn(0f, 1f)
@@ -489,6 +491,24 @@ fun ContinueWatchingCard(
                 contentAlignment = Alignment.Center
             ) {
                 Icon(Icons.Default.PlayArrow, contentDescription = null, tint = Color.White, modifier = Modifier.size(22.dp))
+            }
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(6.dp)
+                    .size(28.dp)
+                    .clip(CircleShape)
+                    .background(Color(0xB808090D))
+                    .border(1.dp, Color(0x38FFFFFF), CircleShape)
+                    .clickable(onClick = onRemoveClick),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    Icons.Default.Close,
+                    contentDescription = "Remover do histórico",
+                    tint = Color(0xE6FFFFFF),
+                    modifier = Modifier.size(15.dp)
+                )
             }
             if (remaining.isNotBlank()) {
                 Surface(

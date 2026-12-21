@@ -477,6 +477,29 @@ class MediaViewModel(
 
     fun refreshHome() = loadHome(isRefresh = true)
 
+    fun removeFromContinueWatching(entry: WatchHistoryEntry) {
+        val targetId = entry.titleId
+        if (targetId.isBlank()) return
+        val previous = _uiState.value.continueWatching
+        _uiState.update { current ->
+            current.copy(continueWatching = current.continueWatching.filterNot { it.titleId == targetId })
+        }
+        viewModelScope.launch {
+            runCatching { api.deleteWatchHistory(targetId) }
+                .onSuccess {
+                    _uiState.update { it.copy(infoMessage = "\"${entry.title}\" removido do histórico") }
+                }
+                .onFailure { err ->
+                    _uiState.update {
+                        it.copy(
+                            continueWatching = previous,
+                            errorMessage = err.message ?: "Falha ao remover do histórico"
+                        )
+                    }
+                }
+        }
+    }
+
     fun selectHomeCategory(category: String) {
         _uiState.update { it.copy(selectedHomeCategory = category) }
     }
