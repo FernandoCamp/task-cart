@@ -106,6 +106,12 @@ class MpvPlayerEngine(
     private var fileLoaded: Boolean = false
 
     @Volatile
+    private var hasIssuedLoad: Boolean = false
+
+    @Volatile
+    private var awaitingStartFile: Boolean = false
+
+    @Volatile
     private var pendingSubtitlePath: String? = null
 
     @Volatile
@@ -299,6 +305,9 @@ class MpvPlayerEngine(
                 val hdrs = headers.entries.joinToString(",") { "${it.key}: ${it.value}" }
                 MPVLib.setOptionString("http-header-fields", hdrs)
             }
+            awaitingStartFile = hasIssuedLoad
+            hasIssuedLoad = true
+            fileLoaded = false
             if (startPositionMs > 0L) {
                 val secs = startPositionMs / 1000.0
                 MPVLib.command(arrayOf("loadfile", url, "replace", "-1", "start=$secs"))
@@ -307,7 +316,6 @@ class MpvPlayerEngine(
             }
             MPVLib.setPropertyBoolean("pause", false)
             MPVLib.setPropertyDouble("speed", _state.value.speed.toDouble())
-            fileLoaded = false
             _state.value = _state.value.copy(
                 activeUrl = url,
                 positionMs = startPositionMs.coerceAtLeast(0L),
@@ -518,42 +526,82 @@ class MpvPlayerEngine(
 
     override fun eventProperty(property: String, value: Double) {
         when (property) {
-            "time-pos" -> _state.value = _state.value.copy(positionMs = (value * 1000.0).toLong().coerceAtLeast(0L))
-            "duration" -> _state.value = _state.value.copy(durationMs = (value * 1000.0).toLong().coerceAtLeast(0L))
+            "time-pos" -> {
+                val ms = (value * 1000.0).toLong().coerceAtLeast(0L)
+                val cur = _state.value
+                _state.value = cur.copy(
+                    positionMs = ms,
+                    statusMessage = if (ms > 0L && cur.statusMessage != null) null else cur.statusMessage
+                )
+            }
+            "duration" -> {
+                val ms = (value * 1000.0).toLong().coerceAtLeast(0L)
+                val cur = _state.value
+                _state.value = cur.copy(
+                    durationMs = ms,
+                    statusMessage = if (ms > 0L && cur.statusMessage != null) null else cur.statusMessage
+                )
+            }
         }
     }
 
     override fun event(eventId: Int) {
-        if (eventId == MPVLib.MPV_EVENT_FILE_LOADED) {
-            fileLoaded = true
-            refreshAudioTracks()
-            // Prefer muxed embedded subtitle in the user's preferred language (100% synced to this exact release!).
-            val embeddedMatch = if (autoSubEnabled) {
-                pickBestEmbeddedSub(_state.value.embeddedSubTracks, preferredSubLang)
-            } else null
-            if (embeddedMatch != null) {
-                Log.i(TAG, "Using embedded subtitle --sid=${embeddedMatch.id} (${embeddedMatch.lang} ${embeddedMatch.codec})")
-                setEmbeddedSubTrack(embeddedMatch.id)
-                return
+        when (eventId) {
+            MPVLib.MPV_EVENT_START_FILE -> {
+                awaitingStartFile = false
+                fileLoaded = false
+                _state.value = _state.value.copy(statusMessage = null)
             }
-            // Otherwise attach external cached subtitle and wait for Auto-Sync if needed.
-            pendingSubtitlePath?.takeIf { it.isNotBlank() }?.let { subPath ->
-                runCatching {
-                    MPVLib.command(arrayOf("sub-add", subPath, "select"))
-                    MPVLib.setPropertyDouble("sub-delay", -pendingSubtitleDelayMs / 1000.0)
-                }.onFailure { Log.w(TAG, "deferred sub-add erro: ${it.message}") }
-            }
-        } else if (eventId == MPVLib.MPV_EVENT_END_FILE) {
-            val wasLoaded = fileLoaded
-            fileLoaded = false
-            _state.value = _state.value.copy(
-                isPlaying = false,
-                statusMessage = if (!wasLoaded && _state.value.activeUrl != null) {
-                    "Falha ao abrir vídeo — tente outra fonte"
-                } else {
-                    _state.value.statusMessage
+            MPVLib.MPV_EVENT_FILE_LOADED -> {
+                awaitingStartFile = false
+                fileLoaded = true
+                val paused = runCatching { MPVLib.getPropertyBoolean("pause") }.getOrNull() ?: false
+                _state.value = _state.value.copy(
+                    isPlaying = !paused,
+                    statusMessage = null
+                )
+                refreshAudioTracks()
+                // Prefer muxed embedded subtitle in the user's preferred language (100% synced to this exact release!).
+                val embeddedMatch = if (autoSubEnabled) {
+                    pickBestEmbeddedSub(_state.value.embeddedSubTracks, preferredSubLang)
+                } else null
+                if (embeddedMatch != null) {
+                    Log.i(TAG, "Using embedded subtitle --sid=${embeddedMatch.id} (${embeddedMatch.lang} ${embeddedMatch.codec})")
+                    setEmbeddedSubTrack(embeddedMatch.id)
+                    return
                 }
-            )
+                // Otherwise attach external cached subtitle and wait for Auto-Sync if needed.
+                pendingSubtitlePath?.takeIf { it.isNotBlank() }?.let { subPath ->
+                    runCatching {
+                        MPVLib.command(arrayOf("sub-add", subPath, "select"))
+                        MPVLib.setPropertyDouble("sub-delay", -pendingSubtitleDelayMs / 1000.0)
+                    }.onFailure { Log.w(TAG, "deferred sub-add erro: ${it.message}") }
+                }
+            }
+            MPVLib.MPV_EVENT_PLAYBACK_RESTART -> {
+                val paused = runCatching { MPVLib.getPropertyBoolean("pause") }.getOrNull() ?: false
+                _state.value = _state.value.copy(
+                    isPlaying = !paused,
+                    statusMessage = null
+                )
+            }
+            MPVLib.MPV_EVENT_END_FILE -> {
+                if (awaitingStartFile) {
+                    Log.d(TAG, "Ignoring END_FILE from replaced previous stream")
+                    return
+                }
+                val wasLoaded = fileLoaded
+                fileLoaded = false
+                val cur = _state.value
+                _state.value = cur.copy(
+                    isPlaying = false,
+                    statusMessage = if (!wasLoaded && cur.activeUrl != null && cur.durationMs <= 0L) {
+                        "Falha ao abrir vídeo — tente outra fonte"
+                    } else {
+                        cur.statusMessage
+                    }
+                )
+            }
         }
     }
 
