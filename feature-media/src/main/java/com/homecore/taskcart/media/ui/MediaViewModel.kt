@@ -80,6 +80,13 @@ class MediaViewModel(
     val uiState: StateFlow<MediaUiState> = _uiState.asStateFlow()
 
     private var appContext: Context? = null
+    private var activeStreamInfoHash: String? = null
+    private var activeStreamFileIdx: Int? = null
+    private var resumingFromSavedUrl: Boolean = false
+    private var resumeFallbackAttempted: Boolean = false
+    private var resumeFallbackEpisode: MediaEpisode? = null
+    private var resumeFallbackStartMs: Long = 0L
+    private var lastProgressPersistAtMs: Long = 0L
 
     init {
         observeWs()
@@ -241,6 +248,27 @@ class MediaViewModel(
         viewModelScope.launch {
             playerEngine.state.collect { snapshot ->
                 _uiState.update { it.copy(playerState = snapshot) }
+                // If a resumed saved direct URL failed (e.g., expired RD link), fall back once to streams_cache.
+                if (resumingFromSavedUrl && !resumeFallbackAttempted &&
+                    snapshot.statusMessage?.startsWith("Falha ao abrir") == true
+                ) {
+                    resumingFromSavedUrl = false
+                    resumeFallbackAttempted = true
+                    _uiState.update { it.copy(infoMessage = "Link salvo expirou — buscando fonte em cache...") }
+                    playBestStream(resumeFallbackEpisode, startPositionMs = resumeFallbackStartMs)
+                }
+                // Clear fallback flag once playback actually advances.
+                if (resumingFromSavedUrl && snapshot.positionMs > 1_000L && snapshot.durationMs > 0L) {
+                    resumingFromSavedUrl = false
+                }
+                // Periodically persist watch progress + last_stream_info every 15s while playing.
+                if (snapshot.isPlaying && snapshot.positionMs > 5_000L && snapshot.durationMs > 0L) {
+                    val now = android.os.SystemClock.elapsedRealtime()
+                    if (now - lastProgressPersistAtMs >= 15_000L) {
+                        lastProgressPersistAtMs = now
+                        persistWatchProgress()
+                    }
+                }
             }
         }
     }
@@ -364,11 +392,90 @@ class MediaViewModel(
                             selectedEpisode = pickedEp
                         )
                     }
-                    playBestStream(pickedEp, startPositionMs = resumeMs)
+                    val savedUrl = entry.lastStreamInfo?.url?.trim().orEmpty()
+                    if (savedUrl.startsWith("http://") || savedUrl.startsWith("https://")) {
+                        resumeFromSavedStream(detail, pickedEp, entry.lastStreamInfo!!, resumeMs)
+                    } else {
+                        playBestStream(pickedEp, startPositionMs = resumeMs)
+                    }
                 }
                 .onFailure { err ->
                     _uiState.update { it.copy(isLoading = false, errorMessage = err.message) }
                 }
+        }
+    }
+
+    private suspend fun resumeFromSavedStream(
+        title: MediaTitleDetail,
+        episode: MediaEpisode?,
+        saved: com.homecore.taskcart.media.data.SavedStreamInfo,
+        startPositionMs: Long
+    ) {
+        val rawUrl = saved.url?.trim().orEmpty()
+        val directUrl = api.resolveDirectStreamUrl(rawUrl)
+        val prefNorm = normalizeSubLang(_uiState.value.config.preferredSubtitleLang)
+        val autoEnabled = _uiState.value.config.subtitleAutoSync
+        val offset = saved.offsetMs
+        activeStreamInfoHash = saved.infoHash
+        activeStreamFileIdx = saved.fileIdx
+        resumingFromSavedUrl = true
+        resumeFallbackAttempted = false
+        resumeFallbackEpisode = episode
+        resumeFallbackStartMs = startPositionMs
+
+        (playerEngine as? com.homecore.taskcart.media.player.MpvPlayerEngine)
+            ?.setSubtitlePreference(prefNorm, autoEnabled)
+        val audioPriority = buildAudioPriorityList(title.originalLanguage)
+        playerEngine.setPreferredAudioLangs(audioPriority)
+        playerEngine.load(directUrl, startPositionMs = startPositionMs.coerceAtLeast(0L))
+        playerEngine.setSubtitleDelayMs(offset)
+
+        _uiState.update {
+            it.copy(
+                isLoading = false,
+                activeStreamFilename = saved.filename,
+                subtitleOffsetMs = offset,
+                isSyncingSub = false,
+                isCastRemoteMode = false,
+                isMiniPlayer = false,
+                previousScreen = if (title.type.equals("series", ignoreCase = true) ||
+                    title.episodes.isNotEmpty() || episode != null
+                ) MediaScreen.DETAIL else MediaScreen.HOME,
+                screen = MediaScreen.PLAYER,
+                infoMessage = if (startPositionMs > 5_000L) "Retomando link salvo..." else null
+            )
+        }
+        broadcastPlaybackState()
+        // Fetch subtitle list in background (won't delay video start!)
+        viewModelScope.launch {
+            val subs = runCatching {
+                api.getSubtitles(
+                    titleId = title.id,
+                    season = episode?.season,
+                    episode = episode?.episode,
+                    mediaType = title.type
+                )
+            }.getOrDefault(emptyList())
+            val grouped = groupAndRankSubtitles(subs, saved.filename)
+            val autoLang = if (autoEnabled) {
+                grouped.keys.firstOrNull { it == prefNorm } ?: grouped.keys.firstOrNull()
+            } else null
+            val cand = autoLang?.let { grouped[it]?.firstOrNull() }
+            _uiState.update {
+                it.copy(
+                    subtitles = subs,
+                    subtitleGroups = grouped,
+                    activeSubNormLang = autoLang,
+                    activeSubtitle = cand
+                )
+            }
+            if (autoEnabled && cand != null && _uiState.value.playerState.activeEmbeddedSubId == null) {
+                val ctx = appContext
+                val localPath = if (ctx != null) api.downloadSubtitleToCache(ctx.cacheDir, cand.url) else cand.url
+                if (localPath != null && _uiState.value.playerState.activeEmbeddedSubId == null) {
+                    playerEngine.setSubtitleUrl(localPath)
+                }
+            }
         }
     }
 
@@ -470,6 +577,9 @@ class MediaViewModel(
                 val offset = activeSub?.offsetMs ?: 0L
 
                 val directUrl = api.resolveDirectStreamUrl(resolved.url)
+                activeStreamInfoHash = stream.infoHash
+                activeStreamFileIdx = stream.fileIdx
+                resumingFromSavedUrl = false
                 val autoEnabled = _uiState.value.config.subtitleAutoSync
                 (playerEngine as? com.homecore.taskcart.media.player.MpvPlayerEngine)
                     ?.setSubtitlePreference(prefNorm, autoEnabled)
@@ -870,6 +980,18 @@ class MediaViewModel(
         val title = current.selectedTitle ?: return
         val episode = current.selectedEpisode
         if (current.playerState.positionMs <= 0L && current.playerState.durationMs <= 0L) return
+        val activeUrl = current.playerState.activeUrl?.takeIf { it.startsWith("http://") || it.startsWith("https://") }
+        val savedStream = activeUrl?.let { url ->
+            com.homecore.taskcart.media.data.SavedStreamInfo(
+                url = url,
+                filename = current.activeStreamFilename,
+                infoHash = activeStreamInfoHash,
+                fileIdx = activeStreamFileIdx,
+                subUrl = current.activeSubtitle?.url,
+                subLang = current.activeSubtitle?.lang,
+                offsetMs = current.subtitleOffsetMs
+            )
+        }
         viewModelScope.launch {
             runCatching {
                 api.updateWatchHistory(
@@ -882,7 +1004,8 @@ class MediaViewModel(
                         positionMs = current.playerState.positionMs,
                         durationMs = current.playerState.durationMs,
                         subtitleOffsetMs = current.subtitleOffsetMs,
-                        subtitleId = current.activeSubtitle?.id
+                        subtitleId = current.activeSubtitle?.id,
+                        lastStreamInfo = savedStream
                     )
                 )
             }

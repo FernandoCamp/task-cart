@@ -34,6 +34,7 @@ private data class BackendContinueItem(
     val episode: Int = 0,
     @SerialName("position_seconds") val positionSeconds: Long = 0L,
     @SerialName("duration_seconds") val durationSeconds: Long = 0L,
+    @SerialName("last_stream_info") val lastStreamInfo: SavedStreamInfo? = null,
     @SerialName("updated_at") val updatedAt: String? = null
 )
 
@@ -44,7 +45,8 @@ private data class BackendHistoryUpsert(
     val season: Int,
     val episode: Int,
     @SerialName("position_seconds") val positionSeconds: Int,
-    @SerialName("duration_seconds") val durationSeconds: Int
+    @SerialName("duration_seconds") val durationSeconds: Int,
+    @SerialName("last_stream_info") val lastStreamInfo: SavedStreamInfo? = null
 )
 
 @Serializable
@@ -141,6 +143,7 @@ class MediaApiClient(
                 episode = item.episode.takeIf { it > 0 },
                 positionMs = item.positionSeconds * 1000L,
                 durationMs = item.durationSeconds * 1000L,
+                lastStreamInfo = item.lastStreamInfo,
                 updatedAt = item.updatedAt
             )
         }
@@ -154,7 +157,8 @@ class MediaApiClient(
                 season = update.season ?: 0,
                 episode = update.episode ?: 0,
                 positionSeconds = (update.positionMs / 1000L).toInt(),
-                durationSeconds = (update.durationMs / 1000L).toInt()
+                durationSeconds = (update.durationMs / 1000L).toInt(),
+                lastStreamInfo = update.lastStreamInfo
             )
         )
         execute(path = "/api/media/history", method = "PUT", bodyJson = payload)

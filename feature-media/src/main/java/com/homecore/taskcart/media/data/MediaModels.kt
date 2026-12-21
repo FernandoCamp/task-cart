@@ -97,6 +97,17 @@ data class MediaSubtitle(
 )
 
 @Serializable
+data class SavedStreamInfo(
+    val url: String? = null,
+    val filename: String? = null,
+    @SerialName("info_hash") val infoHash: String? = null,
+    @SerialName("file_idx") val fileIdx: Int? = null,
+    @SerialName("sub_url") val subUrl: String? = null,
+    @SerialName("sub_lang") val subLang: String? = null,
+    @SerialName("offset_ms") val offsetMs: Long = 0L
+)
+
+@Serializable
 data class WatchHistoryEntry(
     val id: String = "",
     @SerialName("title_id") val titleId: String = "",
@@ -111,6 +122,7 @@ data class WatchHistoryEntry(
     @SerialName("duration_ms") val durationMs: Long = 0L,
     @SerialName("subtitle_offset_ms") val subtitleOffsetMs: Long = 0L,
     @SerialName("subtitle_id") val subtitleId: String? = null,
+    @SerialName("last_stream_info") val lastStreamInfo: SavedStreamInfo? = null,
     @SerialName("updated_at") val updatedAt: String? = null
 )
 
@@ -124,7 +136,8 @@ data class WatchProgressUpdate(
     @SerialName("position_ms") val positionMs: Long,
     @SerialName("duration_ms") val durationMs: Long,
     @SerialName("subtitle_offset_ms") val subtitleOffsetMs: Long = 0L,
-    @SerialName("subtitle_id") val subtitleId: String? = null
+    @SerialName("subtitle_id") val subtitleId: String? = null,
+    @SerialName("last_stream_info") val lastStreamInfo: SavedStreamInfo? = null
 )
 
 @Serializable
