@@ -266,7 +266,11 @@ fun MediaRootApp(
                                 onOpenTitle = viewModel::openTitle,
                                 onQuickPlayTitle = { id ->
                                     val h = state.continueWatching.firstOrNull { it.titleId == id }
-                                    viewModel.openTitle(id, initialSeason = h?.season, initialEpisode = h?.episode)
+                                    if (h != null) {
+                                        viewModel.openHistoryEntry(h)
+                                    } else {
+                                        viewModel.openTitle(id)
+                                    }
                                 }
                             )
                             MediaScreen.SEARCH -> MediaSearchScreen(

@@ -334,8 +334,42 @@ class MediaViewModel(
     }
 
     fun openHistoryEntry(entry: WatchHistoryEntry) {
-        _uiState.update { it.copy(subtitleOffsetMs = entry.subtitleOffsetMs) }
-        openTitle(entry.titleId, initialSeason = entry.season, initialEpisode = entry.episode)
+        val resumeMs = entry.positionMs.coerceAtLeast(0L)
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    isLoading = true,
+                    errorMessage = null,
+                    subtitleOffsetMs = entry.subtitleOffsetMs,
+                    infoMessage = if (resumeMs > 5_000L) "Retomando ${entry.title}..." else null
+                )
+            }
+            runCatching { api.getTitleDetail(entry.titleId) }
+                .onSuccess { detail ->
+                    val isSeries = detail.type.equals("series", ignoreCase = true)
+                    val targetSeason = entry.season?.takeIf { it > 0 } ?: 1
+                    val targetEpisode = entry.episode?.takeIf { it > 0 } ?: 1
+                    val pickedEp = if (isSeries) {
+                        detail.episodes.firstOrNull { it.season == targetSeason && it.episode == targetEpisode }
+                            ?: MediaEpisode(
+                                id = "${detail.id}:$targetSeason:$targetEpisode",
+                                season = targetSeason,
+                                episode = targetEpisode,
+                                title = "Episódio $targetEpisode"
+                            )
+                    } else null
+                    _uiState.update {
+                        it.copy(
+                            selectedTitle = detail,
+                            selectedEpisode = pickedEp
+                        )
+                    }
+                    playBestStream(pickedEp, startPositionMs = resumeMs)
+                }
+                .onFailure { err ->
+                    _uiState.update { it.copy(isLoading = false, errorMessage = err.message) }
+                }
+        }
     }
 
     fun loadStreams(episode: MediaEpisode? = null) {
@@ -397,7 +431,7 @@ class MediaViewModel(
         }
     }
 
-    fun playStream(stream: MediaStream) {
+    fun playStream(stream: MediaStream, startPositionMs: Long = 0L) {
         val title = _uiState.value.selectedTitle
         val episode = _uiState.value.selectedEpisode
         viewModelScope.launch {
@@ -456,7 +490,7 @@ class MediaViewModel(
                 }
                 val audioPriority = buildAudioPriorityList(title?.originalLanguage)
                 playerEngine.setPreferredAudioLangs(audioPriority)
-                playerEngine.load(directUrl, headers = resolved.headers, startPositionMs = 0L)
+                playerEngine.load(directUrl, headers = resolved.headers, startPositionMs = startPositionMs.coerceAtLeast(0L))
                 playerEngine.setSubtitleUrl(localSubPath)
                 playerEngine.setSubtitleDelayMs(offset)
                 _uiState.update {
@@ -613,7 +647,7 @@ class MediaViewModel(
         }
     }
 
-    fun playBestStream(episode: MediaEpisode? = null) {
+    fun playBestStream(episode: MediaEpisode? = null, startPositionMs: Long = 0L) {
         val title = _uiState.value.selectedTitle ?: return
         val isSeries = title.type.equals("series", ignoreCase = true)
         val targetEpisode = episode ?: _uiState.value.selectedEpisode ?: if (isSeries) {
@@ -625,7 +659,7 @@ class MediaViewModel(
                     isLoading = true,
                     errorMessage = null,
                     selectedEpisode = targetEpisode,
-                    infoMessage = "Preparando melhor fonte..."
+                    infoMessage = if (startPositionMs > 5_000L) "Retomando de onde parou..." else "Preparando melhor fonte..."
                 )
             }
             val streamsResult = runCatching {
@@ -667,7 +701,7 @@ class MediaViewModel(
                     val best = ranked.firstOrNull()
                     if (best != null) {
                         _uiState.update { it.copy(streams = ranked) }
-                        playStream(best)
+                        playStream(best, startPositionMs = startPositionMs)
                     } else {
                         _uiState.update {
                             it.copy(
@@ -684,6 +718,7 @@ class MediaViewModel(
     }
 
     fun minimizeToMiniPlayer() {
+        persistWatchProgress()
         val current = _uiState.value
         val target = if (current.previousScreen == MediaScreen.PLAYER || current.previousScreen == MediaScreen.STREAMS) {
             MediaScreen.DETAIL
@@ -699,6 +734,7 @@ class MediaViewModel(
     }
 
     fun closeMiniPlayer() {
+        persistWatchProgress()
         playerEngine.pause()
         _uiState.update {
             it.copy(
@@ -817,6 +853,7 @@ class MediaViewModel(
         val current = _uiState.value
         val title = current.selectedTitle ?: return
         val episode = current.selectedEpisode
+        if (current.playerState.positionMs <= 0L && current.playerState.durationMs <= 0L) return
         viewModelScope.launch {
             runCatching {
                 api.updateWatchHistory(
