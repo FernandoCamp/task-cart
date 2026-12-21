@@ -41,6 +41,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -65,38 +66,49 @@ fun MediaDetailScreen(
     onBack: () -> Unit,
     onPlayBest: (MediaEpisode?) -> Unit,
     onLoadStreamsInPlace: (MediaEpisode?) -> Unit,
-    onPlayStream: (MediaStream) -> Unit
+    onPlayStream: (MediaStream, MediaEpisode?) -> Unit
 ) {
-    val detail = state.selectedTitle ?: return
-    val isSeries = detail.type.equals("series", ignoreCase = true) || detail.episodes.isNotEmpty()
-    val seasons = remember(detail.episodes) {
-        detail.episodes.map { it.season }.distinct().sorted()
-    }
-    var activeSeason by remember(detail.id, seasons, state.selectedEpisode) {
-        mutableIntStateOf(state.selectedEpisode?.season?.takeIf { it > 0 } ?: seasons.firstOrNull() ?: 1)
-    }
-    var manualEpisode by remember(detail.id, state.selectedEpisode) {
-        mutableIntStateOf(state.selectedEpisode?.episode?.takeIf { it > 0 } ?: 1)
-    }
-    var overviewExpanded by remember(detail.id) { mutableStateOf(false) }
-    var showSourcesSheet by remember { mutableStateOf(false) }
-
-    val seasonEpisodes = remember(detail.episodes, activeSeason) {
-        detail.episodes.filter { it.season == activeSeason }
-    }
-    val detailListState = rememberLazyListState()
-    val seasonRowState = rememberLazyListState()
-
-    LaunchedEffect(seasons, activeSeason) {
-        val sIdx = seasons.indexOf(activeSeason)
-        if (sIdx >= 0) seasonRowState.scrollToItem(sIdx)
-    }
-    LaunchedEffect(detail.id, activeSeason, state.selectedEpisode?.season, state.selectedEpisode?.episode) {
-        if (state.selectedEpisode?.season == activeSeason) {
-            val epIdx = seasonEpisodes.indexOfFirst { it.episode == state.selectedEpisode.episode }
-            if (epIdx > 1) detailListState.scrollToItem((epIdx + 2).coerceAtLeast(0))
+    val detail = state.browsingTitle ?: return
+    key(detail.id) {
+        val isSeries = detail.type.equals("series", ignoreCase = true) || detail.episodes.isNotEmpty()
+        val seasons = remember(detail.episodes) {
+            detail.episodes.map { it.season }.distinct().sorted()
         }
-    }
+        val playingSameTitle = state.selectedTitle?.id == detail.id
+        val initialEp = if (playingSameTitle && state.selectedEpisode != null) {
+            state.selectedEpisode
+        } else {
+            state.browsingEpisode?.takeIf { ep ->
+                ep.id.startsWith("${detail.id}:") || (seasons.isNotEmpty() && ep.season in seasons)
+            }
+        }
+        var activeSeason by remember(detail.id, seasons, initialEp?.season) {
+            mutableIntStateOf(resolveDetailActiveSeason(seasons, initialEp))
+        }
+        var manualEpisode by remember(detail.id, activeSeason, initialEp?.season, initialEp?.episode) {
+            val preferred = if (initialEp?.season == activeSeason) initialEp.episode.takeIf { it > 0 } else null
+            val firstInSeason = detail.episodes.firstOrNull { it.season == activeSeason }?.episode
+            mutableIntStateOf(preferred ?: firstInSeason ?: 1)
+        }
+        var overviewExpanded by remember(detail.id) { mutableStateOf(false) }
+        var showSourcesSheet by remember(detail.id) { mutableStateOf(false) }
+
+        val seasonEpisodes = remember(detail.episodes, activeSeason) {
+            detail.episodes.filter { it.season == activeSeason }
+        }
+        val detailListState = rememberLazyListState()
+        val seasonRowState = rememberLazyListState()
+
+        LaunchedEffect(seasons, activeSeason) {
+            val sIdx = seasons.indexOf(activeSeason)
+            if (sIdx >= 0) seasonRowState.scrollToItem(sIdx)
+        }
+        LaunchedEffect(detail.id, activeSeason, initialEp?.season, initialEp?.episode) {
+            if (initialEp?.season == activeSeason) {
+                val epIdx = seasonEpisodes.indexOfFirst { it.episode == initialEp.episode }
+                if (epIdx > 1) detailListState.scrollToItem((epIdx + 2).coerceAtLeast(0))
+            }
+        }
 
     val targetEpisode = remember(detail.id, isSeries, detail.episodes, activeSeason, manualEpisode) {
         if (!isSeries) null
@@ -334,7 +346,9 @@ fun MediaDetailScreen(
                 }
 
                 items(seasonEpisodes, key = { "ep-${it.season}-${it.episode}" }) { ep ->
-                    val isCurrent = state.selectedEpisode?.season == ep.season && state.selectedEpisode?.episode == ep.episode
+                    val isCurrent = playingSameTitle &&
+                        state.selectedEpisode?.season == ep.season &&
+                        state.selectedEpisode?.episode == ep.episode
                     EpisodeCard(
                         episode = ep,
                         fallbackImageUrl = detail.backdropUrl ?: detail.posterUrl,
@@ -349,12 +363,21 @@ fun MediaDetailScreen(
 
     if (showSourcesSheet) {
         SourcesBottomSheet(
-            streams = state.streams,
-            isLoading = state.isLoadingStreams,
-            activeUrl = state.playerState.activeUrl,
+            streams = state.browsingStreams,
+            isLoading = state.isLoadingBrowsingStreams,
+            activeUrl = if (playingSameTitle) {
+                if (state.isCastRemoteMode) {
+                    state.castStreamUrl ?: state.remotePlaybackState?.streamUrl
+                } else {
+                    state.playerState.activeUrl
+                }
+            } else {
+                null
+            },
             onDismiss = { showSourcesSheet = false },
-            onSelectStream = onPlayStream
+            onSelectStream = { stream -> onPlayStream(stream, targetEpisode) }
         )
+    }
     }
 }
 

@@ -63,6 +63,11 @@ data class MediaUiState(
     val seriesCatalog: List<MediaTitleSummary> = emptyList(),
     val selectedTitle: MediaTitleDetail? = null,
     val selectedEpisode: MediaEpisode? = null,
+    val browsingTitle: MediaTitleDetail? = null,
+    val browsingEpisode: MediaEpisode? = null,
+    val browsingStreams: List<MediaStream> = emptyList(),
+    val isLoadingBrowsingStreams: Boolean = false,
+    val detailReturnScreen: MediaScreen = MediaScreen.HOME,
     val streams: List<MediaStream> = emptyList(),
     val subtitles: List<MediaSubtitle> = emptyList(),
     val subtitleGroups: Map<String, List<MediaSubtitle>> = emptyMap(),
@@ -136,6 +141,20 @@ internal fun rankStreamsForTarget(
     )
 }
 
+internal fun resolveDetailActiveSeason(seasons: List<Int>, preferredEpisode: MediaEpisode?): Int {
+    return preferredEpisode?.season?.takeIf { s -> s > 0 && (seasons.isEmpty() || s in seasons) }
+        ?: seasons.firstOrNull()
+        ?: 1
+}
+
+internal fun shouldSyncCastPlaybackMetadata(state: MediaUiState, incoming: PlaybackStatePayload): Boolean {
+    if (!state.isCastRemoteMode || incoming.titleId.isBlank()) return false
+    val titleDiff = incoming.titleId != state.selectedTitle?.id
+    val epDiff = (incoming.season != null && incoming.season != state.selectedEpisode?.season) ||
+        (incoming.episode != null && incoming.episode != state.selectedEpisode?.episode)
+    return titleDiff || epDiff
+}
+
 class MediaViewModel(
     private val api: MediaApiClient,
     private val wsClient: MediaWsClient,
@@ -154,6 +173,9 @@ class MediaViewModel(
     private var resumeFallbackStartMs: Long = 0L
     private var lastProgressPersistAtMs: Long = 0L
     private var searchDebounceJob: Job? = null
+    private var searchRequestJob: Job? = null
+    private var openTitleJob: Job? = null
+    private var detailStreamsJob: Job? = null
     private var preloadJob: Job? = null
     private var preloadedNext: PreloadedNextEpisode? = null
     private var preloadingNextKey: String? = null
@@ -459,11 +481,8 @@ class MediaViewModel(
                             } else {
                                 incoming
                             }
-                            if (cur.isCastRemoteMode && incoming.titleId.isNotBlank()) {
-                                val titleDiff = incoming.titleId != cur.selectedTitle?.id
-                                val epDiff = (incoming.season != null && incoming.season != cur.selectedEpisode?.season) ||
-                                    (incoming.episode != null && incoming.episode != cur.selectedEpisode?.episode)
-                                if (titleDiff || epDiff) shouldSyncMeta = true
+                            if (shouldSyncCastPlaybackMetadata(cur, incoming)) {
+                                shouldSyncMeta = true
                             }
                             cur.copy(
                                 tvOnline = true,
@@ -805,7 +824,8 @@ class MediaViewModel(
 
     fun clearSearch() {
         searchDebounceJob?.cancel()
-        _uiState.update { it.copy(searchQuery = "", searchResults = emptyList(), errorMessage = null) }
+        searchRequestJob?.cancel()
+        _uiState.update { it.copy(searchQuery = "", searchResults = emptyList(), isLoading = false, errorMessage = null) }
     }
 
     fun updateSearchQuery(query: String) {
@@ -826,13 +846,14 @@ class MediaViewModel(
 
     fun runSearch(recordHistory: Boolean = true) {
         searchDebounceJob?.cancel()
+        searchRequestJob?.cancel()
         val q = _uiState.value.searchQuery.trim()
         if (q.isEmpty()) {
             _uiState.update { it.copy(searchResults = emptyList(), isLoading = false) }
             return
         }
         val typeFilter = _uiState.value.searchTypeFilter
-        viewModelScope.launch {
+        searchRequestJob = viewModelScope.launch {
             _uiState.update { current ->
                 val updatedHistory = if (recordHistory) {
                     (listOf(q) + current.recentSearches.filterNot { it.equals(q, ignoreCase = true) }).take(8)
@@ -874,10 +895,12 @@ class MediaViewModel(
                     _uiState.update {
                         it.copy(
                             selectedTitle = detail,
-                            selectedEpisode = firstEp
+                            selectedEpisode = firstEp,
+                            browsingTitle = detail,
+                            browsingEpisode = firstEp
                         )
                     }
-                    playBestStream(firstEp)
+                    playBestStream(firstEp, titleOverride = detail)
                 }
                 .onFailure { err ->
                     _uiState.update { it.copy(isLoading = false, errorMessage = err.message) }
@@ -938,29 +961,72 @@ class MediaViewModel(
     }
 
     fun openTitle(titleId: String, initialSeason: Int? = null, initialEpisode: Int? = null) {
-        if (_uiState.value.selectedTitle?.id != titleId) clearPreloadedNext()
-        viewModelScope.launch {
+        openTitleJob?.cancel()
+        detailStreamsJob?.cancel()
+        openTitleJob = viewModelScope.launch {
             _uiState.update { it.copy(isLoading = true, errorMessage = null) }
             runCatching { api.getTitleDetail(titleId) }
                 .onSuccess { detail ->
-                    val isSeries = detail.type.equals("series", ignoreCase = true)
-                    val targetSeason = initialSeason?.takeIf { it > 0 } ?: 1
-                    val targetEpisode = initialEpisode?.takeIf { it > 0 } ?: 1
+                    val isSeries = detail.type.equals("series", ignoreCase = true) || detail.episodes.isNotEmpty()
+                    val current = _uiState.value
                     val pickedEp = if (isSeries) {
-                        detail.episodes.firstOrNull { it.season == targetSeason && it.episode == targetEpisode }
-                            ?: detail.episodes.firstOrNull()
-                            ?: MediaEpisode(
-                                id = "${detail.id}:$targetSeason:$targetEpisode",
-                                season = targetSeason,
-                                episode = targetEpisode,
-                                title = "Episódio $targetEpisode"
-                            )
+                        when {
+                            initialSeason != null || initialEpisode != null -> {
+                                val targetSeason = initialSeason?.takeIf { it > 0 } ?: 1
+                                val targetEpisode = initialEpisode?.takeIf { it > 0 } ?: 1
+                                detail.episodes.firstOrNull { it.season == targetSeason && it.episode == targetEpisode }
+                                    ?: detail.episodes.firstOrNull { it.season == targetSeason }
+                                    ?: MediaEpisode(
+                                        id = "${detail.id}:$targetSeason:$targetEpisode",
+                                        season = targetSeason,
+                                        episode = targetEpisode,
+                                        title = "Episódio $targetEpisode"
+                                    )
+                            }
+                            current.selectedTitle?.id == detail.id && current.selectedEpisode != null -> {
+                                current.selectedEpisode
+                            }
+                            else -> {
+                                val hist = current.continueWatching.firstOrNull { it.titleId == detail.id }
+                                val hSeason = hist?.season?.takeIf { it > 0 }
+                                val hEp = hist?.episode?.takeIf { it > 0 }
+                                if (hSeason != null && hEp != null) {
+                                    detail.episodes.firstOrNull { it.season == hSeason && it.episode == hEp }
+                                        ?: detail.episodes.firstOrNull { it.season == hSeason }
+                                        ?: MediaEpisode(
+                                            id = "${detail.id}:$hSeason:$hEp",
+                                            season = hSeason,
+                                            episode = hEp,
+                                            title = "Episódio $hEp"
+                                        )
+                                } else {
+                                    detail.episodes.minWithOrNull(compareBy({ it.season }, { it.episode }))
+                                        ?: MediaEpisode(
+                                            id = "${detail.id}:1:1",
+                                            season = 1,
+                                            episode = 1,
+                                            title = "Episódio 1"
+                                        )
+                                }
+                            }
+                        }
                     } else null
-                    _uiState.update {
-                        it.copy(
+                    _uiState.update { cur ->
+                        val hasPlayback = cur.playerState.activeUrl != null || cur.hasActiveCastPlayback
+                        val returnScreen = when (cur.screen) {
+                            MediaScreen.SEARCH -> MediaScreen.SEARCH
+                            MediaScreen.DETAIL -> cur.detailReturnScreen
+                            else -> MediaScreen.HOME
+                        }
+                        cur.copy(
                             isLoading = false,
-                            selectedTitle = detail,
-                            selectedEpisode = pickedEp,
+                            browsingTitle = detail,
+                            browsingEpisode = pickedEp,
+                            browsingStreams = emptyList(),
+                            isLoadingBrowsingStreams = false,
+                            detailReturnScreen = returnScreen,
+                            isMiniPlayer = if (cur.screen == MediaScreen.PLAYER && hasPlayback) true else cur.isMiniPlayer,
+                            isFullscreenLandscape = false,
                             screen = MediaScreen.DETAIL
                         )
                     }
@@ -969,6 +1035,63 @@ class MediaViewModel(
                     _uiState.update { it.copy(isLoading = false, errorMessage = err.message) }
                 }
         }
+    }
+
+    fun loadDetailStreams(episode: MediaEpisode? = null) {
+        val title = _uiState.value.browsingTitle ?: return
+        val isSeries = title.type.equals("series", ignoreCase = true) || title.episodes.isNotEmpty()
+        val currentBrowsingEp = _uiState.value.browsingEpisode?.takeIf { ep ->
+            ep.id.startsWith("${title.id}:") || (title.episodes.isNotEmpty() && title.episodes.any { it.season == ep.season && it.episode == ep.episode })
+        }
+        val targetEpisode = episode ?: currentBrowsingEp ?: if (isSeries) {
+            title.episodes.minWithOrNull(compareBy({ it.season }, { it.episode }))
+                ?: MediaEpisode(id = "${title.id}:1:1", season = 1, episode = 1, title = "Episódio 1")
+        } else null
+        detailStreamsJob?.cancel()
+        detailStreamsJob = viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    isLoadingBrowsingStreams = true,
+                    errorMessage = null,
+                    browsingEpisode = targetEpisode,
+                    browsingStreams = emptyList()
+                )
+            }
+            runCatching {
+                api.getStreams(
+                    titleId = title.id,
+                    season = targetEpisode?.season,
+                    episode = targetEpisode?.episode,
+                    mediaType = title.type
+                )
+            }.onSuccess { streams ->
+                val ranked = rankStreamsForDevice(streams)
+                _uiState.update { cur ->
+                    if (cur.browsingTitle?.id != title.id) return@update cur
+                    cur.copy(isLoadingBrowsingStreams = false, browsingStreams = ranked)
+                }
+            }.onFailure { err ->
+                _uiState.update { cur ->
+                    if (cur.browsingTitle?.id != title.id) return@update cur
+                    cur.copy(isLoadingBrowsingStreams = false, errorMessage = err.message)
+                }
+            }
+        }
+    }
+
+    fun playBestFromDetail(episode: MediaEpisode? = null) {
+        val title = _uiState.value.browsingTitle ?: return
+        playBestStream(episode = episode, startPositionMs = 0L, titleOverride = title)
+    }
+
+    fun playDetailStream(stream: MediaStream, episode: MediaEpisode? = null) {
+        val title = _uiState.value.browsingTitle ?: return
+        playStream(
+            stream = stream,
+            startPositionMs = 0L,
+            titleOverride = title,
+            episodeOverride = episode ?: _uiState.value.browsingEpisode
+        )
     }
 
     fun openHistoryEntry(entry: WatchHistoryEntry) {
@@ -1000,14 +1123,16 @@ class MediaViewModel(
                     _uiState.update {
                         it.copy(
                             selectedTitle = detail,
-                            selectedEpisode = pickedEp
+                            selectedEpisode = pickedEp,
+                            browsingTitle = detail,
+                            browsingEpisode = pickedEp
                         )
                     }
                     val savedUrl = entry.lastStreamInfo?.url?.trim().orEmpty()
                     if (savedUrl.startsWith("http://") || savedUrl.startsWith("https://")) {
                         resumeFromSavedStream(detail, pickedEp, entry.lastStreamInfo!!, resumeMs)
                     } else {
-                        playBestStream(pickedEp, startPositionMs = resumeMs)
+                        playBestStream(pickedEp, startPositionMs = resumeMs, titleOverride = detail)
                     }
                 }
                 .onFailure { err ->
@@ -1150,9 +1275,13 @@ class MediaViewModel(
     }
 
     fun loadStreams(episode: MediaEpisode? = null) {
-        val title = _uiState.value.selectedTitle ?: return
-        val isSeries = title.type.equals("series", ignoreCase = true)
-        val targetEpisode = episode ?: _uiState.value.selectedEpisode ?: if (isSeries) {
+        val title = _uiState.value.browsingTitle ?: _uiState.value.selectedTitle ?: return
+        val isSeries = title.type.equals("series", ignoreCase = true) || title.episodes.isNotEmpty()
+        val targetEpisode = episode ?: _uiState.value.browsingEpisode?.takeIf {
+            it.id.startsWith("${title.id}:") || title.episodes.any { ep -> ep.season == it.season && ep.episode == it.episode }
+        } ?: _uiState.value.selectedEpisode?.takeIf {
+            _uiState.value.selectedTitle?.id == title.id
+        } ?: if (isSeries) {
             MediaEpisode(id = "${title.id}:1:1", season = 1, episode = 1, title = "Episódio 1")
         } else null
         viewModelScope.launch {
@@ -1208,9 +1337,16 @@ class MediaViewModel(
         }
     }
 
-    fun playStream(stream: MediaStream, startPositionMs: Long = 0L) {
-        val title = _uiState.value.selectedTitle
-        val episode = _uiState.value.selectedEpisode
+    fun playStream(
+        stream: MediaStream,
+        startPositionMs: Long = 0L,
+        titleOverride: MediaTitleDetail? = null,
+        episodeOverride: MediaEpisode? = null,
+        prefetchedSubs: List<MediaSubtitle>? = null,
+        rankedStreamsOverride: List<MediaStream>? = null
+    ) {
+        val title = titleOverride ?: _uiState.value.selectedTitle
+        val episode = episodeOverride ?: _uiState.value.selectedEpisode
         viewModelScope.launch {
             _uiState.update { it.copy(isLoading = true, errorMessage = null) }
             runCatching {
@@ -1226,7 +1362,13 @@ class MediaViewModel(
                     )
                 )
             }.onSuccess { resolved ->
-                var subs = resolved.subtitles.ifEmpty { _uiState.value.subtitles }
+                val switchingTitle = title != null && _uiState.value.selectedTitle?.id != title.id
+                if (switchingTitle) {
+                    clearPreloadedNext()
+                }
+                var subs = resolved.subtitles.ifEmpty {
+                    prefetchedSubs ?: if (!switchingTitle) _uiState.value.subtitles else emptyList()
+                }
                 if (subs.isEmpty() && title != null) {
                     subs = runCatching {
                         api.getSubtitles(
@@ -1255,6 +1397,11 @@ class MediaViewModel(
                 if (_uiState.value.isCastRemoteMode) {
                     _uiState.update {
                         it.copy(
+                            selectedTitle = title ?: it.selectedTitle,
+                            selectedEpisode = episode,
+                            browsingTitle = title ?: it.browsingTitle,
+                            browsingEpisode = episode,
+                            streams = rankedStreamsOverride ?: it.streams,
                             subtitles = subs,
                             subtitleGroups = grouped,
                             subtitleGroupIdx = emptyMap(),
@@ -1300,8 +1447,14 @@ class MediaViewModel(
                 playerEngine.setSubtitleUrl(localSubPath)
                 playerEngine.setSubtitleDelayMs(offset)
                 _uiState.update {
+                    val nextTitle = title ?: it.selectedTitle
                     it.copy(
                         isLoading = false,
+                        selectedTitle = nextTitle,
+                        selectedEpisode = episode,
+                        browsingTitle = title ?: it.browsingTitle,
+                        browsingEpisode = episode,
+                        streams = rankedStreamsOverride ?: it.streams,
                         subtitles = subs,
                         subtitleGroups = grouped,
                         subtitleGroupIdx = emptyMap(),
@@ -1315,8 +1468,8 @@ class MediaViewModel(
                         isCastRemoteMode = false,
                         isMiniPlayer = false,
                         isFullscreenLandscape = false,
-                        previousScreen = if (it.selectedTitle?.type.equals("series", ignoreCase = true) == true ||
-                            it.selectedTitle?.episodes?.isNotEmpty() == true ||
+                        previousScreen = if (nextTitle?.type.equals("series", ignoreCase = true) == true ||
+                            nextTitle?.episodes?.isNotEmpty() == true ||
                             episode != null
                         ) {
                             MediaScreen.DETAIL
@@ -1656,6 +1809,9 @@ class MediaViewModel(
             current.screen
         }
         _uiState.update {
+            val syncBrowsing = current.screen == MediaScreen.PLAYER && safeScreen == MediaScreen.DETAIL
+            val nextBrowsingTitle = if (syncBrowsing) it.selectedTitle else it.browsingTitle
+            val nextBrowsingEpisode = if (syncBrowsing) it.selectedEpisode else it.browsingEpisode
             it.copy(
                 isCastRemoteMode = false,
                 castStreamUrl = null,
@@ -1664,9 +1820,11 @@ class MediaViewModel(
                 castEmbeddedSubTracks = emptyList(),
                 castSelectedAudioTrackId = null,
                 castActiveEmbeddedSubId = null,
+                browsingTitle = nextBrowsingTitle,
+                browsingEpisode = nextBrowsingEpisode,
                 isMiniPlayer = false,
                 isFullscreenLandscape = false,
-                screen = if (safeScreen == MediaScreen.DETAIL && it.selectedTitle == null) MediaScreen.HOME else safeScreen,
+                screen = if (safeScreen == MediaScreen.DETAIL && nextBrowsingTitle == null) MediaScreen.HOME else safeScreen,
                 infoMessage = "Reprodução parada na TV"
             )
         }
@@ -1685,6 +1843,9 @@ class MediaViewModel(
             current.screen
         }
         _uiState.update {
+            val syncBrowsing = current.screen == MediaScreen.PLAYER && safeScreen == MediaScreen.DETAIL
+            val nextBrowsingTitle = if (syncBrowsing) it.selectedTitle else it.browsingTitle
+            val nextBrowsingEpisode = if (syncBrowsing) it.selectedEpisode else it.browsingEpisode
             it.copy(
                 isCastRemoteMode = false,
                 castStreamUrl = null,
@@ -1693,9 +1854,11 @@ class MediaViewModel(
                 castEmbeddedSubTracks = emptyList(),
                 castSelectedAudioTrackId = null,
                 castActiveEmbeddedSubId = null,
+                browsingTitle = nextBrowsingTitle,
+                browsingEpisode = nextBrowsingEpisode,
                 isMiniPlayer = false,
                 isFullscreenLandscape = false,
-                screen = if (safeScreen == MediaScreen.DETAIL && it.selectedTitle == null) MediaScreen.HOME else safeScreen,
+                screen = if (safeScreen == MediaScreen.DETAIL && nextBrowsingTitle == null) MediaScreen.HOME else safeScreen,
                 infoMessage = "Controle desconectado (vídeo continua na TV)"
             )
         }
@@ -1712,11 +1875,24 @@ class MediaViewModel(
         }
     }
 
-    fun playBestStream(episode: MediaEpisode? = null, startPositionMs: Long = 0L) {
-        val title = _uiState.value.selectedTitle ?: return
-        val isSeries = title.type.equals("series", ignoreCase = true)
-        val targetEpisode = episode ?: _uiState.value.selectedEpisode ?: if (isSeries) {
-            MediaEpisode(id = "${title.id}:1:1", season = 1, episode = 1, title = "Episódio 1")
+    fun playBestStream(
+        episode: MediaEpisode? = null,
+        startPositionMs: Long = 0L,
+        titleOverride: MediaTitleDetail? = null
+    ) {
+        val title = titleOverride ?: _uiState.value.selectedTitle ?: return
+        val isSeries = title.type.equals("series", ignoreCase = true) || title.episodes.isNotEmpty()
+        val switchingTitle = _uiState.value.selectedTitle?.id != title.id
+        val fallbackEp = if (titleOverride != null) {
+            _uiState.value.browsingEpisode?.takeIf { ep ->
+                ep.id.startsWith("${title.id}:") || title.episodes.any { it.season == ep.season && it.episode == ep.episode }
+            }
+        } else {
+            _uiState.value.selectedEpisode
+        }
+        val targetEpisode = episode ?: fallbackEp ?: if (isSeries) {
+            title.episodes.minWithOrNull(compareBy({ it.season }, { it.episode }))
+                ?: MediaEpisode(id = "${title.id}:1:1", season = 1, episode = 1, title = "Episódio 1")
         } else null
         val pre = preloadedNext
         val targetKey = targetEpisode?.let { "${title.id}:${it.season}:${it.episode}" }
@@ -1741,7 +1917,10 @@ class MediaViewModel(
                 _uiState.update {
                     it.copy(
                         isNextEpisodePreloaded = false,
+                        selectedTitle = title,
                         selectedEpisode = targetEpisode,
+                        browsingTitle = title,
+                        browsingEpisode = targetEpisode,
                         streams = pre.streams,
                         subtitles = pre.subtitles,
                         subtitleGroups = pre.subtitleGroups,
@@ -1775,7 +1954,10 @@ class MediaViewModel(
                 it.copy(
                     isLoading = false,
                     isNextEpisodePreloaded = false,
+                    selectedTitle = title,
                     selectedEpisode = targetEpisode,
+                    browsingTitle = title,
+                    browsingEpisode = targetEpisode,
                     streams = pre.streams,
                     subtitles = pre.subtitles,
                     subtitleGroups = pre.subtitleGroups,
@@ -1812,7 +1994,7 @@ class MediaViewModel(
                 it.copy(
                     isLoading = true,
                     errorMessage = null,
-                    selectedEpisode = targetEpisode,
+                    selectedEpisode = if (switchingTitle) it.selectedEpisode else targetEpisode,
                     infoMessage = if (startPositionMs > 5_000L) "Retomando de onde parou..." else "Preparando melhor fonte..."
                 )
             }
@@ -1841,21 +2023,29 @@ class MediaViewModel(
                         grouped.keys.firstOrNull { it == prefNorm } ?: grouped.keys.firstOrNull()
                     } else null
                     val defaultSub = autoLang?.let { grouped[it]?.firstOrNull() }
-                    _uiState.update {
-                        it.copy(
-                            streams = streams,
-                            subtitles = subs,
-                            subtitleGroups = grouped,
-                            subtitleGroupIdx = emptyMap(),
-                            activeSubNormLang = autoLang,
-                            activeSubtitle = defaultSub
-                        )
-                    }
                     val ranked = rankStreamsForDevice(streams)
+                    if (!switchingTitle) {
+                        _uiState.update {
+                            it.copy(
+                                streams = ranked,
+                                subtitles = subs,
+                                subtitleGroups = grouped,
+                                subtitleGroupIdx = emptyMap(),
+                                activeSubNormLang = autoLang,
+                                activeSubtitle = defaultSub
+                            )
+                        }
+                    }
                     val best = ranked.firstOrNull()
                     if (best != null) {
-                        _uiState.update { it.copy(streams = ranked) }
-                        playStream(best, startPositionMs = startPositionMs)
+                        playStream(
+                            stream = best,
+                            startPositionMs = startPositionMs,
+                            titleOverride = title,
+                            episodeOverride = targetEpisode,
+                            prefetchedSubs = subs,
+                            rankedStreamsOverride = ranked
+                        )
                     } else {
                         _uiState.update {
                             it.copy(
@@ -1887,7 +2077,16 @@ class MediaViewModel(
             else -> current.previousScreen
         }
         val safeTarget = if (target == MediaScreen.DETAIL && current.selectedTitle == null) MediaScreen.HOME else target
-        _uiState.update { it.copy(isMiniPlayer = true, isFullscreenLandscape = false, screen = safeTarget, errorMessage = null) }
+        _uiState.update {
+            it.copy(
+                isMiniPlayer = true,
+                isFullscreenLandscape = false,
+                browsingTitle = if (safeTarget == MediaScreen.DETAIL) current.selectedTitle else it.browsingTitle,
+                browsingEpisode = if (safeTarget == MediaScreen.DETAIL) current.selectedEpisode else it.browsingEpisode,
+                screen = safeTarget,
+                errorMessage = null
+            )
+        }
     }
 
     fun expandMiniPlayer() {
@@ -2022,7 +2221,7 @@ class MediaViewModel(
         val next = when (current.screen) {
             MediaScreen.HOME -> MediaScreen.HOME
             MediaScreen.SEARCH -> MediaScreen.HOME
-            MediaScreen.DETAIL -> MediaScreen.HOME
+            MediaScreen.DETAIL -> current.detailReturnScreen
             MediaScreen.STREAMS -> MediaScreen.DETAIL
             MediaScreen.PLAYER -> MediaScreen.DETAIL
             MediaScreen.SETTINGS -> MediaScreen.HOME

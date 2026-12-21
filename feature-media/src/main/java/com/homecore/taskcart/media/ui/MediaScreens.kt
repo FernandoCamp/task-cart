@@ -253,9 +253,9 @@ fun MediaRootApp(
                             MediaScreen.DETAIL -> MediaDetailScreen(
                                 state = state,
                                 onBack = viewModel::navigateBack,
-                                onPlayBest = { ep -> viewModel.playBestStream(ep) },
-                                onLoadStreamsInPlace = { ep -> viewModel.loadStreamsInPlace(ep) },
-                                onPlayStream = viewModel::playStream
+                                onPlayBest = { ep -> viewModel.playBestFromDetail(ep) },
+                                onLoadStreamsInPlace = { ep -> viewModel.loadDetailStreams(ep) },
+                                onPlayStream = { stream, ep -> viewModel.playDetailStream(stream, ep) }
                             )
                             MediaScreen.STREAMS -> MediaStreamsScreen(
                                 streams = state.streams,
