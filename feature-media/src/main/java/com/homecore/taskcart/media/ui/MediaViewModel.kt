@@ -1944,6 +1944,7 @@ class MediaViewModel(
     fun selectAudioTrack(trackId: Int) {
         val current = _uiState.value
         if (current.isCastRemoteMode) {
+            val chosen = current.castAudioTracks.firstOrNull { it.id == trackId }
             val updated = current.castAudioTracks.map { it.copy(selected = it.id == trackId) }
             _uiState.update {
                 it.copy(
@@ -1957,7 +1958,8 @@ class MediaViewModel(
                     command = "set_audio",
                     track = trackId,
                     index = trackId,
-                    value = trackId
+                    value = trackId,
+                    lang = chosen?.lang
                 ),
                 targetDeviceId = current.config.tvDeviceId
             )

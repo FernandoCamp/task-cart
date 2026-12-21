@@ -201,7 +201,9 @@ data class ControlCommandPayload(
     @SerialName("subtitle_id") val subtitleId: String? = null,
     val track: Int? = null,
     val index: Int? = null,
-    val value: Int? = null
+    val value: Int? = null,
+    val lang: String? = null,
+    val codec: String? = null
 )
 
 @Serializable
