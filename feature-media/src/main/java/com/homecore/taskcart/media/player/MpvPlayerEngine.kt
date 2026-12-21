@@ -27,6 +27,8 @@ data class PlayerSnapshot(
     val isPlaying: Boolean = false,
     val positionMs: Long = 0L,
     val durationMs: Long = 0L,
+    val videoWidth: Int = 0,
+    val videoHeight: Int = 0,
     val subtitleDelayMs: Long = 0L,
     val speed: Float = 1.0f,
     val audioTracks: List<AudioTrackInfo> = emptyList(),
@@ -108,6 +110,8 @@ class MpvPlayerEngine(
             MPVLib.observeProperty("time-pos", MPVLib.MPV_FORMAT_DOUBLE)
             MPVLib.observeProperty("duration", MPVLib.MPV_FORMAT_DOUBLE)
             MPVLib.observeProperty("pause", MPVLib.MPV_FORMAT_FLAG)
+            MPVLib.observeProperty("video-params/w", MPVLib.MPV_FORMAT_INT64)
+            MPVLib.observeProperty("video-params/h", MPVLib.MPV_FORMAT_INT64)
 
             currentSurface?.let { surface ->
                 if (surface.isValid) {
@@ -311,7 +315,12 @@ class MpvPlayerEngine(
 
     override fun eventProperty(property: String) = Unit
 
-    override fun eventProperty(property: String, value: Long) = Unit
+    override fun eventProperty(property: String, value: Long) {
+        when (property) {
+            "video-params/w" -> _state.value = _state.value.copy(videoWidth = value.toInt().coerceAtLeast(0))
+            "video-params/h" -> _state.value = _state.value.copy(videoHeight = value.toInt().coerceAtLeast(0))
+        }
+    }
 
     override fun eventProperty(property: String, value: String) = Unit
 

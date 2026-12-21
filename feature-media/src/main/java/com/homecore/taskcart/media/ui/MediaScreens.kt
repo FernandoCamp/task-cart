@@ -1099,12 +1099,29 @@ private fun MediaPlayerScreen(
     val audioManager = remember { context.getSystemService(Context.AUDIO_SERVICE) as AudioManager }
     val maxVolume = remember { audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1) }
 
+    var userOverrodeOrientation by remember(state.playerState.activeUrl) { mutableStateOf(false) }
+
     val toggleOrientation: (Boolean) -> Unit = { toLandscape ->
+        userOverrodeOrientation = true
         val activity = context as? Activity
         activity?.requestedOrientation = if (toLandscape) {
             ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
         } else {
             ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+        }
+    }
+
+    // Automatically enter fullscreen in the best orientation for the video as soon as playback starts.
+    LaunchedEffect(state.playerState.activeUrl, state.playerState.videoWidth, state.playerState.videoHeight) {
+        if (userOverrodeOrientation) return@LaunchedEffect
+        val activity = context as? Activity ?: return@LaunchedEffect
+        val w = state.playerState.videoWidth
+        val h = state.playerState.videoHeight
+        val isVerticalVideo = w > 0 && h > 0 && h > w
+        activity.requestedOrientation = if (isVerticalVideo) {
+            ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
+        } else {
+            ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
         }
     }
 
@@ -1114,6 +1131,7 @@ private fun MediaPlayerScreen(
         val controller = window?.let { WindowCompat.getInsetsController(it, view) }
         controller?.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
         controller?.hide(WindowInsetsCompat.Type.systemBars())
+        (view.context as? Activity)?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
         onDispose {
             controller?.show(WindowInsetsCompat.Type.systemBars())
             (view.context as? Activity)?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
