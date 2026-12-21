@@ -273,16 +273,29 @@ class MediaViewModel(
         }
     }
 
-    fun openTitle(titleId: String) {
+    fun openTitle(titleId: String, initialSeason: Int? = null, initialEpisode: Int? = null) {
         viewModelScope.launch {
             _uiState.update { it.copy(isLoading = true, errorMessage = null) }
             runCatching { api.getTitleDetail(titleId) }
                 .onSuccess { detail ->
+                    val isSeries = detail.type.equals("series", ignoreCase = true)
+                    val targetSeason = initialSeason?.takeIf { it > 0 } ?: 1
+                    val targetEpisode = initialEpisode?.takeIf { it > 0 } ?: 1
+                    val pickedEp = if (isSeries) {
+                        detail.episodes.firstOrNull { it.season == targetSeason && it.episode == targetEpisode }
+                            ?: detail.episodes.firstOrNull()
+                            ?: MediaEpisode(
+                                id = "${detail.id}:$targetSeason:$targetEpisode",
+                                season = targetSeason,
+                                episode = targetEpisode,
+                                title = "Episódio $targetEpisode"
+                            )
+                    } else null
                     _uiState.update {
                         it.copy(
                             isLoading = false,
                             selectedTitle = detail,
-                            selectedEpisode = detail.episodes.firstOrNull(),
+                            selectedEpisode = pickedEp,
                             screen = MediaScreen.DETAIL
                         )
                     }
@@ -295,12 +308,15 @@ class MediaViewModel(
 
     fun openHistoryEntry(entry: WatchHistoryEntry) {
         _uiState.update { it.copy(subtitleOffsetMs = entry.subtitleOffsetMs) }
-        openTitle(entry.titleId)
+        openTitle(entry.titleId, initialSeason = entry.season, initialEpisode = entry.episode)
     }
 
     fun loadStreams(episode: MediaEpisode? = null) {
         val title = _uiState.value.selectedTitle ?: return
-        val targetEpisode = episode ?: _uiState.value.selectedEpisode
+        val isSeries = title.type.equals("series", ignoreCase = true)
+        val targetEpisode = episode ?: _uiState.value.selectedEpisode ?: if (isSeries) {
+            MediaEpisode(id = "${title.id}:1:1", season = 1, episode = 1, title = "Episódio 1")
+        } else null
         viewModelScope.launch {
             _uiState.update {
                 it.copy(
@@ -313,14 +329,16 @@ class MediaViewModel(
                 api.getStreams(
                     titleId = title.id,
                     season = targetEpisode?.season,
-                    episode = targetEpisode?.episode
+                    episode = targetEpisode?.episode,
+                    mediaType = title.type
                 )
             }
             val subsResult = runCatching {
                 api.getSubtitles(
                     titleId = title.id,
                     season = targetEpisode?.season,
-                    episode = targetEpisode?.episode
+                    episode = targetEpisode?.episode,
+                    mediaType = title.type
                 )
             }
             streamsResult
@@ -370,7 +388,17 @@ class MediaViewModel(
                     )
                 )
             }.onSuccess { resolved ->
-                val subs = resolved.subtitles.ifEmpty { _uiState.value.subtitles }
+                var subs = resolved.subtitles.ifEmpty { _uiState.value.subtitles }
+                if (subs.isEmpty() && title != null) {
+                    subs = runCatching {
+                        api.getSubtitles(
+                            titleId = title.id,
+                            season = episode?.season,
+                            episode = episode?.episode,
+                            mediaType = title.type
+                        )
+                    }.getOrDefault(emptyList())
+                }
                 val filename = resolved.filename ?: stream.title
                 val grouped = groupAndRankSubtitles(subs, filename)
                 val prefNorm = normalizeSubLang(_uiState.value.config.preferredSubtitleLang)
@@ -517,7 +545,10 @@ class MediaViewModel(
 
     fun playBestStream(episode: MediaEpisode? = null) {
         val title = _uiState.value.selectedTitle ?: return
-        val targetEpisode = episode ?: _uiState.value.selectedEpisode
+        val isSeries = title.type.equals("series", ignoreCase = true)
+        val targetEpisode = episode ?: _uiState.value.selectedEpisode ?: if (isSeries) {
+            MediaEpisode(id = "${title.id}:1:1", season = 1, episode = 1, title = "Episódio 1")
+        } else null
         viewModelScope.launch {
             _uiState.update {
                 it.copy(
@@ -531,14 +562,16 @@ class MediaViewModel(
                 api.getStreams(
                     titleId = title.id,
                     season = targetEpisode?.season,
-                    episode = targetEpisode?.episode
+                    episode = targetEpisode?.episode,
+                    mediaType = title.type
                 )
             }
             val subsResult = runCatching {
                 api.getSubtitles(
                     titleId = title.id,
                     season = targetEpisode?.season,
-                    episode = targetEpisode?.episode
+                    episode = targetEpisode?.episode,
+                    mediaType = title.type
                 )
             }
             streamsResult

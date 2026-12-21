@@ -193,17 +193,19 @@ class MediaApiClient(
     suspend fun getStreams(
         titleId: String,
         season: Int? = null,
-        episode: Int? = null
+        episode: Int? = null,
+        mediaType: String? = null
     ): List<MediaStream> = withContext(Dispatchers.IO) {
+        val isSeries = mediaType.equals("series", ignoreCase = true) || (season != null && season > 0)
         val params = buildMap {
             put("imdb_id", titleId)
-            if (season != null && season > 0) {
+            if (isSeries) {
                 put("type", "series")
-                put("season", season.toString())
+                put("season", (season?.takeIf { it > 0 } ?: 1).toString())
+                put("episode", (episode?.takeIf { it > 0 } ?: 1).toString())
             } else {
                 put("type", "movie")
             }
-            if (episode != null && episode > 0) put("episode", episode.toString())
         }
         val body = execute(
             path = "/api/media/streams",
@@ -242,17 +244,19 @@ class MediaApiClient(
         titleId: String,
         season: Int? = null,
         episode: Int? = null,
-        lang: String? = null
+        lang: String? = null,
+        mediaType: String? = null
     ): List<MediaSubtitle> = withContext(Dispatchers.IO) {
+        val isSeries = mediaType.equals("series", ignoreCase = true) || (season != null && season > 0)
         val params = buildMap {
             put("imdb_id", titleId)
-            if (season != null && season > 0) {
+            if (isSeries) {
                 put("type", "series")
-                put("season", season.toString())
+                put("season", (season?.takeIf { it > 0 } ?: 1).toString())
+                put("episode", (episode?.takeIf { it > 0 } ?: 1).toString())
             } else {
                 put("type", "movie")
             }
-            if (episode != null && episode > 0) put("episode", episode.toString())
             // Omit lang filter so both English & Portuguese are returned for clean grouping.
         }
         val body = execute(

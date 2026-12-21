@@ -213,7 +213,8 @@ fun MediaRootApp(
                             onOpenHistory = viewModel::openHistoryEntry,
                             onOpenTitle = viewModel::openTitle,
                             onQuickPlayTitle = { id ->
-                                viewModel.openTitle(id)
+                                val h = state.continueWatching.firstOrNull { it.titleId == id }
+                                viewModel.openTitle(id, initialSeason = h?.season, initialEpisode = h?.episode)
                             }
                         )
                         MediaScreen.SEARCH -> MediaSearchScreen(
@@ -759,14 +760,28 @@ private fun MediaDetailScreen(
     onOpenManualStreams: (MediaEpisode?) -> Unit
 ) {
     val detail = state.selectedTitle ?: return
+    val isSeries = detail.type.equals("series", ignoreCase = true) || detail.episodes.isNotEmpty()
     val seasons = remember(detail.episodes) {
         detail.episodes.map { it.season }.distinct().sorted()
     }
-    var activeSeason by remember(detail.id, seasons) {
-        mutableIntStateOf(seasons.firstOrNull() ?: 1)
+    var activeSeason by remember(detail.id, seasons, state.selectedEpisode) {
+        mutableIntStateOf(state.selectedEpisode?.season?.takeIf { it > 0 } ?: seasons.firstOrNull() ?: 1)
+    }
+    var manualEpisode by remember(detail.id, state.selectedEpisode) {
+        mutableIntStateOf(state.selectedEpisode?.episode?.takeIf { it > 0 } ?: 1)
     }
     val seasonEpisodes = remember(detail.episodes, activeSeason) {
         detail.episodes.filter { it.season == activeSeason }
+    }
+    val targetEpisode = remember(detail.id, isSeries, detail.episodes, activeSeason, manualEpisode) {
+        if (!isSeries) null
+        else detail.episodes.firstOrNull { it.season == activeSeason && it.episode == manualEpisode }
+            ?: MediaEpisode(
+                id = "${detail.id}:$activeSeason:$manualEpisode",
+                season = activeSeason,
+                episode = manualEpisode,
+                title = "Episódio $manualEpisode"
+            )
     }
 
     Box(modifier = Modifier.fillMaxSize().background(BgObsidian)) {
@@ -820,7 +835,7 @@ private fun MediaDetailScreen(
                         shape = RoundedCornerShape(999.dp)
                     ) {
                         Text(
-                            text = if (detail.episodes.isNotEmpty()) "SÉRIE" else "FILME",
+                            text = if (isSeries) "SÉRIE" else "FILME",
                             fontSize = 10.sp,
                             fontWeight = FontWeight.Bold,
                             letterSpacing = 1.sp,
@@ -846,15 +861,46 @@ private fun MediaDetailScreen(
                     }
 
                     Spacer(Modifier.height(4.dp))
+                    if (isSeries && detail.episodes.isEmpty()) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            OutlinedButton(
+                                onClick = { if (activeSeason > 1) activeSeason-- },
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                shape = RoundedCornerShape(10.dp)
+                            ) { Text("T-") }
+                            Text("T$activeSeason", color = Color.White, fontWeight = FontWeight.Bold)
+                            OutlinedButton(
+                                onClick = { activeSeason++ },
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                shape = RoundedCornerShape(10.dp)
+                            ) { Text("T+") }
+                            Spacer(Modifier.width(8.dp))
+                            OutlinedButton(
+                                onClick = { if (manualEpisode > 1) manualEpisode-- },
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                shape = RoundedCornerShape(10.dp)
+                            ) { Text("E-") }
+                            Text("E$manualEpisode", color = Color.White, fontWeight = FontWeight.Bold)
+                            OutlinedButton(
+                                onClick = { manualEpisode++ },
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                shape = RoundedCornerShape(10.dp)
+                            ) { Text("E+") }
+                        }
+                    }
                     Button(
-                        onClick = { onPlayBest(detail.episodes.firstOrNull()) },
+                        onClick = { onPlayBest(targetEpisode) },
                         modifier = Modifier.fillMaxWidth().height(48.dp),
                         colors = ButtonDefaults.buttonColors(containerColor = AccentIndigo),
                         shape = RoundedCornerShape(12.dp)
                     ) {
                         Icon(Icons.Default.PlayArrow, contentDescription = null)
                         Spacer(Modifier.width(8.dp))
-                        val playLabel = detail.episodes.firstOrNull()?.let { "Assistir T${it.season}:E${it.episode}" } ?: "Assistir agora"
+                        val playLabel = targetEpisode?.let { "Assistir T${it.season}:E${it.episode}" } ?: "Assistir agora"
                         Text(playLabel, fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
                     }
                     Text(
@@ -863,7 +909,7 @@ private fun MediaDetailScreen(
                         color = TextMuted
                     )
                     OutlinedButton(
-                        onClick = { onOpenManualStreams(seasonEpisodes.firstOrNull()) },
+                        onClick = { onOpenManualStreams(targetEpisode) },
                         modifier = Modifier.fillMaxWidth(),
                         shape = RoundedCornerShape(12.dp),
                         border = androidx.compose.foundation.BorderStroke(1.dp, BorderSubtle),
@@ -1549,6 +1595,15 @@ private fun MediaPlayerScreen(
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 Text("Legendas", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = Color.White)
+
+                if (state.subtitleGroups.isEmpty()) {
+                    Text(
+                        text = "Nenhuma legenda em Inglês ou Português encontrada para este episódio.",
+                        color = TextMuted,
+                        fontSize = 13.sp,
+                        modifier = Modifier.padding(vertical = 8.dp)
+                    )
+                }
 
                 state.subtitleGroups.keys.forEach { normLang ->
                     val list = state.subtitleGroups[normLang].orEmpty()
