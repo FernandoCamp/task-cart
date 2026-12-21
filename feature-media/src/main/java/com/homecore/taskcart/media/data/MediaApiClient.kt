@@ -135,7 +135,8 @@ private data class BackendProbeResponse(
     @SerialName("video_codec") val videoCodec: String? = null,
     @SerialName("duration_sec") val durationSec: Double? = null,
     @SerialName("audio_tracks") val audioTracks: List<BackendProbeAudioTrack> = emptyList(),
-    @SerialName("subtitle_tracks") val subtitleTracks: List<BackendProbeSubtitleTrack> = emptyList()
+    @SerialName("subtitle_tracks") val subtitleTracks: List<BackendProbeSubtitleTrack> = emptyList(),
+    @SerialName("default_subtitle") val defaultSubtitle: ResolvedSubtitleBinding? = null
 )
 
 class MediaApiClient(
@@ -436,11 +437,26 @@ class MediaApiClient(
         }
     }
 
-    suspend fun probeStream(url: String): MediaProbeResult = withContext(Dispatchers.IO) {
+    suspend fun probeStream(
+        url: String,
+        imdbId: String? = null,
+        mediaType: String? = null,
+        season: Int? = null,
+        episode: Int? = null,
+        positionSeconds: Double? = null
+    ): MediaProbeResult = withContext(Dispatchers.IO) {
+        val params = buildMap {
+            put("url", url)
+            if (!imdbId.isNullOrBlank()) put("imdb_id", imdbId)
+            if (!mediaType.isNullOrBlank()) put("type", mediaType)
+            if (season != null && season > 0) put("season", season.toString())
+            if (episode != null && episode > 0) put("episode", episode.toString())
+            if (positionSeconds != null && positionSeconds > 0.0) put("position_seconds", positionSeconds.toString())
+        }
         val body = execute(
             path = "/api/media/probe",
             method = "GET",
-            queryParams = mapOf("url" to url)
+            queryParams = params
         )
         val probe = json.decodeFromString<BackendProbeResponse>(body)
         MediaProbeResult(
@@ -466,7 +482,8 @@ class MediaApiClient(
                     title = s.title.takeIf { it.isNotBlank() },
                     codec = s.codec.takeIf { it.isNotBlank() }
                 )
-            }
+            },
+            defaultSubtitle = probe.defaultSubtitle
         )
     }
 

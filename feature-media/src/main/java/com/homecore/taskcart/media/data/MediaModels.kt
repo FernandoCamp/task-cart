@@ -65,14 +65,30 @@ data class MediaStream(
 )
 
 @Serializable
+data class ResolvedSubtitleBinding(
+    val source: String = "",
+    val lang: String = "",
+    val label: String = "",
+    @SerialName("stream_index") val streamIndex: Int? = null,
+    val url: String = "",
+    @SerialName("offset_ms") val offsetMs: Long = 0L,
+    val scale: Double = 1.0,
+    @SerialName("sync_status") val syncStatus: String = "ready",
+    val confidence: Double? = null
+)
+
+@Serializable
 data class MediaResolveRequest(
     @SerialName("stream_id") val streamId: String? = null,
     @SerialName("info_hash") val infoHash: String? = null,
     @SerialName("file_idx") val fileIdx: Int? = null,
     val url: String? = null,
     val title: String? = null,
+    @SerialName("imdb_id") val imdbId: String? = null,
+    @SerialName("media_type") val mediaType: String? = null,
     val season: Int? = null,
-    val episode: Int? = null
+    val episode: Int? = null,
+    @SerialName("position_seconds") val positionSeconds: Double? = null
 )
 
 @Serializable
@@ -81,7 +97,8 @@ data class MediaResolveResponse(
     @SerialName("mime_type") val mimeType: String? = null,
     val filename: String? = null,
     val headers: Map<String, String> = emptyMap(),
-    val subtitles: List<MediaSubtitle> = emptyList()
+    val subtitles: List<MediaSubtitle> = emptyList(),
+    @SerialName("subtitle_binding") val subtitleBinding: ResolvedSubtitleBinding? = null
 )
 
 @Serializable
@@ -222,7 +239,8 @@ data class HandoffRequestPayload(
     @SerialName("subtitle_id") val subtitleId: String? = null,
     @SerialName("subtitle_url") val subtitleUrl: String? = null,
     @SerialName("subtitle_lang") val subtitleLang: String? = null,
-    @SerialName("subtitle_offset_ms") val subtitleOffsetMs: Long = 0L
+    @SerialName("subtitle_offset_ms") val subtitleOffsetMs: Long = 0L,
+    @SerialName("subtitle_manual") val subtitleManual: Boolean = false
 )
 
 @Serializable
@@ -230,6 +248,7 @@ data class SubtitleSyncResultPayload(
     @SerialName("subtitle_id") val subtitleId: String? = null,
     @SerialName("offset_ms") val offsetMs: Long = 0L,
     val confidence: Double? = null,
+    val applied: Boolean? = null,
     val method: String? = null,
     val error: String? = null,
     val status: String? = null
@@ -254,7 +273,8 @@ data class MediaProbeResult(
     val durationMs: Long = 0L,
     val videoCodec: String? = null,
     val audioTracks: List<com.homecore.taskcart.media.player.AudioTrackInfo> = emptyList(),
-    val subtitleTracks: List<com.homecore.taskcart.media.player.SubtitleTrackInfo> = emptyList()
+    val subtitleTracks: List<com.homecore.taskcart.media.player.SubtitleTrackInfo> = emptyList(),
+    val defaultSubtitle: ResolvedSubtitleBinding? = null
 )
 
 @Serializable

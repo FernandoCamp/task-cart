@@ -19,6 +19,7 @@ import com.homecore.taskcart.media.data.MediaTitleSummary
 import com.homecore.taskcart.media.data.MediaWsClient
 import com.homecore.taskcart.media.data.MediaWsEvent
 import com.homecore.taskcart.media.data.PlaybackStatePayload
+import com.homecore.taskcart.media.data.ResolvedSubtitleBinding
 import com.homecore.taskcart.media.data.SubtitleSwitchPayload
 import com.homecore.taskcart.media.data.WatchHistoryEntry
 import com.homecore.taskcart.media.data.WatchProgressUpdate
@@ -318,7 +319,18 @@ class MediaViewModel(
         if (url.isBlank()) return
         castProbeJob?.cancel()
         castProbeJob = viewModelScope.launch {
-            runCatching { api.probeStream(url) }.onSuccess { res ->
+            val st = _uiState.value
+            val posSec = ((st.remotePlaybackState?.positionMs ?: 0L) / 1000.0).takeIf { it > 0.0 }
+            runCatching {
+                api.probeStream(
+                    url = url,
+                    imdbId = st.selectedTitle?.id,
+                    mediaType = st.selectedTitle?.type,
+                    season = st.selectedEpisode?.season,
+                    episode = st.selectedEpisode?.episode,
+                    positionSeconds = posSec
+                )
+            }.onSuccess { res ->
                 _uiState.update { cur ->
                     if (!cur.isCastRemoteMode || (cur.castStreamUrl ?: cur.remotePlaybackState?.streamUrl) != url) {
                         return@update cur
@@ -415,7 +427,8 @@ class MediaViewModel(
                 subtitleId = subtitle?.id,
                 subtitleUrl = subtitle?.url,
                 subtitleLang = subtitle?.lang,
-                subtitleOffsetMs = offsetMs
+                subtitleOffsetMs = offsetMs,
+                subtitleManual = current.userSelectedSub
             ),
             targetDeviceId = current.config.tvDeviceId
         )
@@ -548,6 +561,14 @@ class MediaViewModel(
                             }
                         }
                     }
+                    is MediaWsEvent.SubtitleBindingReady -> {
+                        val st = _uiState.value
+                        if (!st.userSelectedSub && !st.isCastRemoteMode &&
+                            event.streamUrl != null && event.streamUrl == st.playerState.activeUrl
+                        ) {
+                            applyServerSubtitleBinding(event.binding)
+                        }
+                    }
                     is MediaWsEvent.SubtitleSyncResult -> {
                         val err = event.result.error
                         if (!err.isNullOrBlank()) {
@@ -561,24 +582,10 @@ class MediaViewModel(
                             val offset = event.result.offsetMs
                             val conf = event.result.confidence ?: 0.0
                             val confPct = (conf * 100.0).toInt()
-                            val isLowConf = conf > 0.0 && conf < 0.45
+                            val canApply = event.result.applied != false && conf >= 0.45
                             val st = _uiState.value
-                            val norm = st.activeSubNormLang
-                            val list = norm?.let { st.subtitleGroups[it] }.orEmpty()
                             val activeEmb = if (st.isCastRemoteMode) st.castActiveEmbeddedSubId else st.playerState.activeEmbeddedSubId
-                            if (isLowConf && !st.userSelectedSub && activeEmb == null && list.size > 1 && st.autoSyncFallbackTries < list.size - 1) {
-                                _uiState.update {
-                                    it.copy(
-                                        isSyncingSub = false,
-                                        autoSyncFallbackTries = it.autoSyncFallbackTries + 1,
-                                        infoMessage = "Baixa confiança ($confPct%) — testando próxima legenda..."
-                                    )
-                                }
-                                if (norm != null) {
-                                    selectSubtitleLanguage(norm, nextVariant = true, isManual = false)
-                                    triggerAutoSync()
-                                }
-                            } else {
+                            if (canApply && activeEmb == null) {
                                 if (!st.isCastRemoteMode) {
                                     playerEngine.setSubtitleDelayMs(offset)
                                 }
@@ -588,6 +595,14 @@ class MediaViewModel(
                                         autoSyncFallbackTries = 0,
                                         subtitleOffsetMs = offset,
                                         infoMessage = "Sync aplicado: ${if (offset >= 0) "+" else ""}${offset}ms ($confPct% confiança)"
+                                    )
+                                }
+                            } else {
+                                _uiState.update {
+                                    it.copy(
+                                        isSyncingSub = false,
+                                        autoSyncFallbackTries = 0,
+                                        infoMessage = "Baixa confiança ($confPct%) — offset ignorado"
                                     )
                                 }
                             }
@@ -705,8 +720,11 @@ class MediaViewModel(
                         fileIdx = best.fileIdx,
                         url = best.url,
                         title = title.title,
+                        imdbId = title.id,
+                        mediaType = title.type,
                         season = nextEp.season,
-                        episode = nextEp.episode
+                        episode = nextEp.episode,
+                        positionSeconds = 0.0
                     )
                 )
                 val directUrl = api.resolveDirectStreamUrl(resolved.url)
@@ -1374,8 +1392,11 @@ class MediaViewModel(
                         fileIdx = stream.fileIdx,
                         url = stream.url,
                         title = title?.title,
+                        imdbId = title?.id,
+                        mediaType = title?.type,
                         season = episode?.season,
-                        episode = episode?.episode
+                        episode = episode?.episode,
+                        positionSeconds = (startPositionMs / 1000.0).takeIf { it > 0.0 }
                     )
                 )
             }.onSuccess { resolved ->
@@ -1443,10 +1464,31 @@ class MediaViewModel(
 
                 (playerEngine as? com.homecore.taskcart.media.player.MpvPlayerEngine)
                     ?.setSubtitlePreference(prefNorm, autoEnabled)
-                // Download best non-spam external subtitle as fallback if the MKV doesn't carry an embedded track in prefNorm.
+                // Apply authoritative server subtitle binding when available (embedded-first -> external fallback).
+                val binding = resolved.subtitleBinding
                 var chosenSub = activeSub
                 var localSubPath: String? = null
-                if (autoLang != null) {
+                var initialOffset = offset
+                if (binding != null && binding.source == "embedded") {
+                    chosenSub = null
+                    localSubPath = null
+                    initialOffset = 0L
+                } else if (binding != null && binding.source == "external" && binding.url.isNotBlank()) {
+                    val ctx = appContext
+                    localSubPath = if (ctx != null) api.downloadSubtitleToCache(ctx.cacheDir, binding.url) else binding.url
+                    chosenSub = subs.firstOrNull { it.url == binding.url }
+                        ?: MediaSubtitle(
+                            id = binding.url,
+                            lang = binding.lang.ifBlank { prefNorm },
+                            label = binding.label.ifBlank { binding.lang },
+                            url = binding.url,
+                            source = "server",
+                            offsetMs = binding.offsetMs
+                        )
+                    if (binding.syncStatus == "ready") {
+                        initialOffset = binding.offsetMs
+                    }
+                } else if (autoLang != null) {
                     val candidates = grouped[autoLang].orEmpty()
                     val ctx = appContext
                     for (cand in candidates.take(5)) {
@@ -1462,7 +1504,7 @@ class MediaViewModel(
                 playerEngine.setPreferredAudioLangs(audioPriority)
                 playerEngine.load(directUrl, headers = resolved.headers, startPositionMs = startPositionMs.coerceAtLeast(0L))
                 playerEngine.setSubtitleUrl(localSubPath)
-                playerEngine.setSubtitleDelayMs(offset)
+                playerEngine.setSubtitleDelayMs(initialOffset)
                 _uiState.update {
                     val nextTitle = title ?: it.selectedTitle
                     it.copy(
@@ -1475,12 +1517,12 @@ class MediaViewModel(
                         subtitles = subs,
                         subtitleGroups = grouped,
                         subtitleGroupIdx = emptyMap(),
-                        activeSubNormLang = autoLang,
+                        activeSubNormLang = chosenSub?.let { c -> normalizeSubLang(c.lang) } ?: autoLang,
                         activeStreamFilename = filename,
                         activeSubtitle = chosenSub,
                         autoSyncFallbackTries = 0,
                         userSelectedSub = false,
-                        subtitleOffsetMs = offset,
+                        subtitleOffsetMs = initialOffset,
                         isSyncingSub = false,
                         isCastRemoteMode = false,
                         isMiniPlayer = false,
@@ -1499,16 +1541,6 @@ class MediaViewModel(
                     )
                 }
                 broadcastPlaybackState()
-                // If an external subtitle ends up active (no matching embedded MKV track), run Rust Auto-Sync automatically.
-                if (autoEnabled && chosenSub != null) {
-                    viewModelScope.launch {
-                        kotlinx.coroutines.delay(2500L)
-                        val st = _uiState.value
-                        if (st.playerState.activeEmbeddedSubId == null && st.activeSubtitle != null && !st.userSelectedSub && !st.isSyncingSub) {
-                            triggerAutoSync()
-                        }
-                    }
-                }
             }.onFailure { err ->
                 _uiState.update { it.copy(isLoading = false, errorMessage = err.message) }
             }
@@ -1674,8 +1706,11 @@ class MediaViewModel(
                                     fileIdx = best.fileIdx,
                                     url = best.url,
                                     title = title.title,
+                                    imdbId = title.id,
+                                    mediaType = title.type,
                                     season = episode?.season,
-                                    episode = episode?.episode
+                                    episode = episode?.episode,
+                                    positionSeconds = (startPos / 1000.0).takeIf { it > 0.0 }
                                 )
                             )
                             val direct = api.resolveDirectStreamUrl(resolved.url)
@@ -1999,15 +2034,6 @@ class MediaViewModel(
                 )
             }
             broadcastPlaybackState()
-            if (autoEnabled && pre.chosenSub != null) {
-                viewModelScope.launch {
-                    delay(2500L)
-                    val st = _uiState.value
-                    if (st.playerState.activeEmbeddedSubId == null && st.activeSubtitle != null && !st.userSelectedSub && !st.isSyncingSub) {
-                        triggerAutoSync()
-                    }
-                }
-            }
             return
         }
         viewModelScope.launch {
@@ -2393,6 +2419,46 @@ class MediaViewModel(
             )
         } else {
             playerEngine.setSubtitleUrl(null)
+        }
+    }
+
+    private fun applyServerSubtitleBinding(binding: ResolvedSubtitleBinding?) {
+        val current = _uiState.value
+        if (binding == null || current.userSelectedSub || current.isCastRemoteMode) return
+        if (binding.source == "embedded") {
+            playerEngine.setSubtitleUrl(null)
+            playerEngine.setSubtitleDelayMs(0L)
+            _uiState.update { it.copy(subtitleOffsetMs = 0L) }
+            return
+        }
+        if (binding.source == "external" && binding.url.isNotBlank()) {
+            viewModelScope.launch {
+                val ctx = appContext
+                val localPath = if (ctx != null) api.downloadSubtitleToCache(ctx.cacheDir, binding.url) else binding.url
+                val stNow = _uiState.value
+                if (stNow.userSelectedSub || stNow.isCastRemoteMode) return@launch
+                if (localPath != null) {
+                    playerEngine.setSubtitleUrl(localPath)
+                }
+                val appliedOffset = if (binding.syncStatus == "ready") binding.offsetMs else 0L
+                playerEngine.setSubtitleDelayMs(appliedOffset)
+                val matchedSub = stNow.subtitles.firstOrNull { it.url == binding.url }
+                    ?: MediaSubtitle(
+                        id = binding.url,
+                        lang = binding.lang.ifBlank { "pt-BR" },
+                        label = binding.label.ifBlank { binding.lang },
+                        url = binding.url,
+                        source = "server",
+                        offsetMs = appliedOffset
+                    )
+                _uiState.update {
+                    it.copy(
+                        activeSubtitle = matchedSub,
+                        activeSubNormLang = normalizeSubLang(matchedSub.lang),
+                        subtitleOffsetMs = appliedOffset
+                    )
+                }
+            }
         }
     }
 

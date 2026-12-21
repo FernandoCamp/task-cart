@@ -42,6 +42,13 @@ sealed interface MediaWsEvent {
     ) : MediaWsEvent
     data class HandoffRequest(val request: HandoffRequestPayload, val fromDeviceId: String?) : MediaWsEvent
     data class SubtitleSyncResult(val result: SubtitleSyncResultPayload) : MediaWsEvent
+    data class SubtitleBindingReady(
+        val streamUrl: String?,
+        val imdbId: String?,
+        val season: Int?,
+        val episode: Int?,
+        val binding: ResolvedSubtitleBinding
+    ) : MediaWsEvent
     data class SubtitleSwitch(
         val switch: SubtitleSwitchPayload,
         val fromDeviceId: String? = null,
@@ -306,6 +313,23 @@ class MediaWsClient(
                         subtitleOffsetMs = offsetMs
                     )
                     MediaWsEvent.HandoffRequest(payload, fromDev)
+                }
+                "subtitle.binding_ready" -> {
+                    val bindingEl = obj?.get("binding")
+                    val binding = bindingEl?.let {
+                        runCatching { json.decodeFromJsonElement<ResolvedSubtitleBinding>(it) }.getOrNull()
+                    }
+                    if (binding != null) {
+                        MediaWsEvent.SubtitleBindingReady(
+                            streamUrl = obj.str("stream_url"),
+                            imdbId = obj.str("imdb_id"),
+                            season = obj.int("season")?.takeIf { it > 0 },
+                            episode = obj.int("episode")?.takeIf { it > 0 },
+                            binding = binding
+                        )
+                    } else {
+                        MediaWsEvent.Raw(envelope)
+                    }
                 }
                 "subtitle.sync_result" -> {
                     val payload = envelope.payload?.let {
