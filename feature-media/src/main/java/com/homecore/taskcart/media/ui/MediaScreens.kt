@@ -1,10 +1,8 @@
 package com.homecore.taskcart.media.ui
 
 import android.app.Activity
-import android.content.Context
 import android.content.pm.ActivityInfo
 import android.content.res.Configuration
-import android.media.AudioManager
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import androidx.compose.animation.AnimatedContent
@@ -44,9 +42,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.PlaylistPlay
-import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.Audiotrack
-import androidx.compose.material.icons.filled.BrightnessHigh
 import androidx.compose.material.icons.filled.Cast
 import androidx.compose.material.icons.filled.CastConnected
 import androidx.compose.material.icons.filled.Check
@@ -101,7 +97,6 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -1096,8 +1091,7 @@ private fun MediaPlayerScreen(
     val view = LocalView.current
     val configuration = LocalConfiguration.current
     val isLandscape = configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
-    val audioManager = remember { context.getSystemService(Context.AUDIO_SERVICE) as AudioManager }
-    val maxVolume = remember { audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1) }
+    val isInPip = (context as? Activity)?.isInPictureInPictureMode == true
 
     var userOverrodeOrientation by remember(state.playerState.activeUrl) { mutableStateOf(false) }
 
@@ -1165,27 +1159,10 @@ private fun MediaPlayerScreen(
     var isScrubbing by remember { mutableStateOf(false) }
     var scrubPositionMs by remember { mutableLongStateOf(0L) }
 
-    // Vertical gesture indicators (brightness left, volume right)
-    var brightnessLevel by remember { mutableFloatStateOf(0.7f) }
-    var showBrightnessHud by remember { mutableStateOf(false) }
-    var volumeLevel by remember {
-        mutableFloatStateOf(audioManager.getStreamVolume(AudioManager.STREAM_MUSIC).toFloat() / maxVolume)
-    }
-    var showVolumeHud by remember { mutableStateOf(false) }
-    var hudTick by remember { mutableLongStateOf(0L) }
-
     LaunchedEffect(controlsVisible, isPlaying, interactionTick, isScrubbing, showAudioSheet, showSubsSheet, showEpisodesSheet) {
         if (controlsVisible && isPlaying && !isScrubbing && !showAudioSheet && !showSubsSheet && !showEpisodesSheet) {
             delay(3500L)
             controlsVisible = false
-        }
-    }
-
-    LaunchedEffect(hudTick) {
-        if (showBrightnessHud || showVolumeHud) {
-            delay(1200L)
-            showBrightnessHud = false
-            showVolumeHud = false
         }
     }
 
@@ -1212,53 +1189,29 @@ private fun MediaPlayerScreen(
                     }
                 )
             }
-            .pointerInput(isLocked, isLandscape) {
-                if (isLocked) return@pointerInput
-                var zone = 0 // -1 = left (brightness), 0 = center (swipe up/down fullscreen), 1 = right (volume)
-                var centerAccumY = 0f
-                var centerTriggered = false
+            .pointerInput(isLocked, isLandscape, isInPip) {
+                if (isLocked || isInPip) return@pointerInput
+                var accumY = 0f
+                var triggered = false
                 detectVerticalDragGestures(
-                    onDragStart = { startOffset ->
-                        val relX = startOffset.x / size.width.coerceAtLeast(1)
-                        zone = when {
-                            relX < 0.28f -> -1
-                            relX > 0.72f -> 1
-                            else -> 0
-                        }
-                        centerAccumY = 0f
-                        centerTriggered = false
+                    onDragStart = {
+                        accumY = 0f
+                        triggered = false
                     },
                     onVerticalDrag = { _, dragAmount ->
-                        if (zone == 0) {
-                            centerAccumY += dragAmount
-                            if (!centerTriggered) {
-                                if (!isLandscape && centerAccumY < -110f) {
-                                    centerTriggered = true
-                                    toggleOrientation(true)
-                                } else if (isLandscape && centerAccumY > 110f) {
-                                    centerTriggered = true
-                                    toggleOrientation(false)
-                                }
+                        accumY += dragAmount
+                        if (!triggered) {
+                            if (accumY > 110f) {
+                                // Swipe down anywhere: put video into PiP and return to the app behind it.
+                                triggered = true
+                                controlsVisible = false
+                                onEnterPip()
+                            } else if (!isLandscape && accumY < -110f) {
+                                // Swipe up in portrait: enter landscape fullscreen.
+                                triggered = true
+                                toggleOrientation(true)
                             }
-                            return@detectVerticalDragGestures
                         }
-                        val delta = -dragAmount / size.height.coerceAtLeast(1) * 1.4f
-                        if (zone == -1) {
-                            val next = (brightnessLevel + delta).coerceIn(0.05f, 1f)
-                            brightnessLevel = next
-                            val window = (context as? Activity)?.window
-                            window?.attributes = window?.attributes?.apply { screenBrightness = next }
-                            showBrightnessHud = true
-                            showVolumeHud = false
-                        } else {
-                            val next = (volumeLevel + delta).coerceIn(0f, 1f)
-                            volumeLevel = next
-                            val targetVol = (next * maxVolume).toInt().coerceIn(0, maxVolume)
-                            audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, targetVol, 0)
-                            showVolumeHud = true
-                            showBrightnessHud = false
-                        }
-                        hudTick++
                     }
                 )
             }
@@ -1305,30 +1258,8 @@ private fun MediaPlayerScreen(
             }
         }
 
-        // Brightness / Volume Vertical Gesture HUDs
-        AnimatedVisibility(
-            visible = showBrightnessHud,
-            enter = fadeIn(tween(120)),
-            exit = fadeOut(tween(150)),
-            modifier = Modifier
-                .align(Alignment.CenterStart)
-                .padding(start = 24.dp)
-        ) {
-            VerticalGestureIndicator(icon = Icons.Default.BrightnessHigh, fraction = brightnessLevel)
-        }
-        AnimatedVisibility(
-            visible = showVolumeHud,
-            enter = fadeIn(tween(120)),
-            exit = fadeOut(tween(150)),
-            modifier = Modifier
-                .align(Alignment.CenterEnd)
-                .padding(end = 24.dp)
-        ) {
-            VerticalGestureIndicator(icon = Icons.AutoMirrored.Filled.VolumeUp, fraction = volumeLevel)
-        }
-
         // Status / Loading Indicator
-        if (!state.playerState.statusMessage.isNullOrBlank()) {
+        if (!isInPip && !state.playerState.statusMessage.isNullOrBlank()) {
             Box(
                 modifier = Modifier
                     .align(Alignment.Center)
@@ -1338,16 +1269,16 @@ private fun MediaPlayerScreen(
             ) {
                 Text(state.playerState.statusMessage, color = Color.White, fontSize = 13.sp)
             }
-        } else if (!state.isCastRemoteMode && state.playerState.activeUrl != null && durationMs <= 0L) {
+        } else if (!isInPip && !state.isCastRemoteMode && state.playerState.activeUrl != null && durationMs <= 0L) {
             CircularProgressIndicator(
                 color = AccentIndigoBright,
                 modifier = Modifier.align(Alignment.Center).size(42.dp)
             )
         }
 
-        // Unlocked Overlay Controls
+        // Unlocked Overlay Controls (hidden automatically inside PiP window)
         AnimatedVisibility(
-            visible = controlsVisible && !isLocked,
+            visible = controlsVisible && !isLocked && !isInPip,
             enter = fadeIn(tween(150)),
             exit = fadeOut(tween(150)),
             modifier = Modifier.fillMaxSize()
@@ -1759,39 +1690,6 @@ private fun MediaPlayerScreen(
                     }
                 }
             }
-        }
-    }
-}
-
-@Composable
-private fun VerticalGestureIndicator(
-    icon: ImageVector,
-    fraction: Float
-) {
-    Column(
-        modifier = Modifier
-            .clip(RoundedCornerShape(999.dp))
-            .background(Color(0xBB12141A))
-            .border(1.dp, Color(0x33FFFFFF), RoundedCornerShape(999.dp))
-            .padding(horizontal = 10.dp, vertical = 14.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(10.dp)
-    ) {
-        Icon(icon, contentDescription = null, tint = Color.White, modifier = Modifier.size(18.dp))
-        Box(
-            modifier = Modifier
-                .width(4.dp)
-                .height(92.dp)
-                .clip(RoundedCornerShape(999.dp))
-                .background(Color(0x44FFFFFF))
-        ) {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .fillMaxHeight(fraction.coerceIn(0.02f, 1f))
-                    .align(Alignment.BottomCenter)
-                    .background(AccentIndigoBright)
-            )
         }
     }
 }

@@ -41,7 +41,7 @@ class MediaActivity : ComponentActivity() {
         setContent {
             MediaRootApp(
                 viewModel = mediaViewModel,
-                onEnterPip = { enterPipIfPlaying() }
+                onEnterPip = { enterPipIfPlaying(force = true) }
             )
         }
     }
@@ -51,10 +51,17 @@ class MediaActivity : ComponentActivity() {
         enterPipIfPlaying()
     }
 
-    private fun enterPipIfPlaying() {
-        if (!mediaViewModel.uiState.value.playerState.isPlaying) return
+    private fun enterPipIfPlaying(force: Boolean = false) {
+        val snap = mediaViewModel.uiState.value.playerState
+        if (!force && !snap.isPlaying) return
+        if (snap.activeUrl.isNullOrBlank()) return
+        val ratio = if (snap.videoWidth > 0 && snap.videoHeight > 0) {
+            Rational(snap.videoWidth, snap.videoHeight)
+        } else {
+            Rational(16, 9)
+        }
         val params = PictureInPictureParams.Builder()
-            .setAspectRatio(Rational(16, 9))
+            .setAspectRatio(ratio)
             .build()
         runCatching { enterPictureInPictureMode(params) }
     }
