@@ -166,26 +166,32 @@ class MediaApiClient(
 
     suspend fun getCatalog(query: String? = null, type: String? = null): List<MediaTitleSummary> =
         withContext(Dispatchers.IO) {
-            val effectiveQuery = query?.trim().orEmpty().ifBlank { "a" }
+            val trimmed = query?.trim().orEmpty()
             val params = buildMap {
-                put("q", effectiveQuery)
-                put("limit", "24")
+                if (trimmed.isNotBlank()) put("q", trimmed)
+                put("limit", "30")
                 if (!type.isNullOrBlank()) put("type", type.trim())
             }
             val body = execute(path = "/api/media/search", method = "GET", queryParams = params)
             decodeList<BackendTitleItem>(body, "items").map(::toSummary)
         }
 
-    suspend fun searchTitles(query: String): List<MediaTitleSummary> = withContext(Dispatchers.IO) {
-        val trimmed = query.trim()
-        if (trimmed.isBlank()) return@withContext emptyList()
-        val body = execute(
-            path = "/api/media/search",
-            method = "GET",
-            queryParams = mapOf("q" to trimmed, "limit" to "24")
-        )
-        decodeList<BackendTitleItem>(body, "items").map(::toSummary)
-    }
+    suspend fun searchTitles(query: String, type: String? = null): List<MediaTitleSummary> =
+        withContext(Dispatchers.IO) {
+            val trimmed = query.trim()
+            if (trimmed.isBlank()) return@withContext emptyList()
+            val params = buildMap {
+                put("q", trimmed)
+                put("limit", "24")
+                if (!type.isNullOrBlank()) put("type", type.trim())
+            }
+            val body = execute(
+                path = "/api/media/search",
+                method = "GET",
+                queryParams = params
+            )
+            decodeList<BackendTitleItem>(body, "items").map(::toSummary)
+        }
 
     suspend fun getTitleDetail(titleId: String): MediaTitleDetail = withContext(Dispatchers.IO) {
         val body = execute(path = "/api/media/titles/$titleId", method = "GET")

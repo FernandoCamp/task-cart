@@ -24,6 +24,10 @@ import com.homecore.taskcart.media.data.WatchHistoryEntry
 import com.homecore.taskcart.media.data.WatchProgressUpdate
 import com.homecore.taskcart.media.player.MediaPlayerEngine
 import com.homecore.taskcart.media.player.PlayerSnapshot
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -42,11 +46,19 @@ enum class MediaScreen {
 data class MediaUiState(
     val screen: MediaScreen = MediaScreen.HOME,
     val isLoading: Boolean = false,
+    val isRefreshing: Boolean = false,
+    val isLoadingStreams: Boolean = false,
     val errorMessage: String? = null,
     val infoMessage: String? = null,
     val searchQuery: String = "",
+    val searchTypeFilter: String? = null,
+    val searchResults: List<MediaTitleSummary> = emptyList(),
+    val recentSearches: List<String> = emptyList(),
+    val selectedHomeCategory: String = "all",
     val continueWatching: List<WatchHistoryEntry> = emptyList(),
     val catalog: List<MediaTitleSummary> = emptyList(),
+    val moviesCatalog: List<MediaTitleSummary> = emptyList(),
+    val seriesCatalog: List<MediaTitleSummary> = emptyList(),
     val selectedTitle: MediaTitleDetail? = null,
     val selectedEpisode: MediaEpisode? = null,
     val streams: List<MediaStream> = emptyList(),
@@ -64,6 +76,7 @@ data class MediaUiState(
     val deviceResolutionTier: Int = 1080,
     val isCastRemoteMode: Boolean = false,
     val isMiniPlayer: Boolean = false,
+    val isFullscreenLandscape: Boolean = false,
     val previousScreen: MediaScreen = MediaScreen.HOME,
     val wsConnected: Boolean = false,
     val remotePlaybackState: PlaybackStatePayload? = null,
@@ -87,6 +100,7 @@ class MediaViewModel(
     private var resumeFallbackEpisode: MediaEpisode? = null
     private var resumeFallbackStartMs: Long = 0L
     private var lastProgressPersistAtMs: Long = 0L
+    private var searchDebounceJob: Job? = null
 
     init {
         observeWs()
@@ -286,45 +300,194 @@ class MediaViewModel(
         }
     }
 
-    fun loadHome() {
+    fun loadHome(isRefresh: Boolean = false) {
         viewModelScope.launch {
-            _uiState.update { it.copy(isLoading = true, errorMessage = null) }
-            val historyResult = runCatching { api.getContinueWatching() }
-            val catalogResult = runCatching { api.getCatalog() }
-            val configResult = runCatching { api.getConfig() }
+            _uiState.update {
+                it.copy(
+                    isLoading = !isRefresh && it.catalog.isEmpty(),
+                    isRefreshing = isRefresh,
+                    errorMessage = null
+                )
+            }
+            val (historyResult, catalogResult, moviesResult, seriesResult, configResult) = coroutineScope {
+                val h = async { runCatching { api.getContinueWatching() } }
+                val c = async { runCatching { api.getCatalog() } }
+                val m = async { runCatching { api.getCatalog(type = "movie") } }
+                val s = async { runCatching { api.getCatalog(type = "series") } }
+                val cfg = async { runCatching { api.getConfig() } }
+                listOf(h.await(), c.await(), m.await(), s.await(), cfg.await())
+            }
+            @Suppress("UNCHECKED_CAST")
+            val hRes = historyResult as Result<List<WatchHistoryEntry>>
+            @Suppress("UNCHECKED_CAST")
+            val cRes = catalogResult as Result<List<MediaTitleSummary>>
+            @Suppress("UNCHECKED_CAST")
+            val mRes = moviesResult as Result<List<MediaTitleSummary>>
+            @Suppress("UNCHECKED_CAST")
+            val sRes = seriesResult as Result<List<MediaTitleSummary>>
+            @Suppress("UNCHECKED_CAST")
+            val cfgRes = configResult as Result<MediaConfig>
 
             _uiState.update { current ->
                 current.copy(
                     isLoading = false,
-                    continueWatching = historyResult.getOrElse { current.continueWatching },
-                    catalog = catalogResult.getOrElse { current.catalog },
-                    config = configResult.getOrElse { current.config },
-                    errorMessage = catalogResult.exceptionOrNull()?.message
-                        ?: historyResult.exceptionOrNull()?.message
+                    isRefreshing = false,
+                    continueWatching = hRes.getOrElse { current.continueWatching },
+                    catalog = cRes.getOrElse { current.catalog },
+                    moviesCatalog = mRes.getOrElse { current.moviesCatalog },
+                    seriesCatalog = sRes.getOrElse { current.seriesCatalog },
+                    config = cfgRes.getOrElse { current.config },
+                    errorMessage = cRes.exceptionOrNull()?.message
+                        ?: hRes.exceptionOrNull()?.message
                 )
             }
         }
     }
 
-    fun updateSearchQuery(query: String) {
-        _uiState.update { it.copy(searchQuery = query) }
+    fun refreshHome() = loadHome(isRefresh = true)
+
+    fun selectHomeCategory(category: String) {
+        _uiState.update { it.copy(selectedHomeCategory = category) }
     }
 
-    fun runSearch() {
+    fun setSearchTypeFilter(type: String?) {
+        _uiState.update { it.copy(searchTypeFilter = type) }
         val q = _uiState.value.searchQuery.trim()
-        if (q.isEmpty()) {
-            loadHome()
+        if (q.isNotEmpty()) {
+            runSearch(recordHistory = false)
+        }
+    }
+
+    fun clearSearch() {
+        searchDebounceJob?.cancel()
+        _uiState.update { it.copy(searchQuery = "", searchResults = emptyList(), errorMessage = null) }
+    }
+
+    fun updateSearchQuery(query: String) {
+        _uiState.update { it.copy(searchQuery = query) }
+        searchDebounceJob?.cancel()
+        val trimmed = query.trim()
+        if (trimmed.isEmpty()) {
+            _uiState.update { it.copy(searchResults = emptyList(), isLoading = false) }
             return
         }
+        if (trimmed.length >= 2) {
+            searchDebounceJob = viewModelScope.launch {
+                delay(350L)
+                runSearch(recordHistory = false)
+            }
+        }
+    }
+
+    fun runSearch(recordHistory: Boolean = true) {
+        searchDebounceJob?.cancel()
+        val q = _uiState.value.searchQuery.trim()
+        if (q.isEmpty()) {
+            _uiState.update { it.copy(searchResults = emptyList(), isLoading = false) }
+            return
+        }
+        val typeFilter = _uiState.value.searchTypeFilter
         viewModelScope.launch {
-            _uiState.update { it.copy(isLoading = true, errorMessage = null) }
-            runCatching { api.searchTitles(q) }
+            _uiState.update { current ->
+                val updatedHistory = if (recordHistory) {
+                    (listOf(q) + current.recentSearches.filterNot { it.equals(q, ignoreCase = true) }).take(8)
+                } else {
+                    current.recentSearches
+                }
+                current.copy(isLoading = true, errorMessage = null, recentSearches = updatedHistory)
+            }
+            runCatching { api.searchTitles(q, type = typeFilter) }
                 .onSuccess { results ->
-                    _uiState.update { it.copy(isLoading = false, catalog = results) }
+                    _uiState.update { it.copy(isLoading = false, searchResults = results) }
                 }
                 .onFailure { err ->
                     _uiState.update { it.copy(isLoading = false, errorMessage = err.message) }
                 }
+        }
+    }
+
+    fun openTitleDetailOnly(titleId: String, season: Int? = null, episode: Int? = null) {
+        openTitle(titleId, initialSeason = season, initialEpisode = episode)
+    }
+
+    fun quickPlayTitle(titleId: String) {
+        val existingHistory = _uiState.value.continueWatching.firstOrNull { it.titleId == titleId }
+        if (existingHistory != null) {
+            openHistoryEntry(existingHistory)
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update { it.copy(isLoading = true, errorMessage = null) }
+            runCatching { api.getTitleDetail(titleId) }
+                .onSuccess { detail ->
+                    val isSeries = detail.type.equals("series", ignoreCase = true) || detail.episodes.isNotEmpty()
+                    val firstEp = if (isSeries) {
+                        detail.episodes.minWithOrNull(compareBy({ it.season }, { it.episode }))
+                            ?: MediaEpisode(id = "${detail.id}:1:1", season = 1, episode = 1, title = "Episódio 1")
+                    } else null
+                    _uiState.update {
+                        it.copy(
+                            selectedTitle = detail,
+                            selectedEpisode = firstEp
+                        )
+                    }
+                    playBestStream(firstEp)
+                }
+                .onFailure { err ->
+                    _uiState.update { it.copy(isLoading = false, errorMessage = err.message) }
+                }
+        }
+    }
+
+    fun loadStreamsInPlace(episode: MediaEpisode? = null) {
+        val title = _uiState.value.selectedTitle ?: return
+        val isSeries = title.type.equals("series", ignoreCase = true)
+        val targetEpisode = episode ?: _uiState.value.selectedEpisode ?: if (isSeries) {
+            MediaEpisode(id = "${title.id}:1:1", season = 1, episode = 1, title = "Episódio 1")
+        } else null
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    isLoadingStreams = true,
+                    errorMessage = null,
+                    selectedEpisode = targetEpisode
+                )
+            }
+            runCatching {
+                api.getStreams(
+                    titleId = title.id,
+                    season = targetEpisode?.season,
+                    episode = targetEpisode?.episode,
+                    mediaType = title.type
+                )
+            }.onSuccess { streams ->
+                val ranked = rankStreamsForDevice(streams)
+                _uiState.update { it.copy(isLoadingStreams = false, streams = ranked) }
+            }.onFailure { err ->
+                _uiState.update { it.copy(isLoadingStreams = false, errorMessage = err.message) }
+            }
+        }
+    }
+
+    fun setFullscreenLandscape(enabled: Boolean) {
+        _uiState.update { it.copy(isFullscreenLandscape = enabled) }
+    }
+
+    fun getNextEpisode(state: MediaUiState = _uiState.value): MediaEpisode? {
+        val eps = state.selectedTitle?.episodes.orEmpty()
+        if (eps.isEmpty()) return null
+        val cur = state.selectedEpisode ?: return null
+        val sorted = eps.sortedWith(compareBy({ it.season }, { it.episode }))
+        val idx = sorted.indexOfFirst { it.season == cur.season && it.episode == cur.episode }
+        return if (idx in 0 until sorted.lastIndex) sorted[idx + 1] else null
+    }
+
+    fun playNextEpisode() {
+        val next = getNextEpisode()
+        if (next != null) {
+            playBestStream(next, startPositionMs = 0L)
+        } else {
+            _uiState.update { it.copy(infoMessage = "Você já está no último episódio disponível.") }
         }
     }
 
@@ -438,6 +601,7 @@ class MediaViewModel(
                 isSyncingSub = false,
                 isCastRemoteMode = false,
                 isMiniPlayer = false,
+                isFullscreenLandscape = false,
                 previousScreen = if (title.type.equals("series", ignoreCase = true) ||
                     title.episodes.isNotEmpty() || episode != null
                 ) MediaScreen.DETAIL else MediaScreen.HOME,
@@ -618,6 +782,7 @@ class MediaViewModel(
                         isSyncingSub = false,
                         isCastRemoteMode = false,
                         isMiniPlayer = false,
+                        isFullscreenLandscape = false,
                         previousScreen = if (it.selectedTitle?.type.equals("series", ignoreCase = true) == true ||
                             it.selectedTitle?.episodes?.isNotEmpty() == true ||
                             episode != null
@@ -852,11 +1017,11 @@ class MediaViewModel(
             else -> current.previousScreen
         }
         val safeTarget = if (target == MediaScreen.DETAIL && current.selectedTitle == null) MediaScreen.HOME else target
-        _uiState.update { it.copy(isMiniPlayer = true, screen = safeTarget, errorMessage = null) }
+        _uiState.update { it.copy(isMiniPlayer = true, isFullscreenLandscape = false, screen = safeTarget, errorMessage = null) }
     }
 
     fun expandMiniPlayer() {
-        _uiState.update { it.copy(isMiniPlayer = false, screen = MediaScreen.PLAYER, errorMessage = null) }
+        _uiState.update { it.copy(isMiniPlayer = false, isFullscreenLandscape = false, screen = MediaScreen.PLAYER, errorMessage = null) }
     }
 
     fun closeMiniPlayer() {
@@ -865,6 +1030,7 @@ class MediaViewModel(
         _uiState.update {
             it.copy(
                 isMiniPlayer = false,
+                isFullscreenLandscape = false,
                 isCastRemoteMode = false
             )
         }
@@ -933,6 +1099,10 @@ class MediaViewModel(
     fun navigateBack() {
         val current = _uiState.value
         if (current.screen == MediaScreen.PLAYER) {
+            if (current.isFullscreenLandscape) {
+                _uiState.update { it.copy(isFullscreenLandscape = false) }
+                return
+            }
             if (current.playerState.activeUrl != null || current.isCastRemoteMode) {
                 minimizeToMiniPlayer()
                 return
