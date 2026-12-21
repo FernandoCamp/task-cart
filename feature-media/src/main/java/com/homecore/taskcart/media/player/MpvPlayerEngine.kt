@@ -25,6 +25,15 @@ data class AudioTrackInfo(
     val selected: Boolean = false
 )
 
+data class SubtitleTrackInfo(
+    val id: Int,
+    val lang: String? = null,
+    val title: String? = null,
+    val codec: String? = null,
+    val selected: Boolean = false,
+    val isExternal: Boolean = false
+)
+
 data class PlayerSnapshot(
     val isReady: Boolean = false,
     val isPlaying: Boolean = false,
@@ -36,6 +45,8 @@ data class PlayerSnapshot(
     val speed: Float = 1.0f,
     val audioTracks: List<AudioTrackInfo> = emptyList(),
     val selectedAudioTrackId: Int? = null,
+    val embeddedSubTracks: List<SubtitleTrackInfo> = emptyList(),
+    val activeEmbeddedSubId: Int? = null,
     val activeUrl: String? = null,
     val activeSubtitleUrl: String? = null,
     val nativeAvailable: Boolean = false,
@@ -56,6 +67,7 @@ interface MediaPlayerEngine {
     fun setPreferredAudioLangs(langs: List<String>)
     fun setAudioTrack(trackId: Int) {}
     fun refreshAudioTracks() {}
+    fun setEmbeddedSubTrack(trackId: Int) {}
     fun setSubtitleUrl(url: String?)
     fun setSubtitleDelayMs(offsetMs: Long)
     fun release()
@@ -98,6 +110,17 @@ class MpvPlayerEngine(
 
     @Volatile
     private var pendingSubtitleDelayMs: Long = 0L
+
+    @Volatile
+    private var preferredSubLang: String = "en"
+
+    @Volatile
+    private var autoSubEnabled: Boolean = true
+
+    fun setSubtitlePreference(normLang: String, autoEnabled: Boolean) {
+        preferredSubLang = normLang
+        autoSubEnabled = autoEnabled
+    }
 
     private fun exportSystemCaBundle(context: Context): String? = runCatching {
         val outFile = File(context.filesDir, "mpv-cacert.pem")
@@ -292,6 +315,8 @@ class MpvPlayerEngine(
                 isPlaying = true,
                 audioTracks = emptyList(),
                 selectedAudioTrackId = null,
+                embeddedSubTracks = emptyList(),
+                activeEmbeddedSubId = null,
                 statusMessage = null
             )
         }.onFailure { err ->
@@ -351,29 +376,97 @@ class MpvPlayerEngine(
         runCatching {
             val count = MPVLib.getPropertyInt("track-list/count") ?: 0
             val activeAid = MPVLib.getPropertyInt("aid")
+            val activeSid = MPVLib.getPropertyInt("sid")
             val found = mutableListOf<AudioTrackInfo>()
+            val foundSubs = mutableListOf<SubtitleTrackInfo>()
             for (i in 0 until count) {
                 val type = MPVLib.getPropertyString("track-list/$i/type")
-                if (type != "audio") continue
                 val id = MPVLib.getPropertyInt("track-list/$i/id") ?: continue
                 val lang = MPVLib.getPropertyString("track-list/$i/lang")
                 val title = MPVLib.getPropertyString("track-list/$i/title")
-                val sel = MPVLib.getPropertyBoolean("track-list/$i/selected") == true || id == activeAid
-                found.add(AudioTrackInfo(id = id, lang = lang, title = title, selected = sel))
+                when (type) {
+                    "audio" -> {
+                        val sel = MPVLib.getPropertyBoolean("track-list/$i/selected") == true || id == activeAid
+                        found.add(AudioTrackInfo(id = id, lang = lang, title = title, selected = sel))
+                    }
+                    "sub" -> {
+                        val codec = MPVLib.getPropertyString("track-list/$i/codec")
+                        val isExt = MPVLib.getPropertyBoolean("track-list/$i/external") == true
+                        val sel = MPVLib.getPropertyBoolean("track-list/$i/selected") == true || id == activeSid
+                        if (!isExt) {
+                            foundSubs.add(
+                                SubtitleTrackInfo(
+                                    id = id,
+                                    lang = lang,
+                                    title = title,
+                                    codec = codec,
+                                    selected = sel,
+                                    isExternal = false
+                                )
+                            )
+                        }
+                    }
+                }
             }
             _state.value = _state.value.copy(
                 audioTracks = found,
-                selectedAudioTrackId = found.firstOrNull { it.selected }?.id ?: activeAid
+                selectedAudioTrackId = found.firstOrNull { it.selected }?.id ?: activeAid,
+                embeddedSubTracks = foundSubs,
+                activeEmbeddedSubId = foundSubs.firstOrNull { it.selected }?.id
             )
         }.onFailure { Log.w(TAG, "refreshAudioTracks erro: ${it.message}") }
     }
 
+    override fun setEmbeddedSubTrack(trackId: Int) {
+        pendingSubtitlePath = null
+        if (initialized) {
+            runCatching {
+                MPVLib.setPropertyInt("sid", trackId)
+                MPVLib.setPropertyDouble("sub-delay", 0.0)
+            }.onFailure { Log.w(TAG, "sid=$trackId erro: ${it.message}") }
+        }
+        val updated = _state.value.embeddedSubTracks.map { it.copy(selected = it.id == trackId) }
+        _state.value = _state.value.copy(
+            embeddedSubTracks = updated,
+            activeEmbeddedSubId = trackId,
+            activeSubtitleUrl = null,
+            subtitleDelayMs = 0L
+        )
+    }
+
+    private fun normalizeTrackSubLang(raw: String?): String {
+        val l = raw.orEmpty().trim().lowercase()
+        return when {
+            l == "por" || l == "pob" || l == "pb" || l.startsWith("pt") || l.contains("portug") -> "pt"
+            l == "eng" || l.startsWith("en") || l.contains("english") || l.contains("ingl") -> "en"
+            else -> l
+        }
+    }
+
+    private fun pickBestEmbeddedSub(subs: List<SubtitleTrackInfo>, targetNorm: String): SubtitleTrackInfo? {
+        val matching = subs.filter { normalizeTrackSubLang(it.lang) == targetNorm || normalizeTrackSubLang(it.title) == targetNorm }
+        if (matching.isEmpty()) return null
+        return matching.sortedWith(
+            compareByDescending<SubtitleTrackInfo> {
+                val c = it.codec.orEmpty().lowercase()
+                when {
+                    c.contains("subrip") || c.contains("srt") -> 3
+                    c.contains("ass") || c.contains("ssa") -> 2
+                    else -> 1 // PGS / image-based
+                }
+            }.thenBy {
+                val t = it.title.orEmpty().lowercase()
+                if (t.contains("sdh") || t.contains("hi") || t.contains("forced") || t.contains("comment")) 1 else 0
+            }
+        ).firstOrNull()
+    }
+
     override fun setSubtitleUrl(url: String?) {
-        _state.value = _state.value.copy(activeSubtitleUrl = url)
+        _state.value = _state.value.copy(activeSubtitleUrl = url, activeEmbeddedSubId = if (url != null) null else _state.value.activeEmbeddedSubId)
         pendingSubtitlePath = url
         if (!initialized) return
         if (!url.isNullOrBlank()) {
-            // If file hasn't finished opening yet, MPV_EVENT_FILE_LOADED will attach pendingSubtitlePath cleanly.
+            // If file hasn't finished opening yet, MPV_EVENT_FILE_LOADED will prefer embedded subs first.
             if (fileLoaded) {
                 runCatching { MPVLib.command(arrayOf("sub-add", url, "select")) }
                     .onFailure { Log.w(TAG, "sub-add erro: ${it.message}") }
@@ -381,6 +474,7 @@ class MpvPlayerEngine(
         } else {
             runCatching { MPVLib.setPropertyString("sid", "no") }
                 .onFailure { Log.w(TAG, "sid=no erro: ${it.message}") }
+            _state.value = _state.value.copy(activeEmbeddedSubId = null)
         }
     }
 
@@ -433,6 +527,16 @@ class MpvPlayerEngine(
         if (eventId == MPVLib.MPV_EVENT_FILE_LOADED) {
             fileLoaded = true
             refreshAudioTracks()
+            // Prefer muxed embedded subtitle in the user's preferred language (100% synced to this exact release!).
+            val embeddedMatch = if (autoSubEnabled) {
+                pickBestEmbeddedSub(_state.value.embeddedSubTracks, preferredSubLang)
+            } else null
+            if (embeddedMatch != null) {
+                Log.i(TAG, "Using embedded subtitle --sid=${embeddedMatch.id} (${embeddedMatch.lang} ${embeddedMatch.codec})")
+                setEmbeddedSubTrack(embeddedMatch.id)
+                return
+            }
+            // Otherwise attach external cached subtitle and wait for Auto-Sync if needed.
             pendingSubtitlePath?.takeIf { it.isNotBlank() }?.let { subPath ->
                 runCatching {
                     MPVLib.command(arrayOf("sub-add", subPath, "select"))

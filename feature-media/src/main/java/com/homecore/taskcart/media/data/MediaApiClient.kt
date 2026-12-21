@@ -291,6 +291,10 @@ class MediaApiClient(
                 if (!resp.isSuccessful) return@withContext null
                 val bytes = resp.body?.bytes() ?: return@withContext null
                 if (bytes.size < 32) return@withContext null
+                val preview = String(bytes, 0, minOf(bytes.size, 600), Charsets.UTF_8).lowercase()
+                if (preview.contains("allsubs.org")) return@withContext null
+                val cueCount = String(bytes, Charsets.UTF_8).split("-->").size - 1
+                if (cueCount < 40) return@withContext null
                 dest.writeBytes(bytes)
                 dest.absolutePath
             }

@@ -56,6 +56,8 @@ data class MediaUiState(
     val activeSubNormLang: String? = null,
     val activeStreamFilename: String? = null,
     val activeSubtitle: MediaSubtitle? = null,
+    val autoSyncFallbackTries: Int = 0,
+    val userSelectedSub: Boolean = false,
     val isSyncingSub: Boolean = false,
     val subtitleOffsetMs: Long = 0L,
     val config: MediaConfig = MediaConfig(),
@@ -186,14 +188,34 @@ class MediaViewModel(
                             }
                         } else {
                             val offset = event.result.offsetMs
-                            val confPct = ((event.result.confidence ?: 0.0) * 100.0).toInt()
-                            playerEngine.setSubtitleDelayMs(offset)
-                            _uiState.update {
-                                it.copy(
-                                    isSyncingSub = false,
-                                    subtitleOffsetMs = offset,
-                                    infoMessage = "Sync aplicado: ${if (offset >= 0) "+" else ""}${offset}ms (${confPct}% confiança)"
-                                )
+                            val conf = event.result.confidence ?: 0.0
+                            val confPct = (conf * 100.0).toInt()
+                            val isLowConf = conf > 0.0 && conf < 0.45
+                            val st = _uiState.value
+                            val norm = st.activeSubNormLang
+                            val list = norm?.let { st.subtitleGroups[it] }.orEmpty()
+                            if (isLowConf && !st.userSelectedSub && st.playerState.activeEmbeddedSubId == null && list.size > 1 && st.autoSyncFallbackTries < list.size - 1) {
+                                _uiState.update {
+                                    it.copy(
+                                        isSyncingSub = false,
+                                        autoSyncFallbackTries = it.autoSyncFallbackTries + 1,
+                                        infoMessage = "Baixa confiança ($confPct%) — testando próxima legenda..."
+                                    )
+                                }
+                                if (norm != null) {
+                                    selectSubtitleLanguage(norm, nextVariant = true, isManual = false)
+                                    triggerAutoSync()
+                                }
+                            } else {
+                                playerEngine.setSubtitleDelayMs(offset)
+                                _uiState.update {
+                                    it.copy(
+                                        isSyncingSub = false,
+                                        autoSyncFallbackTries = 0,
+                                        subtitleOffsetMs = offset,
+                                        infoMessage = "Sync aplicado: ${if (offset >= 0) "+" else ""}${offset}ms ($confPct% confiança)"
+                                    )
+                                }
                             }
                         }
                     }
@@ -414,8 +436,23 @@ class MediaViewModel(
                 val offset = activeSub?.offsetMs ?: 0L
 
                 val directUrl = api.resolveDirectStreamUrl(resolved.url)
-                val localSubPath = activeSub?.url?.let { subUrl ->
-                    appContext?.let { ctx -> api.downloadSubtitleToCache(ctx.cacheDir, subUrl) } ?: subUrl
+                val autoEnabled = _uiState.value.config.subtitleAutoSync
+                (playerEngine as? com.homecore.taskcart.media.player.MpvPlayerEngine)
+                    ?.setSubtitlePreference(prefNorm, autoEnabled)
+                // Download best non-spam external subtitle as fallback if the MKV doesn't carry an embedded track in prefNorm.
+                var chosenSub = activeSub
+                var localSubPath: String? = null
+                if (autoLang != null) {
+                    val candidates = grouped[autoLang].orEmpty()
+                    val ctx = appContext
+                    for (cand in candidates.take(5)) {
+                        val dl = if (ctx != null) api.downloadSubtitleToCache(ctx.cacheDir, cand.url) else cand.url
+                        if (dl != null) {
+                            chosenSub = cand
+                            localSubPath = dl
+                            break
+                        }
+                    }
                 }
                 val audioPriority = buildAudioPriorityList(title?.originalLanguage)
                 playerEngine.setPreferredAudioLangs(audioPriority)
@@ -430,7 +467,9 @@ class MediaViewModel(
                         subtitleGroupIdx = emptyMap(),
                         activeSubNormLang = autoLang,
                         activeStreamFilename = filename,
-                        activeSubtitle = activeSub,
+                        activeSubtitle = chosenSub,
+                        autoSyncFallbackTries = 0,
+                        userSelectedSub = false,
                         subtitleOffsetMs = offset,
                         isSyncingSub = false,
                         isCastRemoteMode = false,
@@ -440,6 +479,16 @@ class MediaViewModel(
                     )
                 }
                 broadcastPlaybackState()
+                // If an external subtitle ends up active (no matching embedded MKV track), run Rust Auto-Sync automatically.
+                if (autoEnabled && chosenSub != null) {
+                    viewModelScope.launch {
+                        kotlinx.coroutines.delay(2500L)
+                        val st = _uiState.value
+                        if (st.playerState.activeEmbeddedSubId == null && st.activeSubtitle != null && !st.userSelectedSub && !st.isSyncingSub) {
+                            triggerAutoSync()
+                        }
+                    }
+                }
             }.onFailure { err ->
                 _uiState.update { it.copy(isLoading = false, errorMessage = err.message) }
             }
@@ -787,7 +836,20 @@ class MediaViewModel(
         }
     }
 
-    fun selectSubtitleLanguage(normLang: String, nextVariant: Boolean = false) {
+    fun selectEmbeddedSubTrack(trackId: Int) {
+        playerEngine.setEmbeddedSubTrack(trackId)
+        _uiState.update {
+            it.copy(
+                activeSubtitle = null,
+                activeSubNormLang = null,
+                userSelectedSub = true,
+                subtitleOffsetMs = 0L,
+                infoMessage = "Legenda embutida ativada (sincronia nativa)"
+            )
+        }
+    }
+
+    fun selectSubtitleLanguage(normLang: String, nextVariant: Boolean = false, isManual: Boolean = true) {
         val current = _uiState.value
         val list = current.subtitleGroups[normLang] ?: return
         if (list.isEmpty()) return
@@ -800,6 +862,7 @@ class MediaViewModel(
                 activeSubNormLang = normLang,
                 subtitleGroupIdx = nextMap,
                 activeSubtitle = sub,
+                userSelectedSub = isManual,
                 subtitleOffsetMs = sub.offsetMs
             )
         }
@@ -810,7 +873,8 @@ class MediaViewModel(
         _uiState.update {
             it.copy(
                 activeSubNormLang = null,
-                activeSubtitle = null
+                activeSubtitle = null,
+                userSelectedSub = true
             )
         }
         playerEngine.setSubtitleUrl(null)

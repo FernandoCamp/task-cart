@@ -292,6 +292,7 @@ fun MediaRootApp(
                             onRefreshAudioTracks = viewModel::refreshAudioTracks,
                             onAdjustOffset = viewModel::adjustSubtitleOffset,
                             onAutoSync = viewModel::triggerAutoSync,
+                            onSelectEmbeddedSub = viewModel::selectEmbeddedSubTrack,
                             onSelectSubLang = { lang, next -> viewModel.selectSubtitleLanguage(lang, next) },
                             onDisableSubs = viewModel::disableSubtitles,
                             onSelectEpisode = { ep -> viewModel.playBestStream(ep) },
@@ -1144,6 +1145,7 @@ private fun MediaPlayerScreen(
     onRefreshAudioTracks: () -> Unit,
     onAdjustOffset: (Long) -> Unit,
     onAutoSync: () -> Unit,
+    onSelectEmbeddedSub: (Int) -> Unit,
     onSelectSubLang: (String, Boolean) -> Unit,
     onDisableSubs: () -> Unit,
     onSelectEpisode: (MediaEpisode) -> Unit,
@@ -1672,7 +1674,47 @@ private fun MediaPlayerScreen(
             ) {
                 Text("Legendas", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = Color.White)
 
-                if (state.subtitleGroups.isEmpty()) {
+                // Embedded MKV subtitles (100% synced natively to this release!)
+                val embeddedList = state.playerState.embeddedSubTracks
+                if (embeddedList.isNotEmpty()) {
+                    Text("EMBEDIDAS NO VÍDEO (SYNC EXATO)", fontSize = 10.5.sp, fontWeight = FontWeight.Bold, color = Color(0xFFA5B4FC))
+                    embeddedList.forEach { sub ->
+                        val active = state.playerState.activeEmbeddedSubId == sub.id
+                        val langLabel = when (sub.lang?.lowercase()) {
+                            "eng", "en" -> "Inglês"
+                            "por", "pob", "pt" -> "Português"
+                            else -> sub.lang?.uppercase() ?: "Faixa ${sub.id}"
+                        }
+                        val detailText = listOfNotNull(
+                            sub.title?.takeIf { it.isNotBlank() },
+                            sub.codec?.uppercase()
+                        ).joinToString(" · ")
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(if (active) AccentSoft else SurfaceElevated)
+                                .border(1.dp, if (active) AccentIndigoBright else BorderSubtle, RoundedCornerShape(12.dp))
+                                .clickable { onSelectEmbeddedSub(sub.id); showSubsSheet = false }
+                                .padding(horizontal = 14.dp, vertical = 12.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("$langLabel (embutida)", color = Color.White, fontWeight = FontWeight.SemiBold)
+                                if (detailText.isNotBlank()) {
+                                    Text(detailText, fontSize = 11.sp, color = TextMuted)
+                                }
+                            }
+                            if (active) Icon(Icons.Default.Check, contentDescription = null, tint = Color(0xFFA5B4FC))
+                        }
+                    }
+                    if (state.subtitleGroups.isNotEmpty()) {
+                        Text("EXTERNAS (ONLINE)", fontSize = 10.5.sp, fontWeight = FontWeight.Bold, color = TextMuted, modifier = Modifier.padding(top = 4.dp))
+                    }
+                }
+
+                if (embeddedList.isEmpty() && state.subtitleGroups.isEmpty()) {
                     Text(
                         text = "Nenhuma legenda em Inglês ou Português encontrada para este episódio.",
                         color = TextMuted,
@@ -1684,7 +1726,7 @@ private fun MediaPlayerScreen(
                 state.subtitleGroups.keys.forEach { normLang ->
                     val list = state.subtitleGroups[normLang].orEmpty()
                     val idx = state.subtitleGroupIdx[normLang] ?: 0
-                    val selected = state.activeSubNormLang == normLang && state.activeSubtitle != null
+                    val selected = state.playerState.activeEmbeddedSubId == null && state.activeSubNormLang == normLang && state.activeSubtitle != null
                     val name = when (normLang) {
                         "en" -> "Inglês"
                         "pt" -> "Português"
@@ -1725,7 +1767,7 @@ private fun MediaPlayerScreen(
                 }
 
                 // Off option
-                val isOff = state.activeSubtitle == null
+                val isOff = state.activeSubtitle == null && state.playerState.activeEmbeddedSubId == null
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
