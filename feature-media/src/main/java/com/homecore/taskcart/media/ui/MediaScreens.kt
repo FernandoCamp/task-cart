@@ -5,6 +5,7 @@ import android.content.pm.ActivityInfo
 import android.content.res.Configuration
 import android.view.SurfaceHolder
 import android.view.SurfaceView
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Spring
@@ -41,6 +42,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
@@ -192,6 +194,10 @@ fun MediaRootApp(
             state.screen == MediaScreen.SEARCH ||
             state.screen == MediaScreen.SETTINGS
         )
+
+    BackHandler(enabled = state.screen != MediaScreen.HOME && !isInSystemPip) {
+        viewModel.navigateBack()
+    }
 
     MaterialTheme(colorScheme = MediaDarkColorScheme) {
         Scaffold(
@@ -887,6 +893,22 @@ private fun MediaDetailScreen(
     val seasonEpisodes = remember(detail.episodes, activeSeason) {
         detail.episodes.filter { it.season == activeSeason }
     }
+    val detailListState = rememberLazyListState()
+    val seasonRowState = rememberLazyListState()
+    LaunchedEffect(seasons, activeSeason) {
+        val sIdx = seasons.indexOf(activeSeason)
+        if (sIdx >= 0) {
+            seasonRowState.scrollToItem(sIdx)
+        }
+    }
+    LaunchedEffect(detail.id, activeSeason, state.selectedEpisode?.season, state.selectedEpisode?.episode) {
+        if (state.selectedEpisode?.season == activeSeason) {
+            val epIdx = seasonEpisodes.indexOfFirst { it.episode == state.selectedEpisode.episode }
+            if (epIdx > 1) {
+                detailListState.scrollToItem((epIdx + 2).coerceAtLeast(0))
+            }
+        }
+    }
     val targetEpisode = remember(detail.id, isSeries, detail.episodes, activeSeason, manualEpisode) {
         if (!isSeries) null
         else detail.episodes.firstOrNull { it.season == activeSeason && it.episode == manualEpisode }
@@ -900,6 +922,7 @@ private fun MediaDetailScreen(
 
     Box(modifier = Modifier.fillMaxSize().background(BgObsidian)) {
         LazyColumn(
+            state = detailListState,
             modifier = Modifier.fillMaxSize(),
             contentPadding = PaddingValues(bottom = 36.dp)
         ) {
@@ -1041,6 +1064,7 @@ private fun MediaDetailScreen(
                     Spacer(Modifier.height(18.dp))
                     if (seasons.size > 1) {
                         LazyRow(
+                            state = seasonRowState,
                             contentPadding = PaddingValues(horizontal = 18.dp),
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
@@ -1257,7 +1281,7 @@ private fun MediaPlayerScreen(
         val activity = context as? Activity ?: return@LaunchedEffect
         val window = activity.window
         val controller = WindowCompat.getInsetsController(window, view)
-        if (isMiniPlayer) {
+        if (isMiniPlayer && !isInSystemPip) {
             controller.show(WindowInsetsCompat.Type.systemBars())
             activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
             return@LaunchedEffect
@@ -1898,12 +1922,36 @@ private fun MediaPlayerScreen(
         }
     }
 
-    // Episodes Quick Switcher Sheet
+    // Episodes Quick Switcher Sheet (opens directly with current season preselected)
     if (showEpisodesSheet) {
-        val episodes = state.selectedTitle?.episodes.orEmpty()
+        val allEpisodes = state.selectedTitle?.episodes.orEmpty()
+        val seasons = remember(allEpisodes) {
+            allEpisodes.map { it.season }.distinct().sorted()
+        }
+        val currentSeason = state.selectedEpisode?.season?.takeIf { it in seasons } ?: seasons.firstOrNull() ?: 1
+        var sheetSeason by remember(state.selectedTitle?.id, seasons, currentSeason) {
+            mutableIntStateOf(currentSeason)
+        }
+        val seasonEpisodes = remember(allEpisodes, sheetSeason) {
+            allEpisodes.filter { it.season == sheetSeason }
+        }
+        val seasonRowState = rememberLazyListState()
+        val epListState = rememberLazyListState()
+
+        LaunchedEffect(seasons, sheetSeason) {
+            val sIdx = seasons.indexOf(sheetSeason)
+            if (sIdx >= 0) seasonRowState.scrollToItem(sIdx)
+        }
+        LaunchedEffect(showEpisodesSheet, sheetSeason, state.selectedEpisode?.episode) {
+            if (state.selectedEpisode?.season == sheetSeason) {
+                val epIdx = seasonEpisodes.indexOfFirst { it.episode == state.selectedEpisode.episode }
+                if (epIdx > 0) epListState.scrollToItem(epIdx)
+            }
+        }
+
         ModalBottomSheet(
             onDismissRequest = { showEpisodesSheet = false },
-            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = false),
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
             containerColor = SurfaceCard
         ) {
             Column(
@@ -1912,10 +1960,40 @@ private fun MediaPlayerScreen(
                     .navigationBarsPadding()
                     .padding(horizontal = 18.dp, vertical = 10.dp)
             ) {
-                Text("Episódios", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = Color.White)
-                Spacer(Modifier.height(10.dp))
-                LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.height(340.dp)) {
-                    items(episodes, key = { it.id.ifBlank { "${it.season}-${it.episode}" } }) { ep ->
+                Text(
+                    text = state.selectedTitle?.title?.let { "$it · Temporada $sheetSeason" } ?: "Episódios",
+                    fontSize = 18.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = Color.White,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                if (seasons.size > 1) {
+                    Spacer(Modifier.height(10.dp))
+                    LazyRow(
+                        state = seasonRowState,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        items(seasons) { s ->
+                            FilterChip(
+                                selected = s == sheetSeason,
+                                onClick = { sheetSeason = s },
+                                label = { Text("Temporada $s") },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = AccentSoft,
+                                    selectedLabelColor = Color(0xFFC7D2FE)
+                                )
+                            )
+                        }
+                    }
+                }
+                Spacer(Modifier.height(12.dp))
+                LazyColumn(
+                    state = epListState,
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.height(380.dp)
+                ) {
+                    items(seasonEpisodes, key = { it.id.ifBlank { "${it.season}-${it.episode}" } }) { ep ->
                         val active = state.selectedEpisode?.season == ep.season && state.selectedEpisode?.episode == ep.episode
                         Row(
                             modifier = Modifier
@@ -1924,12 +2002,63 @@ private fun MediaPlayerScreen(
                                 .background(if (active) AccentSoft else SurfaceElevated)
                                 .border(1.dp, if (active) AccentIndigoBright else BorderSubtle, RoundedCornerShape(12.dp))
                                 .clickable { onSelectEpisode(ep); showEpisodesSheet = false }
-                                .padding(14.dp),
+                                .padding(10.dp),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
                         ) {
-                            Text("T${ep.season}:E${ep.episode}", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = Color(0xFFA5B4FC))
-                            Text(ep.title, color = Color.White, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                            Box(
+                                modifier = Modifier
+                                    .width(104.dp)
+                                    .aspectRatio(16f / 9f)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(SurfaceCard),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                AsyncImage(
+                                    model = ep.thumbnailUrl ?: state.selectedTitle?.backdropUrl ?: state.selectedTitle?.posterUrl,
+                                    contentDescription = ep.title,
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier.fillMaxSize()
+                                )
+                                Box(
+                                    modifier = Modifier
+                                        .size(28.dp)
+                                        .clip(CircleShape)
+                                        .background(Color(0x990A0B0F)),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(Icons.Default.PlayArrow, contentDescription = null, tint = Color.White, modifier = Modifier.size(18.dp))
+                                }
+                            }
+                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(
+                                    text = "${ep.episode}. ${ep.title}",
+                                    color = Color.White,
+                                    fontSize = 13.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                if (active) {
+                                    Text(
+                                        text = "Assistindo agora",
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = Color(0xFFA5B4FC)
+                                    )
+                                } else {
+                                    ep.overview?.takeIf { it.isNotBlank() }?.let { ov ->
+                                        Text(
+                                            text = ov,
+                                            fontSize = 11.sp,
+                                            lineHeight = 15.sp,
+                                            color = TextMuted,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
+                            }
                         }
                     }
                 }

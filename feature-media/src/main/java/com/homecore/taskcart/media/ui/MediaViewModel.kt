@@ -508,7 +508,16 @@ class MediaViewModel(
                         isSyncingSub = false,
                         isCastRemoteMode = false,
                         isMiniPlayer = false,
-                        previousScreen = if (it.screen != MediaScreen.PLAYER && it.screen != MediaScreen.STREAMS) it.screen else it.previousScreen,
+                        previousScreen = if (it.selectedTitle?.type.equals("series", ignoreCase = true) == true ||
+                            it.selectedTitle?.episodes?.isNotEmpty() == true ||
+                            episode != null
+                        ) {
+                            MediaScreen.DETAIL
+                        } else if (it.screen != MediaScreen.PLAYER && it.screen != MediaScreen.STREAMS) {
+                            it.screen
+                        } else {
+                            it.previousScreen
+                        },
                         screen = MediaScreen.PLAYER
                     )
                 }
@@ -717,13 +726,20 @@ class MediaViewModel(
         }
     }
 
+    private fun hasEpisodeList(state: MediaUiState): Boolean {
+        val title = state.selectedTitle ?: return false
+        return title.type.equals("series", ignoreCase = true) ||
+            title.episodes.isNotEmpty() ||
+            state.selectedEpisode != null
+    }
+
     fun minimizeToMiniPlayer() {
         persistWatchProgress()
         val current = _uiState.value
-        val target = if (current.previousScreen == MediaScreen.PLAYER || current.previousScreen == MediaScreen.STREAMS) {
-            MediaScreen.DETAIL
-        } else {
-            current.previousScreen
+        val target = when {
+            hasEpisodeList(current) -> MediaScreen.DETAIL
+            current.previousScreen == MediaScreen.PLAYER || current.previousScreen == MediaScreen.STREAMS -> MediaScreen.DETAIL
+            else -> current.previousScreen
         }
         val safeTarget = if (target == MediaScreen.DETAIL && current.selectedTitle == null) MediaScreen.HOME else target
         _uiState.update { it.copy(isMiniPlayer = true, screen = safeTarget, errorMessage = null) }

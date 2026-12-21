@@ -132,6 +132,9 @@ class MediaActivity : ComponentActivity() {
         val params = PictureInPictureParams.Builder()
             .setAspectRatio(ratio)
             .build()
-        runCatching { enterPictureInPictureMode(params) }
+        val entered = runCatching { enterPictureInPictureMode(params) }.getOrDefault(false)
+        if (entered || force) {
+            mediaViewModel.minimizeToMiniPlayer()
+        }
     }
 }
