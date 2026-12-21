@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="media_app_label">HomeCore Media</string>
-    <string name="media_widget_label">Continuar assistindo</string>
-    <string name="media_widget_description">Atalho rápido para continuar assistindo no HomeCore Media.</string>
+    <string name="media_widget_label">HomeCore Media</string>
+    <string name="media_widget_description">Atalho 1×1 para abrir o HomeCore Media e continuar assistindo.</string>
 </resources>
