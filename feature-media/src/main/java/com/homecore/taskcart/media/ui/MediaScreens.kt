@@ -41,6 +41,8 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.PlaylistPlay
+import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.Audiotrack
 import androidx.compose.material.icons.filled.BrightnessHigh
 import androidx.compose.material.icons.filled.Cast
@@ -57,7 +59,6 @@ import androidx.compose.material.icons.filled.LockOpen
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PictureInPictureAlt
 import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material.icons.filled.PlaylistPlay
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Replay10
 import androidx.compose.material.icons.filled.Search
@@ -65,7 +66,6 @@ import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.Subtitles
 import androidx.compose.material.icons.filled.Tune
-import androidx.compose.material.icons.filled.VolumeUp
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -1203,7 +1203,7 @@ private fun MediaPlayerScreen(
                 .align(Alignment.CenterEnd)
                 .padding(end = 24.dp)
         ) {
-            VerticalGestureIndicator(icon = Icons.Default.VolumeUp, fraction = volumeLevel)
+            VerticalGestureIndicator(icon = Icons.AutoMirrored.Filled.VolumeUp, fraction = volumeLevel)
         }
 
         // Status / Loading Indicator
@@ -1380,7 +1380,7 @@ private fun MediaPlayerScreen(
                             interactionTick++
                         }
                         if (state.selectedTitle?.episodes?.isNotEmpty() == true) {
-                            PlayerActionButton(Icons.Default.PlaylistPlay, "Episódios") {
+                            PlayerActionButton(Icons.AutoMirrored.Filled.PlaylistPlay, "Episódios") {
                                 showEpisodesSheet = true
                             }
                         }
@@ -1806,12 +1806,18 @@ private fun MediaSettingsScreen(
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 Text("Qualidade preferida", color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                val deviceResLabel = if (state.deviceResolutionTier >= 2160) "4K" else "${state.deviceResolutionTier}p"
+                Text(
+                    text = "No modo Automática, tenta $deviceResLabel → 4K e desce.",
+                    color = TextMuted,
+                    fontSize = 12.sp
+                )
                 LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    items(listOf("4k", "1080p", "720p", "auto")) { q ->
+                    items(listOf("auto", "4k", "1440p", "1080p", "720p")) { q ->
                         FilterChip(
-                            selected = quality.equals(q, ignoreCase = true),
+                            selected = quality.equals(q, ignoreCase = true) || (q == "auto" && quality.isBlank()),
                             onClick = { quality = q },
-                            label = { Text(if (q == "auto") "Automática" else q.uppercase()) },
+                            label = { Text(if (q == "auto") "Automática ($deviceResLabel)" else q.uppercase()) },
                             colors = FilterChipDefaults.filterChipColors(
                                 selectedContainerColor = AccentSoft,
                                 selectedLabelColor = Color(0xFFC7D2FE)

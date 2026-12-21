@@ -59,6 +59,7 @@ data class MediaUiState(
     val isSyncingSub: Boolean = false,
     val subtitleOffsetMs: Long = 0L,
     val config: MediaConfig = MediaConfig(),
+    val deviceResolutionTier: Int = 1080,
     val isCastRemoteMode: Boolean = false,
     val wsConnected: Boolean = false,
     val remotePlaybackState: PlaybackStatePayload? = null,
@@ -83,6 +84,60 @@ class MediaViewModel(
 
     fun initPlayer(context: Context) {
         playerEngine.initialize(context.applicationContext)
+    }
+
+    fun setDeviceResolution(widthPx: Int, heightPx: Int) {
+        val maxDim = maxOf(widthPx, heightPx)
+        val minDim = minOf(widthPx, heightPx)
+        val tier = when {
+            maxDim >= 3200 || minDim >= 1800 -> 2160
+            maxDim >= 2200 || minDim >= 1200 -> 1440
+            maxDim >= 1600 || minDim >= 900 -> 1080
+            maxDim >= 1100 || minDim >= 640 -> 720
+            else -> 480
+        }
+        _uiState.update { it.copy(deviceResolutionTier = tier) }
+    }
+
+    private fun parseStreamResolutionTier(stream: MediaStream): Int {
+        val raw = "${stream.quality.orEmpty()} ${stream.title} ${stream.name.orEmpty()}".lowercase()
+        return when {
+            Regex("\\b(2160p|4k|uhd)\\b").containsMatchIn(raw) -> 2160
+            Regex("\\b(1440p|2k|qhd)\\b").containsMatchIn(raw) -> 1440
+            Regex("\\b(1080p|fhd|full\\s?hd)\\b").containsMatchIn(raw) -> 1080
+            Regex("\\b(720p|hd)\\b").containsMatchIn(raw) -> 720
+            Regex("\\b(480p|576p|sd)\\b").containsMatchIn(raw) -> 480
+            else -> 0
+        }
+    }
+
+    private fun resolveTargetResolutionTier(): Int {
+        val pref = _uiState.value.config.preferredQuality.trim().lowercase()
+        return when (pref) {
+            "4k", "2160p", "2160" -> 2160
+            "1440p", "1440", "2k" -> 1440
+            "1080p", "1080" -> 1080
+            "720p", "720" -> 720
+            "480p", "480", "sd" -> 480
+            else -> _uiState.value.deviceResolutionTier
+        }
+    }
+
+    private fun rankStreamsForDevice(streams: List<MediaStream>): List<MediaStream> {
+        val target = resolveTargetResolutionTier()
+        val all = listOf(2160, 1440, 1080, 720, 480)
+        val above = all.filter { it > target } // descending (4K first)
+        val below = all.filter { it < target } // descending
+        val order = listOf(target) + above + below
+        return streams.sortedWith(
+            compareByDescending<MediaStream> { it.cached == true || !it.url.isNullOrBlank() }
+                .thenBy { s ->
+                    val tier = parseStreamResolutionTier(s)
+                    val idx = order.indexOf(tier)
+                    if (idx >= 0) idx else order.size + 1
+                }
+                .thenByDescending { it.seeders ?: 0 }
+        )
     }
 
     private fun observeWs() {
@@ -277,10 +332,11 @@ class MediaViewModel(
                         grouped.keys.firstOrNull { it == prefNorm } ?: grouped.keys.firstOrNull()
                     } else null
                     val defaultSub = autoLang?.let { grouped[it]?.firstOrNull() }
+                    val ranked = rankStreamsForDevice(streams)
                     _uiState.update {
                         it.copy(
                             isLoading = false,
-                            streams = streams,
+                            streams = ranked,
                             subtitles = subs,
                             subtitleGroups = grouped,
                             subtitleGroupIdx = emptyMap(),
@@ -504,10 +560,10 @@ class MediaViewModel(
                             activeSubtitle = defaultSub
                         )
                     }
-                    val best = streams.sortedByDescending {
-                        (if (it.cached == true || !it.url.isNullOrBlank()) 10_000 else 0) + (it.seeders ?: 0)
-                    }.firstOrNull()
+                    val ranked = rankStreamsForDevice(streams)
+                    val best = ranked.firstOrNull()
                     if (best != null) {
+                        _uiState.update { it.copy(streams = ranked) }
                         playStream(best)
                     } else {
                         _uiState.update {

@@ -35,6 +35,8 @@ class MediaActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         mediaViewModel.initPlayer(applicationContext)
+        val bounds = windowManager.maximumWindowMetrics.bounds
+        mediaViewModel.setDeviceResolution(bounds.width(), bounds.height())
 
         setContent {
             MediaRootApp(
