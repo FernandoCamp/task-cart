@@ -155,6 +155,35 @@ internal fun shouldSyncCastPlaybackMetadata(state: MediaUiState, incoming: Playb
     return titleDiff || epDiff
 }
 
+internal fun scoreSubtitleCompat(sub: MediaSubtitle, videoFilename: String?): Int {
+    var score = 0
+    val langRaw = sub.lang.lowercase()
+    val label = (sub.label ?: sub.id).lowercase()
+    val src = sub.source.orEmpty().lowercase()
+    if (Regex("\\b(sdh|hi|forced)\\b").containsMatchIn(label)) score -= 25
+    if (langRaw == "pob" || langRaw == "pb" || langRaw.contains("pt-br") || langRaw.contains("br")) score += 12
+    score += when {
+        src.contains("opensubtitles") -> 4
+        src.contains("stremio") -> 3
+        src.contains("subdl") -> 2
+        else -> 0
+    }
+    val ignored = setOf("srt", "ass", "ssa", "vtt", "sub", "en", "eng", "pt", "por", "pob", "br")
+    val sTokens = label.split(Regex("[^a-z0-9]+")).filter { it.length >= 2 }
+    val meaningfulTokens = sTokens.filterNot { it in ignored }
+    if (meaningfulTokens.size <= 1) {
+        score -= 18
+    }
+    if (!videoFilename.isNullOrBlank() && label.isNotBlank()) {
+        val vTokens = videoFilename.lowercase().split(Regex("[^a-z0-9]+")).filter { it.length >= 2 }.toSet()
+        val tags = setOf("bluray", "bdrip", "brrip", "remux", "web", "webdl", "webrip", "hdtv", "nf", "netflix", "amzn", "hulu", "1080p", "2160p", "720p", "4k", "hevc", "x265", "h265", "x264", "h264")
+        for (tok in sTokens) {
+            if (tok in vTokens) score += if (tok in tags) 10 else 4
+        }
+    }
+    return score
+}
+
 class MediaViewModel(
     private val api: MediaApiClient,
     private val wsClient: MediaWsClient,
@@ -1197,20 +1226,8 @@ class MediaViewModel(
                     it.copy(
                         subtitles = subs,
                         subtitleGroups = grouped,
-                        activeSubNormLang = autoLang,
-                        activeSubtitle = savedSub ?: cand
-                    )
-                }
-                if (savedSub == null && autoEnabled && cand != null && _uiState.value.isCastRemoteMode && _uiState.value.castActiveEmbeddedSubId == null) {
-                    wsClient.sendSubtitleSwitch(
-                        SubtitleSwitchPayload(
-                            target = "tv",
-                            subtitleId = cand.id,
-                            url = cand.url,
-                            lang = cand.lang,
-                            offsetMs = offset
-                        ),
-                        targetDeviceId = _uiState.value.config.tvDeviceId
+                        activeSubNormLang = if (savedSub != null) autoLang else null,
+                        activeSubtitle = savedSub
                     )
                 }
             }
@@ -1405,9 +1422,9 @@ class MediaViewModel(
                             subtitles = subs,
                             subtitleGroups = grouped,
                             subtitleGroupIdx = emptyMap(),
-                            activeSubNormLang = autoLang,
+                            activeSubNormLang = null,
                             activeStreamFilename = filename,
-                            activeSubtitle = activeSub,
+                            activeSubtitle = null,
                             autoSyncFallbackTries = 0,
                             userSelectedSub = false
                         )
@@ -1417,8 +1434,8 @@ class MediaViewModel(
                         title = title,
                         episode = episode,
                         startPositionMs = startPositionMs,
-                        subtitle = activeSub,
-                        offsetMs = offset,
+                        subtitle = null,
+                        offsetMs = 0L,
                         filename = filename
                     )
                     return@onSuccess
@@ -1600,8 +1617,12 @@ class MediaViewModel(
             val episode = current.selectedEpisode
             val startPos = current.playerState.positionMs
             val knownDur = current.playerState.durationMs
-            val activeSub = current.activeSubtitle
-            val offsetMs = current.subtitleOffsetMs
+            val activeSub = if (current.userSelectedSub && current.playerState.activeEmbeddedSubId == null) {
+                current.activeSubtitle
+            } else {
+                null
+            }
+            val offsetMs = if (activeSub != null) current.subtitleOffsetMs else 0L
             val localFilename = current.activeStreamFilename
             val localAudioTracks = current.playerState.audioTracks
 
@@ -1925,9 +1946,9 @@ class MediaViewModel(
                         subtitles = pre.subtitles,
                         subtitleGroups = pre.subtitleGroups,
                         subtitleGroupIdx = emptyMap(),
-                        activeSubNormLang = pre.autoSubLang,
+                        activeSubNormLang = null,
                         activeStreamFilename = pre.filename,
-                        activeSubtitle = pre.chosenSub,
+                        activeSubtitle = null,
                         autoSyncFallbackTries = 0,
                         userSelectedSub = false
                     )
@@ -1937,8 +1958,8 @@ class MediaViewModel(
                     title = title,
                     episode = targetEpisode,
                     startPositionMs = 0L,
-                    subtitle = pre.chosenSub,
-                    offsetMs = offset,
+                    subtitle = null,
+                    offsetMs = 0L,
                     filename = pre.filename,
                     infoMsg = "Próximo episódio pré-carregado na TV!"
                 )
@@ -2444,29 +2465,7 @@ class MediaViewModel(
         }
     }
 
-    private fun scoreSubtitleCompat(sub: MediaSubtitle, videoFilename: String?): Int {
-        var score = 0
-        val langRaw = sub.lang.lowercase()
-        val label = (sub.label ?: sub.id).lowercase()
-        val src = sub.source.orEmpty().lowercase()
-        if (Regex("\\b(sdh|hi|forced)\\b").containsMatchIn(label)) score -= 25
-        if (langRaw == "pob" || langRaw == "pb" || langRaw.contains("pt-br") || langRaw.contains("br")) score += 12
-        score += when {
-            src.contains("opensubtitles") -> 4
-            src.contains("stremio") -> 3
-            src.contains("subdl") -> 2
-            else -> 0
-        }
-        if (!videoFilename.isNullOrBlank() && label.isNotBlank()) {
-            val vTokens = videoFilename.lowercase().split(Regex("[^a-z0-9]+")).filter { it.length >= 2 }.toSet()
-            val sTokens = label.split(Regex("[^a-z0-9]+")).filter { it.length >= 2 }
-            val tags = setOf("bluray", "bdrip", "brrip", "remux", "web", "webdl", "webrip", "hdtv", "1080p", "2160p", "720p", "4k", "hevc", "x265", "h265", "x264", "h264")
-            for (tok in sTokens) {
-                if (tok in vTokens) score += if (tok in tags) 10 else 4
-            }
-        }
-        return score
-    }
+
 
     private fun groupAndRankSubtitles(subs: List<MediaSubtitle>, videoFilename: String?): Map<String, List<MediaSubtitle>> {
         val allowed = setOf("en", "pt")

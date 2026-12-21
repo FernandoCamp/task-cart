@@ -1,7 +1,9 @@
 package com.homecore.taskcart.media.ui
 
 import com.homecore.taskcart.media.data.MediaStream
+import com.homecore.taskcart.media.data.MediaSubtitle
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class MediaResolutionRankingTest {
@@ -31,5 +33,26 @@ class MediaResolutionRankingTest {
 
         val forTv = rankStreamsForTarget(streams, targetTier = 2160, preferTvCompatibleCodecs = true)
         assertEquals(listOf("1080-hevc", "1080-av1", "720"), forTv.map { it.id })
+    }
+
+    @Test
+    fun scoreSubtitleCompatRanksReleaseNamedSubtitleAboveGenericLabel() {
+        val generic = MediaSubtitle(
+            id = "9774386",
+            lang = "eng",
+            label = "1-en.srt",
+            url = "https://subs.example/1-en.srt",
+            source = "stremio"
+        )
+        val releaseNamed = MediaSubtitle(
+            id = "9775920",
+            lang = "eng",
+            label = "Attack.on.Titan.Final.Season.Part.3.Second.Half.WEBRip.NF.en.srt",
+            url = "https://subs.example/nf-en.srt",
+            source = "stremio"
+        )
+        val videoName = "[GbR] Shingeki no Kyojin - The Final Season Part 3 - 02 [2160p H.265].mkv"
+
+        assertTrue(scoreSubtitleCompat(releaseNamed, videoName) > scoreSubtitleCompat(generic, videoName))
     }
 }
