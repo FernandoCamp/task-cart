@@ -30,6 +30,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -37,18 +38,25 @@ import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.CastConnected
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.LinkOff
 import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material.icons.filled.PhoneAndroid
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -72,9 +80,12 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -85,6 +96,7 @@ import kotlin.math.roundToInt
  * - Portrait 16:9 YouTube Watch Page <-> Fullscreen Landscape <-> Docked Mini-Player Bar <-> System PiP
  *   all backed by ONE persistent SurfaceView instance so libmpv playback never resets.
  */
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun MediaRootApp(
     viewModel: MediaViewModel,
@@ -105,9 +117,9 @@ fun MediaRootApp(
         }
     }
 
-    val isPlayerLoaded = state.playerState.activeUrl != null || state.isCastRemoteMode
+    val isPlayerLoaded = state.playerState.activeUrl != null || state.hasActiveCastPlayback
     val isWatchOpen = state.screen == MediaScreen.PLAYER || (isInSystemPip && isPlayerLoaded)
-    val isFullscreenWatch = isWatchOpen && (isInSystemPip || state.isFullscreenLandscape || isPhysicalLandscape)
+    val isFullscreenWatch = isWatchOpen && !state.isCastRemoteMode && (isInSystemPip || state.isFullscreenLandscape || isPhysicalLandscape)
     val showMiniPlayerBar = state.isMiniPlayer && !isWatchOpen && isPlayerLoaded
     val showBottomBarChrome = !isWatchOpen && (
         state.screen == MediaScreen.HOME ||
@@ -115,6 +127,15 @@ fun MediaRootApp(
             state.screen == MediaScreen.SETTINGS ||
             state.screen == MediaScreen.DETAIL
         )
+
+    var showCastActionSheet by remember { mutableStateOf(false) }
+    val onCastButtonClick: () -> Unit = {
+        when {
+            !state.isCastRemoteMode -> viewModel.activateCastMode()
+            state.hasActiveCastPlayback -> showCastActionSheet = true
+            else -> viewModel.deactivateCastMode()
+        }
+    }
 
     // External sheet triggers opened from Portrait Watch action pills
     var showAudioSheetExt by remember { mutableStateOf(false) }
@@ -215,7 +236,7 @@ fun MediaRootApp(
                                 onRefresh = viewModel::refreshHome,
                                 onSelectCategory = viewModel::selectHomeCategory,
                                 onSearchClick = viewModel::openSearch,
-                                onCastClick = viewModel::toggleCastToTv,
+                                onCastClick = onCastButtonClick,
                                 onOpenHistory = viewModel::openHistoryEntry,
                                 onRemoveHistory = viewModel::removeFromContinueWatching,
                                 onOpenTitleDetail = { id, s, e -> viewModel.openTitleDetailOnly(id, s, e) },
@@ -283,7 +304,7 @@ fun MediaRootApp(
                                 viewModel.loadStreamsInPlace()
                                 showSourcesSheetExt = true
                             },
-                            onToggleCast = viewModel::toggleCastToTv,
+                            onToggleCast = onCastButtonClick,
                             onEnterPip = onEnterPip,
                             onEnterFullscreen = { viewModel.setFullscreenLandscape(true) },
                             onOpenTitle = { id -> viewModel.openTitleDetailOnly(id) },
@@ -309,7 +330,10 @@ fun MediaRootApp(
                     Surface(
                         color = MediaTokens.SurfaceLow,
                         shape = RoundedCornerShape(14.dp),
-                        border = BorderStroke(1.dp, MediaTokens.BorderStrong),
+                        border = BorderStroke(
+                            1.dp,
+                            if (state.isCastRemoteMode) Color(0x776366F1) else MediaTokens.BorderStrong
+                        ),
                         modifier = Modifier
                             .align(Alignment.BottomCenter)
                             .padding(horizontal = miniHorizontalMarginDp)
@@ -365,14 +389,17 @@ fun MediaRootApp(
                                     verticalArrangement = Arrangement.spacedBy(1.dp)
                                 ) {
                                     Text(
-                                        text = state.selectedTitle?.title ?: "Reproduzindo",
+                                        text = state.selectedTitle?.title
+                                            ?: state.remotePlaybackState?.title?.takeIf { it.isNotBlank() }
+                                            ?: if (state.isCastRemoteMode) "TV Samsung" else "Reproduzindo",
                                         style = MaterialTheme.typography.titleSmall,
                                         color = Color.White,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
                                     )
-                                    val sub = state.selectedEpisode?.let { "T${it.season}E${it.episode} · ${it.title}" }
+                                    val baseSub = state.selectedEpisode?.let { "T${it.season}E${it.episode} · ${it.title}" }
                                         ?: if (isPlaying) "Reproduzindo" else "Pausado"
+                                    val sub = if (state.isCastRemoteMode) "Na TV · $baseSub" else baseSub
                                     Text(
                                         text = sub,
                                         style = MaterialTheme.typography.bodySmall,
@@ -446,7 +473,7 @@ fun MediaRootApp(
                             onPlayNextEpisode = viewModel::playNextEpisode,
                             onLoadStreamsInPlace = { viewModel.loadStreamsInPlace() },
                             onPlayStream = viewModel::playStream,
-                            onToggleCast = viewModel::toggleCastToTv,
+                            onToggleCast = onCastButtonClick,
                             showAudioSheetExternal = showAudioSheetExt,
                             onDismissAudioSheetExternal = { showAudioSheetExt = false },
                             showSubsSheetExternal = showSubsSheetExt,
@@ -475,6 +502,128 @@ fun MediaRootApp(
                             if (size.height > 0) bottomBarHeightPx = size.height
                         }
                     )
+                }
+            }
+
+            if (showCastActionSheet) {
+                val remotePos = state.remotePlaybackState?.positionMs ?: 0L
+                val remoteDur = state.remotePlaybackState?.durationMs ?: 0L
+                val castTitle = state.selectedTitle?.title
+                    ?: state.remotePlaybackState?.title?.takeIf { it.isNotBlank() }
+                    ?: "Reprodução na TV"
+                val timeText = if (remoteDur > 0L) {
+                    "${formatMediaTime(remotePos)} / ${formatMediaTime(remoteDur)}"
+                } else {
+                    formatMediaTime(remotePos)
+                }
+                ModalBottomSheet(
+                    onDismissRequest = { showCastActionSheet = false },
+                    sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+                    containerColor = MediaTokens.SurfaceLow
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .navigationBarsPadding()
+                            .padding(horizontal = 18.dp, vertical = 10.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Icon(
+                                Icons.Default.CastConnected,
+                                contentDescription = null,
+                                tint = MediaTokens.AccentIndigoBright,
+                                modifier = Modifier.size(22.dp)
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Transmitindo na TV Samsung",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = Color.White,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                Text(
+                                    text = "$castTitle · $timeText",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MediaTokens.TextMuted,
+                                    fontFamily = FontFamily.Monospace,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+
+                        Surface(
+                            color = MediaTokens.SurfaceCard,
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(1.dp, MediaTokens.BorderSubtle),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .clickable {
+                                    showCastActionSheet = false
+                                    viewModel.resumeCastOnPhone()
+                                }
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(14.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                            ) {
+                                Icon(Icons.Default.PhoneAndroid, contentDescription = null, tint = MediaTokens.AccentTint)
+                                Text("Retomar no celular", color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                            }
+                        }
+
+                        Surface(
+                            color = MediaTokens.SurfaceCard,
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(1.dp, MediaTokens.BorderSubtle),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .clickable {
+                                    showCastActionSheet = false
+                                    viewModel.stopTvPlayback()
+                                }
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(14.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                            ) {
+                                Icon(Icons.Default.Stop, contentDescription = null, tint = Color(0xFFFF6B6B))
+                                Text("Parar reprodução na TV", color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                            }
+                        }
+
+                        Surface(
+                            color = MediaTokens.SurfaceCard,
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(1.dp, MediaTokens.BorderSubtle),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .clickable {
+                                    showCastActionSheet = false
+                                    viewModel.disconnectCastKeepTvPlaying()
+                                }
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(14.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                            ) {
+                                Icon(Icons.Default.LinkOff, contentDescription = null, tint = MediaTokens.TextMuted)
+                                Text("Desconectar controle (deixar na TV)", color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                            }
+                        }
+
+                        Spacer(Modifier.height(8.dp))
+                    }
                 }
             }
         }

@@ -17,8 +17,15 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.encodeToJsonElement
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.longOrNull
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -28,11 +35,60 @@ import okhttp3.WebSocketListener
 
 sealed interface MediaWsEvent {
     data class PlaybackState(val state: PlaybackStatePayload, val fromDeviceId: String?) : MediaWsEvent
-    data class ControlCommand(val command: ControlCommandPayload, val fromDeviceId: String?) : MediaWsEvent
+    data class ControlCommand(
+        val command: ControlCommandPayload,
+        val fromDeviceId: String?,
+        val target: String? = null
+    ) : MediaWsEvent
     data class HandoffRequest(val request: HandoffRequestPayload, val fromDeviceId: String?) : MediaWsEvent
     data class SubtitleSyncResult(val result: SubtitleSyncResultPayload) : MediaWsEvent
-    data class SubtitleSwitch(val switch: SubtitleSwitchPayload) : MediaWsEvent
+    data class SubtitleSwitch(
+        val switch: SubtitleSwitchPayload,
+        val fromDeviceId: String? = null,
+        val target: String? = null
+    ) : MediaWsEvent
+    data class DevicePresence(
+        val deviceId: String,
+        val role: String?,
+        val joined: Boolean
+    ) : MediaWsEvent
     data class Raw(val envelope: MediaWsEnvelope) : MediaWsEvent
+}
+
+internal fun JsonObject.str(key: String): String? {
+    val prim = this[key] as? JsonPrimitive ?: return null
+    if (prim is JsonNull) return null
+    return prim.contentOrNull
+}
+
+internal fun JsonObject.int(key: String): Int? = (this[key] as? JsonPrimitive)?.takeIf { it !is JsonNull }?.intOrNull
+
+internal fun JsonObject.long(key: String): Long? = (this[key] as? JsonPrimitive)?.takeIf { it !is JsonNull }?.longOrNull
+
+internal fun JsonObject.bool(key: String): Boolean? = (this[key] as? JsonPrimitive)?.takeIf { it !is JsonNull }?.booleanOrNull
+
+internal fun parsePlaybackStateObject(st: JsonObject?): PlaybackStatePayload {
+    if (st == null) return PlaybackStatePayload()
+    val isPlaying = if (st.containsKey("paused") && st["paused"] !is JsonNull) {
+        !(st.bool("paused") ?: true)
+    } else {
+        st.bool("is_playing") ?: false
+    }
+    return PlaybackStatePayload(
+        titleId = st.str("imdb_id") ?: st.str("title_id") ?: "",
+        title = st.str("title") ?: "",
+        type = st.str("media_type") ?: st.str("type") ?: "movie",
+        season = st.int("season")?.takeIf { it > 0 },
+        episode = st.int("episode")?.takeIf { it > 0 },
+        streamUrl = st.str("stream_url")?.takeIf { it.isNotBlank() },
+        positionMs = st.long("position_ms") ?: 0L,
+        durationMs = st.long("duration_ms") ?: 0L,
+        isPlaying = isPlaying,
+        subtitleId = st.str("subtitle_id"),
+        subtitleOffsetMs = st.long("subtitle_offset_ms") ?: st.long("offset_ms") ?: 0L,
+        audioLang = st.str("audio_lang"),
+        subtitleLang = st.str("subtitle_lang")
+    )
 }
 
 class MediaWsClient(
@@ -193,30 +249,63 @@ class MediaWsClient(
         })
     }
 
-    private fun handleIncoming(text: String) {
+    internal fun parseIncomingEvent(text: String): MediaWsEvent? {
         val envelope = runCatching {
             json.decodeFromString<MediaWsEnvelope>(text)
-        }.getOrNull() ?: return
+        }.getOrNull() ?: return null
 
-        val event: MediaWsEvent = runCatching {
+        val obj = envelope.payload as? JsonObject
+        return runCatching {
             when (envelope.type) {
                 "playback.state" -> {
-                    val payload = envelope.payload?.let {
-                        json.decodeFromJsonElement<PlaybackStatePayload>(it)
-                    } ?: PlaybackStatePayload()
-                    MediaWsEvent.PlaybackState(payload, envelope.deviceId)
+                    val fromDev = obj?.str("device_id") ?: envelope.deviceId
+                    val st = (obj?.get("state") as? JsonObject) ?: obj
+                    MediaWsEvent.PlaybackState(parsePlaybackStateObject(st), fromDev)
                 }
                 "control.cmd" -> {
-                    val payload = envelope.payload?.let {
-                        json.decodeFromJsonElement<ControlCommandPayload>(it)
-                    } ?: return
-                    MediaWsEvent.ControlCommand(payload, envelope.deviceId)
+                    val cmdObj = obj ?: return null
+                    val fromDev = cmdObj.str("from") ?: envelope.deviceId
+                    val target = cmdObj.str("target")
+                    val commandName = cmdObj.str("command") ?: cmdObj.str("cmd") ?: cmdObj.str("action") ?: return null
+                    val payload = ControlCommandPayload(
+                        command = commandName,
+                        target = target ?: "tv",
+                        positionMs = cmdObj.long("position_ms"),
+                        deltaMs = cmdObj.long("delta_ms"),
+                        volume = cmdObj.int("volume"),
+                        subtitleOffsetMs = cmdObj.long("subtitle_offset_ms") ?: cmdObj.long("offset_ms"),
+                        subtitleId = cmdObj.str("subtitle_id"),
+                        track = cmdObj.int("track"),
+                        index = cmdObj.int("index"),
+                        value = cmdObj.int("value")
+                    )
+                    MediaWsEvent.ControlCommand(payload, fromDev, target)
                 }
-                "handoff.request" -> {
-                    val payload = envelope.payload?.let {
-                        json.decodeFromJsonElement<HandoffRequestPayload>(it)
-                    } ?: return
-                    MediaWsEvent.HandoffRequest(payload, envelope.deviceId)
+                "handoff.start", "handoff.request" -> {
+                    val fromDev = obj?.str("from") ?: envelope.deviceId
+                    val target = obj?.str("target") ?: "tv"
+                    val streamUrl = obj?.str("stream_url") ?: obj?.str("url") ?: ""
+                    val titleId = obj?.str("imdb_id") ?: obj?.str("title_id") ?: ""
+                    val type = obj?.str("media_type") ?: obj?.str("type") ?: "movie"
+                    val offsetMs = obj?.long("subtitle_offset_ms") ?: obj?.long("offset_ms") ?: 0L
+                    val payload = HandoffRequestPayload(
+                        target = target,
+                        titleId = titleId,
+                        imdbId = titleId.takeIf { it.isNotBlank() },
+                        title = obj?.str("title") ?: "",
+                        type = type,
+                        mediaType = type,
+                        season = obj?.int("season")?.takeIf { it > 0 },
+                        episode = obj?.int("episode")?.takeIf { it > 0 },
+                        streamUrl = streamUrl,
+                        url = streamUrl.takeIf { it.isNotBlank() },
+                        positionMs = obj?.long("position_ms") ?: 0L,
+                        subtitleId = obj?.str("subtitle_id"),
+                        subtitleUrl = obj?.str("subtitle_url"),
+                        subtitleLang = obj?.str("subtitle_lang"),
+                        subtitleOffsetMs = offsetMs
+                    )
+                    MediaWsEvent.HandoffRequest(payload, fromDev)
                 }
                 "subtitle.sync_result" -> {
                     val payload = envelope.payload?.let {
@@ -225,15 +314,39 @@ class MediaWsClient(
                     MediaWsEvent.SubtitleSyncResult(payload)
                 }
                 "subtitle.switch" -> {
-                    val payload = envelope.payload?.let {
-                        json.decodeFromJsonElement<SubtitleSwitchPayload>(it)
-                    } ?: return
-                    MediaWsEvent.SubtitleSwitch(payload)
+                    val fromDev = obj?.str("from") ?: envelope.deviceId
+                    val target = obj?.str("target")
+                    val payload = SubtitleSwitchPayload(
+                        target = target ?: "tv",
+                        subtitleId = obj?.str("subtitle_id") ?: "",
+                        url = obj?.str("url") ?: obj?.str("subtitle_url"),
+                        lang = obj?.str("lang"),
+                        offsetMs = obj?.long("offset_ms") ?: 0L
+                    )
+                    MediaWsEvent.SubtitleSwitch(payload, fromDev, target)
+                }
+                "device.joined" -> {
+                    val devObj = obj?.get("device") as? JsonObject
+                    MediaWsEvent.DevicePresence(
+                        deviceId = devObj?.str("device_id") ?: "",
+                        role = devObj?.str("role"),
+                        joined = true
+                    )
+                }
+                "device.left" -> {
+                    MediaWsEvent.DevicePresence(
+                        deviceId = obj?.str("device_id") ?: "",
+                        role = obj?.str("role"),
+                        joined = false
+                    )
                 }
                 else -> MediaWsEvent.Raw(envelope)
             }
         }.getOrElse { MediaWsEvent.Raw(envelope) }
+    }
 
+    private fun handleIncoming(text: String) {
+        val event = parseIncomingEvent(text) ?: return
         _events.tryEmit(event)
     }
 

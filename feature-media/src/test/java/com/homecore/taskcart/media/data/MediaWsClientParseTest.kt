@@ -1,0 +1,185 @@
+package com.homecore.taskcart.media.data
+
+import com.homecore.taskcart.media.MediaAuthCredentials
+import com.homecore.taskcart.media.MediaAuthProvider
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class MediaWsClientParseTest {
+
+    private val client = MediaWsClient(
+        authProvider = object : MediaAuthProvider {
+            override suspend fun getCredentials() = MediaAuthCredentials(
+                serverUrl = "http://192.168.0.56:8090",
+                token = "test-token"
+            )
+        },
+        deviceId = "mobile-test"
+    )
+
+    @Test
+    fun parsesNestedPlaybackStatePlaying() {
+        val raw = """
+            {
+              "type": "playback.state",
+              "session_id": "samsung-tv-lan",
+              "ts": "2026-12-21T16:00:00Z",
+              "payload": {
+                "device_id": "samsung-tv-lan",
+                "state": {
+                  "imdb_id": "tt0133093",
+                  "media_type": "movie",
+                  "season": 0,
+                  "episode": 0,
+                  "title": "The Matrix",
+                  "stream_url": "https://cdn.example/matrix.mkv",
+                  "position_ms": 123000,
+                  "duration_ms": 8160000,
+                  "paused": false,
+                  "audio_lang": "eng",
+                  "subtitle_lang": "pt-BR",
+                  "subtitle_offset_ms": -250
+                }
+              }
+            }
+        """.trimIndent()
+
+        val event = client.parseIncomingEvent(raw) as MediaWsEvent.PlaybackState
+        assertEquals("samsung-tv-lan", event.fromDeviceId)
+        assertEquals("tt0133093", event.state.titleId)
+        assertEquals("movie", event.state.type)
+        assertEquals("The Matrix", event.state.title)
+        assertEquals("https://cdn.example/matrix.mkv", event.state.streamUrl)
+        assertEquals(123000L, event.state.positionMs)
+        assertEquals(8160000L, event.state.durationMs)
+        assertTrue(event.state.isPlaying)
+        assertEquals(-250L, event.state.subtitleOffsetMs)
+        assertEquals("eng", event.state.audioLang)
+        assertEquals("pt-BR", event.state.subtitleLang)
+        assertEquals(null, event.state.season)
+        assertEquals(null, event.state.episode)
+    }
+
+    @Test
+    fun parsesNestedPlaybackStatePaused() {
+        val raw = """
+            {
+              "type": "playback.state",
+              "payload": {
+                "device_id": "samsung-tv-lan",
+                "state": {
+                  "imdb_id": "tt0944947",
+                  "media_type": "series",
+                  "season": 1,
+                  "episode": 2,
+                  "stream_url": "https://cdn.example/got.mkv",
+                  "position_ms": 45000,
+                  "duration_ms": 3200000,
+                  "paused": true
+                }
+              }
+            }
+        """.trimIndent()
+
+        val event = client.parseIncomingEvent(raw) as MediaWsEvent.PlaybackState
+        assertFalse(event.state.isPlaying)
+        assertEquals(1, event.state.season)
+        assertEquals(2, event.state.episode)
+    }
+
+    @Test
+    fun parsesHandoffStartControlCmdSubtitleSwitchAndPresence() {
+        val handoffRaw = """
+            {
+              "type": "handoff.start",
+              "payload": {
+                "from": "web-1",
+                "target": "tv",
+                "imdb_id": "tt0133093",
+                "media_type": "movie",
+                "url": "https://cdn.example/matrix.mkv",
+                "subtitle_url": "https://subs.example/pt.srt",
+                "subtitle_lang": "pt-BR",
+                "position_ms": 50000,
+                "offset_ms": 300
+              }
+            }
+        """.trimIndent()
+        val handoff = client.parseIncomingEvent(handoffRaw) as MediaWsEvent.HandoffRequest
+        assertEquals("web-1", handoff.fromDeviceId)
+        assertEquals("tv", handoff.request.target)
+        assertEquals("tt0133093", handoff.request.titleId)
+        assertEquals("https://cdn.example/matrix.mkv", handoff.request.streamUrl)
+        assertEquals("https://subs.example/pt.srt", handoff.request.subtitleUrl)
+        assertEquals(300L, handoff.request.subtitleOffsetMs)
+
+        val cmdRaw = """
+            {
+              "type": "control.cmd",
+              "payload": {
+                "from": "mobile-1",
+                "target": "tv",
+                "command": "set_audio",
+                "track": 1,
+                "position_ms": 60000
+              }
+            }
+        """.trimIndent()
+        val cmd = client.parseIncomingEvent(cmdRaw) as MediaWsEvent.ControlCommand
+        assertEquals("mobile-1", cmd.fromDeviceId)
+        assertEquals("tv", cmd.target)
+        assertEquals("set_audio", cmd.command.command)
+        assertEquals(1, cmd.command.track)
+        assertEquals(60000L, cmd.command.positionMs)
+
+        val subRaw = """
+            {
+              "type": "subtitle.switch",
+              "payload": {
+                "from": "mobile-1",
+                "target": "tv",
+                "subtitle_id": "s1",
+                "url": "https://subs.example/en.srt",
+                "lang": "en",
+                "offset_ms": -100
+              }
+            }
+        """.trimIndent()
+        val sw = client.parseIncomingEvent(subRaw) as MediaWsEvent.SubtitleSwitch
+        assertEquals("mobile-1", sw.fromDeviceId)
+        assertEquals("tv", sw.target)
+        assertEquals("https://subs.example/en.srt", sw.switch.url)
+        assertEquals(-100L, sw.switch.offsetMs)
+
+        val joinedRaw = """
+            {
+              "type": "device.joined",
+              "payload": {
+                "device": {
+                  "device_id": "samsung-tv-lan",
+                  "role": "tv"
+                }
+              }
+            }
+        """.trimIndent()
+        val joined = client.parseIncomingEvent(joinedRaw) as MediaWsEvent.DevicePresence
+        assertEquals("samsung-tv-lan", joined.deviceId)
+        assertEquals("tv", joined.role)
+        assertTrue(joined.joined)
+
+        val leftRaw = """
+            {
+              "type": "device.left",
+              "payload": {
+                "device_id": "samsung-tv-lan",
+                "role": "tv"
+              }
+            }
+        """.trimIndent()
+        val left = client.parseIncomingEvent(leftRaw) as MediaWsEvent.DevicePresence
+        assertEquals("samsung-tv-lan", left.deviceId)
+        assertFalse(left.joined)
+    }
+}

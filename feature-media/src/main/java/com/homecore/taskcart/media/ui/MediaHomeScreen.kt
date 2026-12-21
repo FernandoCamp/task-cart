@@ -2,8 +2,10 @@ package com.homecore.taskcart.media.ui
 
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.PaddingValues
@@ -32,6 +34,7 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
@@ -307,23 +310,59 @@ fun MediaHomeScreen(
                 IconButton(onClick = onSearchClick) {
                     Icon(Icons.Default.Search, contentDescription = "Buscar", tint = Color.White)
                 }
-                Box {
-                    IconButton(onClick = onCastClick) {
-                        Icon(
-                            imageVector = if (state.isCastRemoteMode) Icons.Default.CastConnected else Icons.Default.Cast,
-                            contentDescription = "TV",
-                            tint = if (state.isCastRemoteMode) MediaTokens.AccentIndigoBright else Color.White
+                if (state.isCastRemoteMode) {
+                    Surface(
+                        color = MediaTokens.AccentSoft,
+                        shape = CircleShape,
+                        border = BorderStroke(1.dp, MediaTokens.AccentIndigoBright),
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .clickable(onClick = onCastClick)
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(7.dp)
+                                    .clip(CircleShape)
+                                    .background(if (state.tvOnline || state.wsConnected) MediaTokens.Success else MediaTokens.TextMuted)
+                            )
+                            Icon(
+                                imageVector = Icons.Default.CastConnected,
+                                contentDescription = "TV conectada",
+                                tint = MediaTokens.AccentIndigoBright,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Text(
+                                text = "TV",
+                                color = MediaTokens.AccentTint,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+                } else {
+                    Box {
+                        IconButton(onClick = onCastClick) {
+                            Icon(
+                                imageVector = Icons.Default.Cast,
+                                contentDescription = "TV",
+                                tint = Color.White
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.TopEnd)
+                                .padding(top = 10.dp, end = 10.dp)
+                                .size(8.dp)
+                                .clip(CircleShape)
+                                .background(if (state.tvOnline) MediaTokens.Success else if (state.wsConnected) MediaTokens.AccentIndigoBright else MediaTokens.TextMuted)
+                                .border(1.5.dp, MediaTokens.BgObsidian, CircleShape)
                         )
                     }
-                    Box(
-                        modifier = Modifier
-                            .align(Alignment.TopEnd)
-                            .padding(top = 10.dp, end = 10.dp)
-                            .size(8.dp)
-                            .clip(CircleShape)
-                            .background(if (state.wsConnected) MediaTokens.Success else MediaTokens.TextMuted)
-                            .border(1.5.dp, MediaTokens.BgObsidian, CircleShape)
-                    )
                 }
             }
         }

@@ -52,5 +52,6 @@ dependencies {
     implementation(libs.androidx.glance.material3)
     implementation(libs.dev.jdtech.mpv.libmpv)
 
+    testImplementation(libs.junit)
     debugImplementation(libs.androidx.ui.tooling)
 }

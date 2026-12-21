@@ -94,6 +94,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
@@ -107,6 +108,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import coil.compose.AsyncImage
 import com.homecore.taskcart.media.data.MediaEpisode
 import com.homecore.taskcart.media.data.MediaStream
 import kotlinx.coroutines.delay
@@ -166,7 +168,7 @@ fun PersistentVideoStage(
     val configuration = LocalConfiguration.current
     val isPhysicalLandscape = configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
     val isInPip = isInSystemPip || isMiniPlayer
-    val activeFullscreen = !isInPip && (isFullscreen || isPhysicalLandscape)
+    val activeFullscreen = !isInPip && !state.isCastRemoteMode && (isFullscreen || isPhysicalLandscape)
     var forcePortraitTick by remember { mutableIntStateOf(0) }
 
     val handleExitFullscreen: () -> Unit = {
@@ -282,8 +284,12 @@ fun PersistentVideoStage(
     val anySheetOpen = showAudioSheet || showSubsSheet || showSpeedSheet || showSourcesSheet || showEpisodesSheet ||
         showAudioSheetExternal || showSubsSheetExternal || showSpeedSheetExternal || showSourcesSheetExternal
 
-    LaunchedEffect(controlsVisible, isPlaying, interactionTick, isScrubbing, anySheetOpen) {
-        if (controlsVisible && isPlaying && !isScrubbing && !anySheetOpen && !isInPip) {
+    LaunchedEffect(state.isCastRemoteMode) {
+        if (state.isCastRemoteMode) controlsVisible = true
+    }
+
+    LaunchedEffect(controlsVisible, isPlaying, state.isCastRemoteMode, interactionTick, isScrubbing, anySheetOpen) {
+        if (controlsVisible && isPlaying && !state.isCastRemoteMode && !isScrubbing && !anySheetOpen && !isInPip) {
             delay(3200L)
             controlsVisible = false
         }
@@ -292,15 +298,21 @@ fun PersistentVideoStage(
     // Auto-play next episode countdown & seamless auto-advance when near end
     var nextEpDismissedForUrl by remember { mutableStateOf<String?>(null) }
     var autoAdvancedForUrl by remember { mutableStateOf<String?>(null) }
+    val activeMediaUrl = if (state.isCastRemoteMode) {
+        state.castStreamUrl ?: state.remotePlaybackState?.streamUrl
+    } else {
+        state.playerState.activeUrl
+    }
     val remainingMs = (durationMs - positionMs).coerceAtLeast(0L)
     val showNextEpCountdown = !isInPip &&
         nextEpisode != null &&
         durationMs > 60_000L &&
         remainingMs in 1L..12_000L &&
-        nextEpDismissedForUrl != state.playerState.activeUrl
+        nextEpDismissedForUrl != activeMediaUrl
 
-    LaunchedEffect(state.config.autoPlayNext, nextEpisode?.id, state.playerState.activeUrl, remainingMs, durationMs) {
-        val url = state.playerState.activeUrl ?: return@LaunchedEffect
+    LaunchedEffect(state.config.autoPlayNext, state.isCastRemoteMode, nextEpisode?.id, activeMediaUrl, remainingMs, durationMs) {
+        if (state.isCastRemoteMode) return@LaunchedEffect
+        val url = activeMediaUrl ?: return@LaunchedEffect
         if (state.config.autoPlayNext &&
             nextEpisode != null &&
             durationMs > 60_000L &&
@@ -320,14 +332,16 @@ fun PersistentVideoStage(
         modifier = Modifier
             .fillMaxSize()
             .background(Color.Black)
-            .pointerInput(isLocked, isInPip, isMiniPlayer, activeFullscreen) {
+            .pointerInput(isLocked, isInPip, isMiniPlayer, activeFullscreen, state.isCastRemoteMode) {
                 if (isMiniPlayer) {
                     detectTapGestures(onTap = { onExpand() })
                     return@pointerInput
                 }
                 detectTapGestures(
                     onTap = {
-                        controlsVisible = !controlsVisible
+                        if (!state.isCastRemoteMode) {
+                            controlsVisible = !controlsVisible
+                        }
                         interactionTick++
                     },
                     onDoubleTap = { offset ->
@@ -344,7 +358,7 @@ fun PersistentVideoStage(
                         interactionTick++
                     },
                     onLongPress = {
-                        if (isLocked || isInPip || !isPlaying) return@detectTapGestures
+                        if (state.isCastRemoteMode || isLocked || isInPip || !isPlaying) return@detectTapGestures
                         speedBeforeBoost = state.playerState.speed
                         speedBoostActive = true
                         onSetSpeed(2.0f)
@@ -352,14 +366,14 @@ fun PersistentVideoStage(
                     },
                     onPress = {
                         tryAwaitRelease()
-                        if (speedBoostActive) {
+                        if (!state.isCastRemoteMode && speedBoostActive) {
                             speedBoostActive = false
                             onSetSpeed(speedBeforeBoost)
                         }
                     }
                 )
             }
-            .pointerInput(isLocked, isInPip, isMiniPlayer, activeFullscreen) {
+            .pointerInput(isLocked, isInPip, isMiniPlayer, activeFullscreen, state.isCastRemoteMode) {
                 if (isLocked || isInPip || isMiniPlayer) return@pointerInput
                 var accumY = 0f
                 var triggered = false
@@ -371,7 +385,7 @@ fun PersistentVideoStage(
                     onVerticalDrag = { _, dragAmount ->
                         accumY += dragAmount
                         if (!triggered) {
-                            if (accumY < -95f && !activeFullscreen) {
+                            if (accumY < -95f && !activeFullscreen && !state.isCastRemoteMode) {
                                 triggered = true
                                 onSetFullscreen(true)
                             } else if (accumY > 95f) {
@@ -379,7 +393,7 @@ fun PersistentVideoStage(
                                 if (activeFullscreen) {
                                     handleExitFullscreen()
                                 } else {
-                                    controlsVisible = false
+                                    if (!state.isCastRemoteMode) controlsVisible = false
                                     onMinimize()
                                 }
                             }
@@ -419,26 +433,44 @@ fun PersistentVideoStage(
                 }
             )
         } else {
-            Column(
-                modifier = Modifier.align(Alignment.Center),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                Icon(
-                    Icons.Default.CastConnected,
-                    contentDescription = null,
-                    tint = MediaTokens.AccentIndigoBright,
-                    modifier = Modifier.size(if (isMiniPlayer) 24.dp else 44.dp)
-                )
-                if (!isMiniPlayer) {
-                    Text("Reproduzindo na TV", color = Color.White, fontWeight = FontWeight.SemiBold)
-                    Text(
-                        formatMediaTime(positionMs),
-                        fontSize = 26.sp,
-                        fontFamily = FontFamily.Monospace,
-                        fontWeight = FontWeight.Bold,
-                        color = MediaTokens.AccentTint
+            val artUrl = state.selectedTitle?.backdropUrl ?: state.selectedTitle?.posterUrl
+            Box(modifier = Modifier.fillMaxSize().background(MediaTokens.BgObsidian)) {
+                if (!artUrl.isNullOrBlank()) {
+                    AsyncImage(
+                        model = artUrl,
+                        contentDescription = null,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize()
                     )
+                }
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(
+                            Brush.verticalGradient(
+                                0f to Color(0x9908090D),
+                                0.5f to Color(0xB308090D),
+                                1f to Color(0xEC08090D)
+                            )
+                        )
+                )
+                if (isMiniPlayer) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.Center)
+                            .size(38.dp)
+                            .clip(CircleShape)
+                            .background(Color(0xAA08090D))
+                            .border(1.dp, MediaTokens.AccentIndigoBright, CircleShape),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            Icons.Default.CastConnected,
+                            contentDescription = "Na TV",
+                            tint = MediaTokens.AccentIndigoBright,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
                 }
             }
         }
@@ -624,6 +656,34 @@ fun PersistentVideoStage(
                                 )
                             }
                         }
+                    } else if (state.isCastRemoteMode) {
+                        Spacer(Modifier.weight(1f))
+                        Surface(
+                            color = Color(0xCC0D1018),
+                            shape = CircleShape,
+                            border = BorderStroke(1.dp, MediaTokens.AccentIndigoBright)
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(7.dp)
+                                        .clip(CircleShape)
+                                        .background(if (durationMs > 0L) MediaTokens.Success else MediaTokens.AccentIndigoBright)
+                                )
+                                Text(
+                                    text = if (durationMs > 0L) "Transmitindo na TV" else "Conectando à TV...",
+                                    color = Color.White,
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1
+                                )
+                            }
+                        }
+                        Spacer(Modifier.weight(1f))
                     } else {
                         Spacer(Modifier.weight(1f))
                     }
@@ -635,13 +695,15 @@ fun PersistentVideoStage(
                             modifier = Modifier.size(20.dp)
                         )
                     }
-                    if (activeFullscreen) {
+                    if (activeFullscreen && !state.isCastRemoteMode) {
                         IconButton(onClick = { isLocked = true; controlsVisible = true }) {
                             Icon(Icons.Default.LockOpen, contentDescription = "Bloquear", tint = Color.White, modifier = Modifier.size(20.dp))
                         }
                     }
-                    IconButton(onClick = onEnterPip) {
-                        Icon(Icons.Default.PictureInPictureAlt, contentDescription = "PiP", tint = Color.White, modifier = Modifier.size(20.dp))
+                    if (!state.isCastRemoteMode) {
+                        IconButton(onClick = onEnterPip) {
+                            Icon(Icons.Default.PictureInPictureAlt, contentDescription = "PiP", tint = Color.White, modifier = Modifier.size(20.dp))
+                        }
                     }
                 }
 
@@ -649,7 +711,7 @@ fun PersistentVideoStage(
                 Row(
                     modifier = Modifier.align(Alignment.Center),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(if (activeFullscreen) 36.dp else 24.dp)
+                    horizontalArrangement = Arrangement.spacedBy(if (activeFullscreen) 36.dp else 20.dp)
                 ) {
                     IconButton(
                         onClick = { onSeekBy(-10_000L); interactionTick++ },
@@ -662,19 +724,31 @@ fun PersistentVideoStage(
                     }
                     Box(
                         modifier = Modifier
-                            .size(if (activeFullscreen) 66.dp else 56.dp)
+                            .size(if (activeFullscreen) 66.dp else if (state.isCastRemoteMode) 62.dp else 56.dp)
                             .clip(CircleShape)
-                            .background(Color(0xB808090D))
-                            .border(1.5.dp, Color(0x55FFFFFF), CircleShape)
+                            .background(if (state.isCastRemoteMode) Color(0xCC11131A) else Color(0xB808090D))
+                            .border(
+                                if (state.isCastRemoteMode) 2.dp else 1.5.dp,
+                                if (state.isCastRemoteMode) MediaTokens.AccentIndigoBright else Color(0x55FFFFFF),
+                                CircleShape
+                            )
                             .clickable { onTogglePlayPause(); interactionTick++ },
                         contentAlignment = Alignment.Center
                     ) {
-                        Icon(
-                            imageVector = if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
-                            contentDescription = if (isPlaying) "Pausar" else "Play",
-                            tint = Color.White,
-                            modifier = Modifier.size(if (activeFullscreen) 34.dp else 30.dp)
-                        )
+                        if (state.isCastRemoteMode && state.isLoading) {
+                            CircularProgressIndicator(
+                                color = MediaTokens.AccentIndigoBright,
+                                strokeWidth = 2.5.dp,
+                                modifier = Modifier.size(26.dp)
+                            )
+                        } else {
+                            Icon(
+                                imageVector = if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
+                                contentDescription = if (isPlaying) "Pausar" else "Play",
+                                tint = Color.White,
+                                modifier = Modifier.size(if (activeFullscreen) 34.dp else 32.dp)
+                            )
+                        }
                     }
                     IconButton(
                         onClick = { onSeekBy(10_000L); interactionTick++ },
@@ -684,6 +758,17 @@ fun PersistentVideoStage(
                             .background(Color(0x6608090D))
                     ) {
                         Icon(Icons.Default.Forward10, contentDescription = "+10s", tint = Color.White, modifier = Modifier.size(if (activeFullscreen) 28.dp else 24.dp))
+                    }
+                    if (state.isCastRemoteMode && nextEpisode != null) {
+                        IconButton(
+                            onClick = { onPlayNextEpisode(); interactionTick++ },
+                            modifier = Modifier
+                                .size(40.dp)
+                                .clip(CircleShape)
+                                .background(Color(0x6608090D))
+                        ) {
+                            Icon(Icons.Default.SkipNext, contentDescription = "Próximo episódio", tint = Color.White, modifier = Modifier.size(22.dp))
+                        }
                     }
                 }
 
@@ -754,19 +839,21 @@ fun PersistentVideoStage(
                                     Icon(Icons.Default.Tune, contentDescription = "Fontes", tint = Color.White, modifier = Modifier.size(19.dp))
                                 }
                             }
-                            IconButton(
-                                onClick = {
-                                    if (activeFullscreen) handleExitFullscreen() else onSetFullscreen(true)
-                                    interactionTick++
-                                },
-                                modifier = Modifier.size(34.dp)
-                            ) {
-                                Icon(
-                                    imageVector = if (activeFullscreen) Icons.Default.FullscreenExit else Icons.Default.Fullscreen,
-                                    contentDescription = if (activeFullscreen) "Sair" else "Tela cheia",
-                                    tint = Color.White,
-                                    modifier = Modifier.size(22.dp)
-                                )
+                            if (!state.isCastRemoteMode) {
+                                IconButton(
+                                    onClick = {
+                                        if (activeFullscreen) handleExitFullscreen() else onSetFullscreen(true)
+                                        interactionTick++
+                                    },
+                                    modifier = Modifier.size(34.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = if (activeFullscreen) Icons.Default.FullscreenExit else Icons.Default.Fullscreen,
+                                        contentDescription = if (activeFullscreen) "Sair" else "Tela cheia",
+                                        tint = Color.White,
+                                        modifier = Modifier.size(22.dp)
+                                    )
+                                }
                             }
                         }
                     }
@@ -829,16 +916,22 @@ fun PersistentVideoStage(
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 Text("Faixa de Áudio", style = MaterialTheme.typography.titleLarge, color = Color.White)
-                if (state.playerState.audioTracks.isEmpty()) {
+                val sheetAudioTracks = if (state.isCastRemoteMode) state.castAudioTracks else state.playerState.audioTracks
+                val sheetSelectedAudioId = if (state.isCastRemoteMode) state.castSelectedAudioTrackId else state.playerState.selectedAudioTrackId
+                if (sheetAudioTracks.isEmpty()) {
                     Text(
-                        text = "Áudio automático ativo (Original → Inglês → Português).",
+                        text = if (state.isCastRemoteMode) {
+                            "Carregando faixas de áudio da transmissão na TV..."
+                        } else {
+                            "Áudio automático ativo (Original → Inglês → Português)."
+                        },
                         style = MaterialTheme.typography.bodyMedium,
                         color = MediaTokens.TextMuted,
                         modifier = Modifier.padding(vertical = 12.dp)
                     )
                 } else {
-                    state.playerState.audioTracks.forEach { track ->
-                        val active = track.selected || track.id == state.playerState.selectedAudioTrackId
+                    sheetAudioTracks.forEach { track ->
+                        val active = track.selected || track.id == sheetSelectedAudioId
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -878,11 +971,12 @@ fun PersistentVideoStage(
             ) {
                 Text("Legendas", style = MaterialTheme.typography.titleLarge, color = Color.White)
 
-                val embeddedList = state.playerState.embeddedSubTracks
+                val embeddedList = if (state.isCastRemoteMode) state.castEmbeddedSubTracks else state.playerState.embeddedSubTracks
+                val activeEmbeddedSubId = if (state.isCastRemoteMode) state.castActiveEmbeddedSubId else state.playerState.activeEmbeddedSubId
                 if (embeddedList.isNotEmpty()) {
                     Text("EMBUTIDAS NO VÍDEO (SYNC EXATO)", style = MaterialTheme.typography.labelSmall, color = MediaTokens.AccentTint)
                     embeddedList.forEach { sub ->
-                        val active = state.playerState.activeEmbeddedSubId == sub.id
+                        val active = activeEmbeddedSubId == sub.id
                         val langLabel = when (sub.lang?.lowercase()) {
                             "eng", "en" -> "Inglês"
                             "por", "pob", "pt" -> "Português"
@@ -923,7 +1017,7 @@ fun PersistentVideoStage(
                 state.subtitleGroups.keys.forEach { normLang ->
                     val list = state.subtitleGroups[normLang].orEmpty()
                     val idx = state.subtitleGroupIdx[normLang] ?: 0
-                    val selected = state.playerState.activeEmbeddedSubId == null && state.activeSubNormLang == normLang && state.activeSubtitle != null
+                    val selected = activeEmbeddedSubId == null && state.activeSubNormLang == normLang && state.activeSubtitle != null
                     val name = when (normLang) { "en" -> "Inglês"; "pt" -> "Português"; else -> normLang.uppercase() }
                     Row(
                         modifier = Modifier
@@ -957,7 +1051,7 @@ fun PersistentVideoStage(
                     }
                 }
 
-                val isOff = state.activeSubtitle == null && state.playerState.activeEmbeddedSubId == null
+                val isOff = state.activeSubtitle == null && activeEmbeddedSubId == null
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -1058,7 +1152,11 @@ fun PersistentVideoStage(
         SourcesBottomSheet(
             streams = state.streams,
             isLoading = state.isLoadingStreams,
-            activeUrl = state.playerState.activeUrl,
+            activeUrl = if (state.isCastRemoteMode) {
+                state.castStreamUrl ?: state.remotePlaybackState?.streamUrl
+            } else {
+                state.playerState.activeUrl
+            },
             onDismiss = { showSourcesSheet = false; onDismissSourcesSheetExternal() },
             onSelectStream = onPlayStream
         )
@@ -1220,21 +1318,25 @@ fun WatchPortraitDetailsColumn(
                 }
                 item { WatchActionPill(Icons.Default.Audiotrack, "Áudio", onClick = onOpenAudio) }
                 item { WatchActionPill(Icons.Default.Subtitles, "Legendas", onClick = onOpenSubs) }
-                item {
-                    val spdLabel = if (state.playerState.speed % 1f == 0f) "${state.playerState.speed.toInt()}.0x" else "${state.playerState.speed}x"
-                    WatchActionPill(Icons.Default.Speed, spdLabel, onClick = onOpenSpeed)
+                if (!state.isCastRemoteMode) {
+                    item {
+                        val spdLabel = if (state.playerState.speed % 1f == 0f) "${state.playerState.speed.toInt()}.0x" else "${state.playerState.speed}x"
+                        WatchActionPill(Icons.Default.Speed, spdLabel, onClick = onOpenSpeed)
+                    }
                 }
                 item { WatchActionPill(Icons.Default.Tune, "Fontes", onClick = onOpenSources) }
                 item {
                     WatchActionPill(
                         icon = if (state.isCastRemoteMode) Icons.Default.CastConnected else Icons.Default.Cast,
-                        label = "TV",
+                        label = if (state.isCastRemoteMode) "TV · Conectada" else "TV",
                         highlighted = state.isCastRemoteMode,
                         onClick = onToggleCast
                     )
                 }
-                item { WatchActionPill(Icons.Default.PictureInPictureAlt, "PiP", onClick = onEnterPip) }
-                item { WatchActionPill(Icons.Default.Fullscreen, "Tela cheia", onClick = onEnterFullscreen) }
+                if (!state.isCastRemoteMode) {
+                    item { WatchActionPill(Icons.Default.PictureInPictureAlt, "PiP", onClick = onEnterPip) }
+                    item { WatchActionPill(Icons.Default.Fullscreen, "Tela cheia", onClick = onEnterFullscreen) }
+                }
             }
             Spacer(Modifier.height(14.dp))
         }

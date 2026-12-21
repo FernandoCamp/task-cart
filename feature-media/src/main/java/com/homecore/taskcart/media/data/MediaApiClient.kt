@@ -1,6 +1,8 @@
 package com.homecore.taskcart.media.data
 
 import com.homecore.taskcart.media.MediaAuthProvider
+import com.homecore.taskcart.media.player.AudioTrackInfo
+import com.homecore.taskcart.media.player.SubtitleTrackInfo
 import java.io.IOException
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.Dispatchers
@@ -108,6 +110,32 @@ private data class BackendSubtitleItem(
     val source: String? = null,
     val label: String? = null,
     @SerialName("is_hearing_impaired") val isHearingImpaired: Boolean = false
+)
+
+@Serializable
+private data class BackendProbeAudioTrack(
+    val index: Int = 0,
+    @SerialName("stream_index") val streamIndex: Int = 0,
+    val codec: String = "",
+    val channels: Int? = null,
+    val language: String = "und",
+    val title: String = ""
+)
+
+@Serializable
+private data class BackendProbeSubtitleTrack(
+    @SerialName("stream_index") val streamIndex: Int = 0,
+    val codec: String = "",
+    val language: String = "und",
+    val title: String = ""
+)
+
+@Serializable
+private data class BackendProbeResponse(
+    @SerialName("video_codec") val videoCodec: String? = null,
+    @SerialName("duration_sec") val durationSec: Double? = null,
+    @SerialName("audio_tracks") val audioTracks: List<BackendProbeAudioTrack> = emptyList(),
+    @SerialName("subtitle_tracks") val subtitleTracks: List<BackendProbeSubtitleTrack> = emptyList()
 )
 
 class MediaApiClient(
@@ -389,6 +417,57 @@ class MediaApiClient(
     suspend fun triggerSubtitleSync(request: MediaSubtitleSyncRequest) = withContext(Dispatchers.IO) {
         val payload = json.encodeToString(request)
         execute(path = "/api/media/subtitles/sync", method = "POST", bodyJson = payload)
+    }
+
+    suspend fun getDevices(): List<MediaDeviceInfo> = withContext(Dispatchers.IO) {
+        val body = execute(path = "/api/media/devices", method = "GET")
+        val root = runCatching { json.parseToJsonElement(body) as? JsonObject }.getOrNull()
+        val arr = root?.get("devices") as? JsonArray ?: return@withContext emptyList()
+        arr.mapNotNull { elem ->
+            val obj = elem as? JsonObject ?: return@mapNotNull null
+            val deviceId = obj.str("device_id") ?: return@mapNotNull null
+            val role = obj.str("role") ?: "unknown"
+            val playbackObj = obj["playback"] as? JsonObject
+            MediaDeviceInfo(
+                deviceId = deviceId,
+                role = role,
+                playback = playbackObj?.let(::parsePlaybackStateObject)
+            )
+        }
+    }
+
+    suspend fun probeStream(url: String): MediaProbeResult = withContext(Dispatchers.IO) {
+        val body = execute(
+            path = "/api/media/probe",
+            method = "GET",
+            queryParams = mapOf("url" to url)
+        )
+        val probe = json.decodeFromString<BackendProbeResponse>(body)
+        MediaProbeResult(
+            durationMs = ((probe.durationSec ?: 0.0) * 1000.0).toLong().coerceAtLeast(0L),
+            videoCodec = probe.videoCodec,
+            audioTracks = probe.audioTracks.map { a ->
+                val detail = listOfNotNull(
+                    a.title.takeIf { it.isNotBlank() },
+                    a.codec.uppercase().takeIf { it.isNotBlank() },
+                    a.channels?.let { "${it}ch" }
+                ).joinToString(" · ")
+                AudioTrackInfo(
+                    id = a.index,
+                    lang = a.language.takeIf { it.isNotBlank() },
+                    title = detail.ifBlank { null },
+                    selected = a.index == 0
+                )
+            },
+            subtitleTracks = probe.subtitleTracks.mapIndexed { idx, s ->
+                SubtitleTrackInfo(
+                    id = idx,
+                    lang = s.language.takeIf { it.isNotBlank() },
+                    title = s.title.takeIf { it.isNotBlank() },
+                    codec = s.codec.takeIf { it.isNotBlank() }
+                )
+            }
+        )
     }
 
     private fun parseBackendConfig(raw: String): MediaConfig {

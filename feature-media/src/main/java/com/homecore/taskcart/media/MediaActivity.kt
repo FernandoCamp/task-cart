@@ -55,8 +55,16 @@ class MediaActivity : ComponentActivity() {
 
         mediaNotifier = MediaPlaybackNotifier(
             context = applicationContext,
-            onPlay = { if (!mediaViewModel.uiState.value.playerState.isPlaying) mediaViewModel.togglePlayPause() },
-            onPause = { if (mediaViewModel.uiState.value.playerState.isPlaying) mediaViewModel.togglePlayPause() },
+            onPlay = {
+                val st = mediaViewModel.uiState.value
+                val playing = if (st.isCastRemoteMode) st.remotePlaybackState?.isPlaying == true else st.playerState.isPlaying
+                if (!playing) mediaViewModel.togglePlayPause()
+            },
+            onPause = {
+                val st = mediaViewModel.uiState.value
+                val playing = if (st.isCastRemoteMode) st.remotePlaybackState?.isPlaying == true else st.playerState.isPlaying
+                if (playing) mediaViewModel.togglePlayPause()
+            },
             onSeekBy = { delta -> mediaViewModel.seekBy(delta) },
             onSeekTo = { pos -> mediaViewModel.seekTo(pos) },
             onStop = { mediaViewModel.closeMiniPlayer() }
@@ -65,22 +73,27 @@ class MediaActivity : ComponentActivity() {
         lifecycleScope.launch {
             mediaViewModel.uiState.collect { st ->
                 val snap = st.playerState
-                val active = (!snap.activeUrl.isNullOrBlank() || st.isCastRemoteMode) &&
+                val active = (!snap.activeUrl.isNullOrBlank() || st.hasActiveCastPlayback) &&
                     (st.screen == com.homecore.taskcart.media.ui.MediaScreen.PLAYER || st.isMiniPlayer || isInSystemPip)
                 val isPlaying = if (st.isCastRemoteMode) st.remotePlaybackState?.isPlaying == true else snap.isPlaying
 
-                // Keep screen awake whenever video is actively playing
-                if (active && isPlaying) {
+                // Keep screen awake whenever video is actively playing locally on the phone
+                if (active && isPlaying && !st.isCastRemoteMode) {
                     window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                 } else {
                     window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                 }
 
                 // Publish playback state to Android OS Media Controls & notification shade
-                val title = st.selectedTitle?.title.orEmpty()
-                val subtitle = st.selectedEpisode?.let { "T${it.season}:E${it.episode} · ${it.title}" }.orEmpty()
-                val posMs = if (st.isCastRemoteMode) st.remotePlaybackState?.positionMs ?: snap.positionMs else snap.positionMs
-                val durMs = if (st.isCastRemoteMode) st.remotePlaybackState?.durationMs ?: snap.durationMs else snap.durationMs
+                val title = st.selectedTitle?.title ?: st.remotePlaybackState?.title.orEmpty()
+                val rawSubtitle = st.selectedEpisode?.let { "T${it.season}:E${it.episode} · ${it.title}" }.orEmpty()
+                val subtitle = if (st.isCastRemoteMode) {
+                    if (rawSubtitle.isNotBlank()) "Na TV · $rawSubtitle" else "Na TV Samsung"
+                } else {
+                    rawSubtitle
+                }
+                val posMs = if (st.isCastRemoteMode) st.remotePlaybackState?.positionMs ?: 0L else snap.positionMs
+                val durMs = if (st.isCastRemoteMode) st.remotePlaybackState?.durationMs ?: 0L else snap.durationMs
                 mediaNotifier?.update(
                     active = active,
                     title = title,
@@ -88,7 +101,7 @@ class MediaActivity : ComponentActivity() {
                     isPlaying = isPlaying,
                     positionMs = posMs,
                     durationMs = durMs,
-                    speed = snap.speed
+                    speed = if (st.isCastRemoteMode) 1.0f else snap.speed
                 )
             }
         }
@@ -123,6 +136,7 @@ class MediaActivity : ComponentActivity() {
 
     private fun enterPipIfPlaying(force: Boolean = false) {
         val st = mediaViewModel.uiState.value
+        if (st.isCastRemoteMode) return
         val snap = st.playerState
         val playerOpen = st.screen == com.homecore.taskcart.media.ui.MediaScreen.PLAYER || st.isMiniPlayer
         if (!playerOpen) return

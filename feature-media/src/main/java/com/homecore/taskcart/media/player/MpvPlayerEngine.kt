@@ -61,6 +61,7 @@ interface MediaPlayerEngine {
     fun load(url: String, headers: Map<String, String> = emptyMap(), startPositionMs: Long = 0L)
     fun play()
     fun pause()
+    fun stop() {}
     fun seekTo(positionMs: Long)
     fun seekBy(deltaMs: Long)
     fun setSpeed(speed: Float) {}
@@ -341,6 +342,32 @@ class MpvPlayerEngine(
     override fun pause() {
         if (initialized) runCatching { MPVLib.setPropertyBoolean("pause", true) }
         _state.value = _state.value.copy(isPlaying = false)
+    }
+
+    override fun stop() {
+        pendingUrl = null
+        pendingStartMs = 0L
+        fileLoaded = false
+        awaitingStartFile = false
+        if (initialized) {
+            runCatching {
+                MPVLib.command(arrayOf("stop"))
+                MPVLib.setPropertyBoolean("pause", true)
+            }.onFailure { err ->
+                Log.w(TAG, "stop erro: ${err.message}")
+            }
+        }
+        _state.value = _state.value.copy(
+            isPlaying = false,
+            activeUrl = null,
+            positionMs = 0L,
+            durationMs = 0L,
+            audioTracks = emptyList(),
+            selectedAudioTrackId = null,
+            embeddedSubTracks = emptyList(),
+            activeEmbeddedSubId = null,
+            statusMessage = null
+        )
     }
 
     override fun seekTo(positionMs: Long) {

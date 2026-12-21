@@ -22,8 +22,10 @@ import com.homecore.taskcart.media.data.PlaybackStatePayload
 import com.homecore.taskcart.media.data.SubtitleSwitchPayload
 import com.homecore.taskcart.media.data.WatchHistoryEntry
 import com.homecore.taskcart.media.data.WatchProgressUpdate
+import com.homecore.taskcart.media.player.AudioTrackInfo
 import com.homecore.taskcart.media.player.MediaPlayerEngine
 import com.homecore.taskcart.media.player.PlayerSnapshot
+import com.homecore.taskcart.media.player.SubtitleTrackInfo
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
@@ -75,6 +77,12 @@ data class MediaUiState(
     val config: MediaConfig = MediaConfig(),
     val deviceResolutionTier: Int = 1080,
     val isCastRemoteMode: Boolean = false,
+    val castStreamUrl: String? = null,
+    val castAudioTracks: List<AudioTrackInfo> = emptyList(),
+    val castSelectedAudioTrackId: Int? = null,
+    val castEmbeddedSubTracks: List<SubtitleTrackInfo> = emptyList(),
+    val castActiveEmbeddedSubId: Int? = null,
+    val tvOnline: Boolean = false,
     val isMiniPlayer: Boolean = false,
     val isFullscreenLandscape: Boolean = false,
     val isNextEpisodePreloaded: Boolean = false,
@@ -82,7 +90,10 @@ data class MediaUiState(
     val wsConnected: Boolean = false,
     val remotePlaybackState: PlaybackStatePayload? = null,
     val playerState: PlayerSnapshot = PlayerSnapshot()
-)
+) {
+    val hasActiveCastPlayback: Boolean
+        get() = isCastRemoteMode && (!castStreamUrl.isNullOrBlank() || !remotePlaybackState?.streamUrl.isNullOrBlank())
+}
 
 class MediaViewModel(
     private val api: MediaApiClient,
@@ -105,6 +116,8 @@ class MediaViewModel(
     private var preloadJob: Job? = null
     private var preloadedNext: PreloadedNextEpisode? = null
     private var preloadingNextKey: String? = null
+    private var lastCastHandoffAtMs: Long = 0L
+    private var castProbeJob: Job? = null
 
     private data class PreloadedNextEpisode(
         val key: String,
@@ -126,6 +139,7 @@ class MediaViewModel(
     init {
         observeWs()
         observePlayer()
+        observeRemoteTicker()
         wsClient.connect()
         loadHome()
     }
@@ -189,22 +203,261 @@ class MediaViewModel(
         )
     }
 
+    private fun observeRemoteTicker() {
+        viewModelScope.launch {
+            while (true) {
+                delay(1_000L)
+                val st = _uiState.value
+                val remote = st.remotePlaybackState
+                if (st.isCastRemoteMode && remote != null && remote.isPlaying) {
+                    val maxDur = remote.durationMs
+                    val nextPos = if (maxDur > 0L) (remote.positionMs + 1_000L).coerceAtMost(maxDur) else remote.positionMs + 1_000L
+                    _uiState.update { cur ->
+                        val r = cur.remotePlaybackState ?: return@update cur
+                        if (!cur.isCastRemoteMode || !r.isPlaying) return@update cur
+                        cur.copy(remotePlaybackState = r.copy(positionMs = nextPos))
+                    }
+                    if (maxDur >= 60_000L && nextPos >= (maxDur * 80L) / 100L) {
+                        maybePreloadNextEpisode()
+                    }
+                }
+            }
+        }
+    }
+
+    private fun refreshTvPresence() {
+        viewModelScope.launch {
+            runCatching { api.getDevices() }.onSuccess { devices ->
+                val online = devices.any {
+                    it.role.equals("tv", ignoreCase = true) || it.deviceId.contains("tv", ignoreCase = true)
+                }
+                _uiState.update { it.copy(tvOnline = online) }
+            }
+        }
+    }
+
+    private fun probeCastStream(url: String) {
+        if (url.isBlank()) return
+        castProbeJob?.cancel()
+        castProbeJob = viewModelScope.launch {
+            runCatching { api.probeStream(url) }.onSuccess { res ->
+                _uiState.update { cur ->
+                    if (!cur.isCastRemoteMode || (cur.castStreamUrl ?: cur.remotePlaybackState?.streamUrl) != url) {
+                        return@update cur
+                    }
+                    val keepId = cur.castSelectedAudioTrackId?.takeIf { id -> res.audioTracks.any { it.id == id } }
+                        ?: res.audioTracks.firstOrNull { it.selected }?.id
+                        ?: res.audioTracks.firstOrNull()?.id
+                    val updatedAudio = res.audioTracks.map { it.copy(selected = it.id == keepId) }
+                    val updatedRemote = cur.remotePlaybackState?.let { r ->
+                        if (r.durationMs <= 0L && res.durationMs > 0L) r.copy(durationMs = res.durationMs) else r
+                    }
+                    cur.copy(
+                        castAudioTracks = updatedAudio,
+                        castSelectedAudioTrackId = keepId,
+                        castEmbeddedSubTracks = res.subtitleTracks,
+                        remotePlaybackState = updatedRemote
+                    )
+                }
+            }
+        }
+    }
+
+    private fun syncCastTitleMetadata(pb: PlaybackStatePayload) {
+        val imdbId = pb.titleId.trim()
+        if (imdbId.isBlank()) return
+        viewModelScope.launch {
+            val detail = if (_uiState.value.selectedTitle?.id == imdbId) {
+                _uiState.value.selectedTitle
+            } else {
+                runCatching { api.getTitleDetail(imdbId) }.getOrNull()
+            } ?: return@launch
+            val isSeries = detail.type.equals("series", ignoreCase = true) || detail.episodes.isNotEmpty()
+            val pickedEp = if (isSeries) {
+                val s = pb.season?.takeIf { it > 0 } ?: 1
+                val e = pb.episode?.takeIf { it > 0 } ?: 1
+                detail.episodes.firstOrNull { it.season == s && it.episode == e }
+                    ?: MediaEpisode(id = "${detail.id}:$s:$e", season = s, episode = e, title = "Episódio $e")
+            } else null
+            _uiState.update { cur ->
+                if (!cur.isCastRemoteMode) return@update cur
+                cur.copy(selectedTitle = detail, selectedEpisode = pickedEp)
+            }
+            val subs = runCatching {
+                api.getSubtitles(
+                    titleId = detail.id,
+                    season = pickedEp?.season,
+                    episode = pickedEp?.episode,
+                    mediaType = detail.type
+                )
+            }.getOrDefault(emptyList())
+            val grouped = groupAndRankSubtitles(subs, null)
+            val matchSub = pb.subtitleLang?.takeIf { it.isNotBlank() }?.let { normalizeSubLang(it) }
+            _uiState.update { cur ->
+                if (!cur.isCastRemoteMode) return@update cur
+                cur.copy(
+                    subtitles = subs,
+                    subtitleGroups = grouped,
+                    activeSubNormLang = matchSub ?: cur.activeSubNormLang
+                )
+            }
+            pb.streamUrl?.takeIf { it.isNotBlank() }?.let(::probeCastStream)
+        }
+    }
+
+    private fun castResolvedToTv(
+        directUrl: String,
+        title: MediaTitleDetail?,
+        episode: MediaEpisode?,
+        startPositionMs: Long,
+        knownDurationMs: Long = 0L,
+        subtitle: MediaSubtitle? = null,
+        offsetMs: Long = 0L,
+        filename: String? = null,
+        initialAudioTracks: List<AudioTrackInfo> = emptyList(),
+        infoMsg: String = "Reproduzindo na TV Samsung"
+    ) {
+        val current = _uiState.value
+        val clampedStart = startPositionMs.coerceAtLeast(0L)
+        playerEngine.stop()
+        lastCastHandoffAtMs = android.os.SystemClock.elapsedRealtime()
+        wsClient.sendHandoffRequest(
+            HandoffRequestPayload(
+                target = "tv",
+                titleId = title?.id.orEmpty(),
+                imdbId = title?.id,
+                title = title?.title.orEmpty(),
+                type = title?.type ?: "movie",
+                mediaType = title?.type ?: "movie",
+                season = episode?.season,
+                episode = episode?.episode,
+                streamUrl = directUrl,
+                url = directUrl,
+                positionMs = clampedStart,
+                subtitleId = subtitle?.id,
+                subtitleUrl = subtitle?.url,
+                subtitleLang = subtitle?.lang,
+                subtitleOffsetMs = offsetMs
+            ),
+            targetDeviceId = current.config.tvDeviceId
+        )
+        val optimistic = PlaybackStatePayload(
+            titleId = title?.id.orEmpty(),
+            title = title?.title.orEmpty(),
+            type = title?.type ?: "movie",
+            season = episode?.season,
+            episode = episode?.episode,
+            streamUrl = directUrl,
+            positionMs = clampedStart,
+            durationMs = knownDurationMs.coerceAtLeast(0L),
+            isPlaying = true,
+            subtitleId = subtitle?.id,
+            subtitleOffsetMs = offsetMs,
+            subtitleLang = subtitle?.lang
+        )
+        val prev = when {
+            title?.type.equals("series", ignoreCase = true) ||
+                title?.episodes?.isNotEmpty() == true ||
+                episode != null -> MediaScreen.DETAIL
+            current.screen != MediaScreen.PLAYER && current.screen != MediaScreen.STREAMS -> current.screen
+            else -> current.previousScreen
+        }
+        val selectedAudio = initialAudioTracks.firstOrNull { it.selected }?.id ?: initialAudioTracks.firstOrNull()?.id
+        _uiState.update {
+            it.copy(
+                isLoading = false,
+                isCastRemoteMode = true,
+                castStreamUrl = directUrl,
+                castAudioTracks = initialAudioTracks,
+                castSelectedAudioTrackId = selectedAudio,
+                castEmbeddedSubTracks = emptyList(),
+                castActiveEmbeddedSubId = null,
+                activeStreamFilename = filename ?: it.activeStreamFilename,
+                subtitleOffsetMs = offsetMs,
+                isSyncingSub = false,
+                isMiniPlayer = false,
+                isFullscreenLandscape = false,
+                previousScreen = prev,
+                screen = MediaScreen.PLAYER,
+                remotePlaybackState = optimistic,
+                infoMessage = infoMsg
+            )
+        }
+        probeCastStream(directUrl)
+    }
+
     private fun observeWs() {
         viewModelScope.launch {
             wsClient.connected.collect { connected ->
                 _uiState.update { it.copy(wsConnected = connected) }
+                if (connected) refreshTvPresence()
             }
         }
         viewModelScope.launch {
             wsClient.events.collect { event ->
                 when (event) {
+                    is MediaWsEvent.DevicePresence -> {
+                        if (event.role.equals("tv", ignoreCase = true) || event.deviceId.contains("tv", ignoreCase = true)) {
+                            _uiState.update { it.copy(tvOnline = event.joined) }
+                        }
+                    }
                     is MediaWsEvent.PlaybackState -> {
-                        _uiState.update { it.copy(remotePlaybackState = event.state) }
+                        if (event.fromDeviceId == wsClient.deviceId) return@collect
+                        val incoming = event.state
+                        if (incoming.streamUrl.isNullOrBlank()) {
+                            if (android.os.SystemClock.elapsedRealtime() - lastCastHandoffAtMs < 4_000L) {
+                                return@collect
+                            }
+                            _uiState.update { cur ->
+                                val endedOnTv = cur.isCastRemoteMode && cur.castStreamUrl != null
+                                cur.copy(
+                                    remotePlaybackState = null,
+                                    castStreamUrl = if (endedOnTv) null else cur.castStreamUrl,
+                                    castAudioTracks = if (endedOnTv) emptyList() else cur.castAudioTracks,
+                                    castEmbeddedSubTracks = if (endedOnTv) emptyList() else cur.castEmbeddedSubTracks,
+                                    castSelectedAudioTrackId = if (endedOnTv) null else cur.castSelectedAudioTrackId,
+                                    castActiveEmbeddedSubId = if (endedOnTv) null else cur.castActiveEmbeddedSubId,
+                                    infoMessage = if (endedOnTv) "Reprodução encerrada na TV" else cur.infoMessage
+                                )
+                            }
+                            return@collect
+                        }
+                        var shouldSyncMeta = false
+                        _uiState.update { cur ->
+                            val prev = cur.remotePlaybackState
+                            val sameStream = prev?.streamUrl == incoming.streamUrl ||
+                                (incoming.titleId.isNotBlank() && prev?.titleId == incoming.titleId)
+                            val merged = if (incoming.durationMs <= 0L && sameStream && (prev?.durationMs ?: 0L) > 0L) {
+                                incoming.copy(durationMs = prev!!.durationMs)
+                            } else {
+                                incoming
+                            }
+                            if (cur.isCastRemoteMode && incoming.titleId.isNotBlank()) {
+                                val titleDiff = incoming.titleId != cur.selectedTitle?.id
+                                val epDiff = (incoming.season != null && incoming.season != cur.selectedEpisode?.season) ||
+                                    (incoming.episode != null && incoming.episode != cur.selectedEpisode?.episode)
+                                if (titleDiff || epDiff) shouldSyncMeta = true
+                            }
+                            cur.copy(
+                                tvOnline = true,
+                                remotePlaybackState = merged,
+                                castStreamUrl = if (cur.isCastRemoteMode) merged.streamUrl else cur.castStreamUrl,
+                                subtitleOffsetMs = if (cur.isCastRemoteMode) merged.subtitleOffsetMs else cur.subtitleOffsetMs
+                            )
+                        }
+                        if (shouldSyncMeta) syncCastTitleMetadata(incoming)
                     }
                     is MediaWsEvent.ControlCommand -> {
+                        if (event.fromDeviceId == wsClient.deviceId ||
+                            event.target.equals("tv", ignoreCase = true) ||
+                            _uiState.value.isCastRemoteMode
+                        ) {
+                            return@collect
+                        }
                         handleIncomingControl(event.command)
                     }
                     is MediaWsEvent.HandoffRequest -> {
+                        if (event.fromDeviceId == wsClient.deviceId) return@collect
                         val req = event.request
                         if (req.target.equals("mobile", ignoreCase = true) && req.streamUrl.isNotBlank()) {
                             playerEngine.load(req.streamUrl, startPositionMs = req.positionMs)
@@ -213,6 +466,7 @@ class MediaViewModel(
                                 it.copy(
                                     screen = MediaScreen.PLAYER,
                                     isCastRemoteMode = false,
+                                    castStreamUrl = null,
                                     subtitleOffsetMs = req.subtitleOffsetMs,
                                     infoMessage = "Reprodução transferida da TV"
                                 )
@@ -236,7 +490,8 @@ class MediaViewModel(
                             val st = _uiState.value
                             val norm = st.activeSubNormLang
                             val list = norm?.let { st.subtitleGroups[it] }.orEmpty()
-                            if (isLowConf && !st.userSelectedSub && st.playerState.activeEmbeddedSubId == null && list.size > 1 && st.autoSyncFallbackTries < list.size - 1) {
+                            val activeEmb = if (st.isCastRemoteMode) st.castActiveEmbeddedSubId else st.playerState.activeEmbeddedSubId
+                            if (isLowConf && !st.userSelectedSub && activeEmb == null && list.size > 1 && st.autoSyncFallbackTries < list.size - 1) {
                                 _uiState.update {
                                     it.copy(
                                         isSyncingSub = false,
@@ -249,7 +504,9 @@ class MediaViewModel(
                                     triggerAutoSync()
                                 }
                             } else {
-                                playerEngine.setSubtitleDelayMs(offset)
+                                if (!st.isCastRemoteMode) {
+                                    playerEngine.setSubtitleDelayMs(offset)
+                                }
                                 _uiState.update {
                                     it.copy(
                                         isSyncingSub = false,
@@ -262,6 +519,12 @@ class MediaViewModel(
                         }
                     }
                     is MediaWsEvent.SubtitleSwitch -> {
+                        if (event.fromDeviceId == wsClient.deviceId ||
+                            event.target.equals("tv", ignoreCase = true) ||
+                            _uiState.value.isCastRemoteMode
+                        ) {
+                            return@collect
+                        }
                         val sw = event.switch
                         val found = _uiState.value.subtitles.firstOrNull { it.id == sw.subtitleId }
                         playerEngine.setSubtitleUrl(sw.url ?: found?.url)
@@ -472,6 +735,7 @@ class MediaViewModel(
                         ?: hRes.exceptionOrNull()?.message
                 )
             }
+            refreshTvPresence()
         }
     }
 
@@ -743,6 +1007,64 @@ class MediaViewModel(
         resumeFallbackEpisode = episode
         resumeFallbackStartMs = startPositionMs
 
+        if (_uiState.value.isCastRemoteMode) {
+            val savedSub = saved.subUrl?.takeIf { it.isNotBlank() }?.let { subUrl ->
+                MediaSubtitle(
+                    id = "saved",
+                    lang = saved.subLang ?: prefNorm,
+                    label = saved.subLang ?: "Salva",
+                    url = subUrl,
+                    offsetMs = offset
+                )
+            }
+            castResolvedToTv(
+                directUrl = directUrl,
+                title = title,
+                episode = episode,
+                startPositionMs = startPositionMs,
+                subtitle = savedSub,
+                offsetMs = offset,
+                filename = saved.filename,
+                infoMsg = if (startPositionMs > 5_000L) "Retomando na TV Samsung..." else "Reproduzindo na TV Samsung"
+            )
+            viewModelScope.launch {
+                val subs = runCatching {
+                    api.getSubtitles(
+                        titleId = title.id,
+                        season = episode?.season,
+                        episode = episode?.episode,
+                        mediaType = title.type
+                    )
+                }.getOrDefault(emptyList())
+                val grouped = groupAndRankSubtitles(subs, saved.filename)
+                val autoLang = if (autoEnabled) {
+                    grouped.keys.firstOrNull { it == prefNorm } ?: grouped.keys.firstOrNull()
+                } else null
+                val cand = autoLang?.let { grouped[it]?.firstOrNull() }
+                _uiState.update {
+                    it.copy(
+                        subtitles = subs,
+                        subtitleGroups = grouped,
+                        activeSubNormLang = autoLang,
+                        activeSubtitle = savedSub ?: cand
+                    )
+                }
+                if (savedSub == null && autoEnabled && cand != null && _uiState.value.isCastRemoteMode && _uiState.value.castActiveEmbeddedSubId == null) {
+                    wsClient.sendSubtitleSwitch(
+                        SubtitleSwitchPayload(
+                            target = "tv",
+                            subtitleId = cand.id,
+                            url = cand.url,
+                            lang = cand.lang,
+                            offsetMs = offset
+                        ),
+                        targetDeviceId = _uiState.value.config.tvDeviceId
+                    )
+                }
+            }
+            return
+        }
+
         (playerEngine as? com.homecore.taskcart.media.player.MpvPlayerEngine)
             ?.setSubtitlePreference(prefNorm, autoEnabled)
         val audioPriority = buildAudioPriorityList(title.originalLanguage)
@@ -790,10 +1112,10 @@ class MediaViewModel(
                     activeSubtitle = cand
                 )
             }
-            if (autoEnabled && cand != null && _uiState.value.playerState.activeEmbeddedSubId == null) {
+            if (autoEnabled && cand != null && !_uiState.value.isCastRemoteMode && _uiState.value.playerState.activeEmbeddedSubId == null) {
                 val ctx = appContext
                 val localPath = if (ctx != null) api.downloadSubtitleToCache(ctx.cacheDir, cand.url) else cand.url
-                if (localPath != null && _uiState.value.playerState.activeEmbeddedSubId == null) {
+                if (localPath != null && !_uiState.value.isCastRemoteMode && _uiState.value.playerState.activeEmbeddedSubId == null) {
                     playerEngine.setSubtitleUrl(localPath)
                 }
             }
@@ -902,6 +1224,32 @@ class MediaViewModel(
                 activeStreamFileIdx = stream.fileIdx
                 resumingFromSavedUrl = false
                 val autoEnabled = _uiState.value.config.subtitleAutoSync
+
+                if (_uiState.value.isCastRemoteMode) {
+                    _uiState.update {
+                        it.copy(
+                            subtitles = subs,
+                            subtitleGroups = grouped,
+                            subtitleGroupIdx = emptyMap(),
+                            activeSubNormLang = autoLang,
+                            activeStreamFilename = filename,
+                            activeSubtitle = activeSub,
+                            autoSyncFallbackTries = 0,
+                            userSelectedSub = false
+                        )
+                    }
+                    castResolvedToTv(
+                        directUrl = directUrl,
+                        title = title,
+                        episode = episode,
+                        startPositionMs = startPositionMs,
+                        subtitle = activeSub,
+                        offsetMs = offset,
+                        filename = filename
+                    )
+                    return@onSuccess
+                }
+
                 (playerEngine as? com.homecore.taskcart.media.player.MpvPlayerEngine)
                     ?.setSubtitlePreference(prefNorm, autoEnabled)
                 // Download best non-spam external subtitle as fallback if the MKV doesn't carry an embedded track in prefNorm.
@@ -974,6 +1322,11 @@ class MediaViewModel(
         val current = _uiState.value
         if (current.isCastRemoteMode) {
             val isRemotePlaying = current.remotePlaybackState?.isPlaying == true
+            val nextPlaying = !isRemotePlaying
+            _uiState.update { cur ->
+                val r = cur.remotePlaybackState ?: return@update cur
+                cur.copy(remotePlaybackState = r.copy(isPlaying = nextPlaying))
+            }
             wsClient.sendControlCommand(
                 ControlCommandPayload(command = if (isRemotePlaying) "pause" else "play"),
                 targetDeviceId = current.config.tvDeviceId
@@ -992,6 +1345,11 @@ class MediaViewModel(
     fun seekBy(deltaMs: Long) {
         val current = _uiState.value
         if (current.isCastRemoteMode) {
+            _uiState.update { cur ->
+                val r = cur.remotePlaybackState ?: return@update cur
+                val max = r.durationMs.takeIf { it > 0L } ?: Long.MAX_VALUE
+                cur.copy(remotePlaybackState = r.copy(positionMs = (r.positionMs + deltaMs).coerceIn(0L, max)))
+            }
             wsClient.sendControlCommand(
                 ControlCommandPayload(command = "seek_by", deltaMs = deltaMs),
                 targetDeviceId = current.config.tvDeviceId
@@ -1020,12 +1378,14 @@ class MediaViewModel(
         _uiState.update {
             it.copy(
                 activeSubtitle = subtitle,
+                castActiveEmbeddedSubId = null,
                 subtitleOffsetMs = subtitle.offsetMs
             )
         }
         if (_uiState.value.isCastRemoteMode) {
             wsClient.sendSubtitleSwitch(
                 SubtitleSwitchPayload(
+                    target = "tv",
                     subtitleId = subtitle.id,
                     url = subtitle.url,
                     lang = subtitle.lang,
@@ -1050,41 +1410,192 @@ class MediaViewModel(
         }
     }
 
-    fun toggleCastToTv() {
+    fun activateCastMode() {
         val current = _uiState.value
-        val toTv = !current.isCastRemoteMode
-        val title = current.selectedTitle
-        val episode = current.selectedEpisode
-        val streamUrl = current.playerState.activeUrl.orEmpty()
-
-        if (toTv) {
-            playerEngine.pause()
-            wsClient.sendHandoffRequest(
-                HandoffRequestPayload(
-                    target = "tv",
-                    titleId = title?.id.orEmpty(),
-                    title = title?.title.orEmpty(),
-                    type = title?.type ?: "movie",
-                    season = episode?.season,
-                    episode = episode?.episode,
-                    streamUrl = streamUrl,
-                    positionMs = current.playerState.positionMs,
-                    subtitleId = current.activeSubtitle?.id,
-                    subtitleOffsetMs = current.subtitleOffsetMs
-                ),
-                targetDeviceId = current.config.tvDeviceId
+        val activeLocalUrl = current.playerState.activeUrl?.takeIf { it.isNotBlank() }
+        if (activeLocalUrl != null) {
+            castResolvedToTv(
+                directUrl = activeLocalUrl,
+                title = current.selectedTitle,
+                episode = current.selectedEpisode,
+                startPositionMs = current.playerState.positionMs,
+                knownDurationMs = current.playerState.durationMs,
+                subtitle = current.activeSubtitle,
+                offsetMs = current.subtitleOffsetMs,
+                filename = current.activeStreamFilename,
+                initialAudioTracks = current.playerState.audioTracks,
+                infoMsg = "Transmitindo na TV Samsung"
             )
-        } else {
-            val remotePos = current.remotePlaybackState?.positionMs ?: current.playerState.positionMs
-            playerEngine.seekTo(remotePos)
-            playerEngine.play()
+            return
         }
 
+        _uiState.update { it.copy(isCastRemoteMode = true) }
+        viewModelScope.launch {
+            val devices = runCatching { api.getDevices() }.getOrDefault(emptyList())
+            val tv = devices.firstOrNull {
+                it.role.equals("tv", ignoreCase = true) || it.deviceId.contains("tv", ignoreCase = true)
+            }
+            val tvPlayback = tv?.playback?.takeIf { !it.streamUrl.isNullOrBlank() }
+            if (tvPlayback != null) {
+                _uiState.update { cur ->
+                    if (!cur.isCastRemoteMode) return@update cur
+                    cur.copy(
+                        tvOnline = true,
+                        remotePlaybackState = tvPlayback,
+                        castStreamUrl = tvPlayback.streamUrl,
+                        subtitleOffsetMs = tvPlayback.subtitleOffsetMs,
+                        isMiniPlayer = false,
+                        isFullscreenLandscape = false,
+                        previousScreen = if (cur.screen != MediaScreen.PLAYER) cur.screen else cur.previousScreen,
+                        screen = MediaScreen.PLAYER,
+                        infoMessage = "Conectado à TV Samsung"
+                    )
+                }
+                syncCastTitleMetadata(tvPlayback)
+                tvPlayback.streamUrl?.let(::probeCastStream)
+            } else {
+                _uiState.update { cur ->
+                    cur.copy(
+                        tvOnline = tv != null,
+                        infoMessage = if (tv != null) {
+                            "Modo TV ativo — escolha um filme ou série para enviar à TV"
+                        } else {
+                            "Modo TV ativado — abra o HomeCore TV na TV Samsung"
+                        }
+                    )
+                }
+            }
+        }
+    }
+
+    fun deactivateCastMode() {
+        castProbeJob?.cancel()
         _uiState.update {
             it.copy(
-                isCastRemoteMode = toTv,
-                infoMessage = if (toTv) "Enviado para TV — modo controle remoto" else "Reprodução retomada no celular"
+                isCastRemoteMode = false,
+                castStreamUrl = null,
+                castAudioTracks = emptyList(),
+                castEmbeddedSubTracks = emptyList(),
+                castSelectedAudioTrackId = null,
+                castActiveEmbeddedSubId = null,
+                infoMessage = "Modo TV desativado"
             )
+        }
+    }
+
+    fun resumeCastOnPhone() {
+        val current = _uiState.value
+        val url = current.castStreamUrl ?: current.remotePlaybackState?.streamUrl
+        val pos = current.remotePlaybackState?.positionMs ?: 0L
+        val sub = current.activeSubtitle
+        val offset = current.subtitleOffsetMs
+        castProbeJob?.cancel()
+        wsClient.sendControlCommand(
+            ControlCommandPayload(command = "stop"),
+            targetDeviceId = current.config.tvDeviceId
+        )
+        _uiState.update {
+            it.copy(
+                isCastRemoteMode = false,
+                castStreamUrl = null,
+                remotePlaybackState = null,
+                castAudioTracks = emptyList(),
+                castEmbeddedSubTracks = emptyList(),
+                castSelectedAudioTrackId = null,
+                castActiveEmbeddedSubId = null,
+                isMiniPlayer = false,
+                isFullscreenLandscape = false,
+                screen = if (!url.isNullOrBlank()) MediaScreen.PLAYER else it.previousScreen,
+                infoMessage = "Reprodução retomada no celular"
+            )
+        }
+        if (!url.isNullOrBlank()) {
+            playerEngine.load(url, startPositionMs = pos.coerceAtLeast(0L))
+            playerEngine.setSubtitleDelayMs(offset)
+            if (sub != null && sub.url.isNotBlank()) {
+                val ctx = appContext
+                if (ctx != null) {
+                    viewModelScope.launch {
+                        val localPath = api.downloadSubtitleToCache(ctx.cacheDir, sub.url) ?: sub.url
+                        playerEngine.setSubtitleUrl(localPath)
+                    }
+                } else {
+                    playerEngine.setSubtitleUrl(sub.url)
+                }
+            }
+        }
+    }
+
+    fun stopTvPlayback() {
+        val current = _uiState.value
+        castProbeJob?.cancel()
+        wsClient.sendControlCommand(
+            ControlCommandPayload(command = "stop"),
+            targetDeviceId = current.config.tvDeviceId
+        )
+        val safeScreen = if (current.screen == MediaScreen.PLAYER) {
+            when {
+                hasEpisodeList(current) -> MediaScreen.DETAIL
+                current.previousScreen != MediaScreen.PLAYER && current.previousScreen != MediaScreen.STREAMS -> current.previousScreen
+                else -> MediaScreen.HOME
+            }
+        } else {
+            current.screen
+        }
+        _uiState.update {
+            it.copy(
+                isCastRemoteMode = false,
+                castStreamUrl = null,
+                remotePlaybackState = null,
+                castAudioTracks = emptyList(),
+                castEmbeddedSubTracks = emptyList(),
+                castSelectedAudioTrackId = null,
+                castActiveEmbeddedSubId = null,
+                isMiniPlayer = false,
+                isFullscreenLandscape = false,
+                screen = if (safeScreen == MediaScreen.DETAIL && it.selectedTitle == null) MediaScreen.HOME else safeScreen,
+                infoMessage = "Reprodução parada na TV"
+            )
+        }
+    }
+
+    fun disconnectCastKeepTvPlaying() {
+        val current = _uiState.value
+        castProbeJob?.cancel()
+        val safeScreen = if (current.screen == MediaScreen.PLAYER) {
+            when {
+                hasEpisodeList(current) -> MediaScreen.DETAIL
+                current.previousScreen != MediaScreen.PLAYER && current.previousScreen != MediaScreen.STREAMS -> current.previousScreen
+                else -> MediaScreen.HOME
+            }
+        } else {
+            current.screen
+        }
+        _uiState.update {
+            it.copy(
+                isCastRemoteMode = false,
+                castStreamUrl = null,
+                remotePlaybackState = null,
+                castAudioTracks = emptyList(),
+                castEmbeddedSubTracks = emptyList(),
+                castSelectedAudioTrackId = null,
+                castActiveEmbeddedSubId = null,
+                isMiniPlayer = false,
+                isFullscreenLandscape = false,
+                screen = if (safeScreen == MediaScreen.DETAIL && it.selectedTitle == null) MediaScreen.HOME else safeScreen,
+                infoMessage = "Controle desconectado (vídeo continua na TV)"
+            )
+        }
+    }
+
+    fun toggleCastToTv() {
+        val current = _uiState.value
+        if (!current.isCastRemoteMode) {
+            activateCastMode()
+        } else if (current.hasActiveCastPlayback) {
+            resumeCastOnPhone()
+        } else {
+            deactivateCastMode()
         }
     }
 
@@ -1096,12 +1607,12 @@ class MediaViewModel(
         } else null
         val pre = preloadedNext
         val targetKey = targetEpisode?.let { "${title.id}:${it.season}:${it.episode}" }
-        val canUsePreload = startPositionMs <= 0L &&
+        if (startPositionMs <= 0L &&
             pre != null &&
             targetKey != null &&
             pre.key == targetKey &&
             (android.os.SystemClock.elapsedRealtime() - pre.preloadedAtMs) < 20 * 60_000L
-        if (canUsePreload && pre != null) {
+        ) {
             preloadedNext = null
             preloadingNextKey = null
             activeStreamInfoHash = pre.bestStream.infoHash
@@ -1113,6 +1624,34 @@ class MediaViewModel(
             val prefNorm = normalizeSubLang(_uiState.value.config.preferredSubtitleLang)
             val autoEnabled = _uiState.value.config.subtitleAutoSync
             val offset = pre.chosenSub?.offsetMs ?: 0L
+            if (_uiState.value.isCastRemoteMode) {
+                _uiState.update {
+                    it.copy(
+                        isNextEpisodePreloaded = false,
+                        selectedEpisode = targetEpisode,
+                        streams = pre.streams,
+                        subtitles = pre.subtitles,
+                        subtitleGroups = pre.subtitleGroups,
+                        subtitleGroupIdx = emptyMap(),
+                        activeSubNormLang = pre.autoSubLang,
+                        activeStreamFilename = pre.filename,
+                        activeSubtitle = pre.chosenSub,
+                        autoSyncFallbackTries = 0,
+                        userSelectedSub = false
+                    )
+                }
+                castResolvedToTv(
+                    directUrl = pre.directUrl,
+                    title = title,
+                    episode = targetEpisode,
+                    startPositionMs = 0L,
+                    subtitle = pre.chosenSub,
+                    offsetMs = offset,
+                    filename = pre.filename,
+                    infoMsg = "Próximo episódio pré-carregado na TV!"
+                )
+                return
+            }
             (playerEngine as? com.homecore.taskcart.media.player.MpvPlayerEngine)
                 ?.setSubtitlePreference(prefNorm, autoEnabled)
             playerEngine.setPreferredAudioLangs(buildAudioPriorityList(title.originalLanguage))
@@ -1243,6 +1782,11 @@ class MediaViewModel(
     }
 
     fun closeMiniPlayer() {
+        val current = _uiState.value
+        if (current.hasActiveCastPlayback) {
+            stopTvPlayback()
+            return
+        }
         persistWatchProgress()
         playerEngine.pause()
         _uiState.update {
@@ -1265,6 +1809,11 @@ class MediaViewModel(
     fun seekTo(positionMs: Long) {
         val current = _uiState.value
         if (current.isCastRemoteMode) {
+            _uiState.update { cur ->
+                val r = cur.remotePlaybackState ?: return@update cur
+                val max = r.durationMs.takeIf { it > 0L } ?: Long.MAX_VALUE
+                cur.copy(remotePlaybackState = r.copy(positionMs = positionMs.coerceIn(0L, max)))
+            }
             wsClient.sendControlCommand(
                 ControlCommandPayload(command = "seek", positionMs = positionMs),
                 targetDeviceId = current.config.tvDeviceId
@@ -1280,11 +1829,40 @@ class MediaViewModel(
     }
 
     fun selectAudioTrack(trackId: Int) {
-        playerEngine.setAudioTrack(trackId)
+        val current = _uiState.value
+        if (current.isCastRemoteMode) {
+            val updated = current.castAudioTracks.map { it.copy(selected = it.id == trackId) }
+            _uiState.update {
+                it.copy(
+                    castAudioTracks = updated,
+                    castSelectedAudioTrackId = trackId,
+                    infoMessage = "Áudio alterado na TV"
+                )
+            }
+            wsClient.sendControlCommand(
+                ControlCommandPayload(
+                    command = "set_audio",
+                    track = trackId,
+                    index = trackId,
+                    value = trackId
+                ),
+                targetDeviceId = current.config.tvDeviceId
+            )
+        } else {
+            playerEngine.setAudioTrack(trackId)
+        }
     }
 
     fun refreshAudioTracks() {
-        playerEngine.refreshAudioTracks()
+        val current = _uiState.value
+        if (current.isCastRemoteMode) {
+            val url = current.castStreamUrl ?: current.remotePlaybackState?.streamUrl
+            if (current.castAudioTracks.isEmpty() && !url.isNullOrBlank()) {
+                probeCastStream(url)
+            }
+        } else {
+            playerEngine.refreshAudioTracks()
+        }
     }
 
     fun openSettings() {
@@ -1321,7 +1899,7 @@ class MediaViewModel(
                 _uiState.update { it.copy(isFullscreenLandscape = false) }
                 return
             }
-            if (current.playerState.activeUrl != null || current.isCastRemoteMode) {
+            if (current.playerState.activeUrl != null || current.hasActiveCastPlayback) {
                 minimizeToMiniPlayer()
                 return
             }
@@ -1343,6 +1921,7 @@ class MediaViewModel(
 
     private fun broadcastPlaybackState() {
         val current = _uiState.value
+        if (current.isCastRemoteMode) return
         val title = current.selectedTitle
         val episode = current.selectedEpisode
         wsClient.sendPlaybackState(
@@ -1365,6 +1944,7 @@ class MediaViewModel(
 
     private fun persistWatchProgress() {
         val current = _uiState.value
+        if (current.isCastRemoteMode) return
         val title = current.selectedTitle ?: return
         val episode = current.selectedEpisode
         if (current.playerState.positionMs <= 0L && current.playerState.durationMs <= 0L) return
@@ -1401,6 +1981,29 @@ class MediaViewModel(
     }
 
     fun selectEmbeddedSubTrack(trackId: Int) {
+        val current = _uiState.value
+        if (current.isCastRemoteMode) {
+            _uiState.update {
+                it.copy(
+                    castActiveEmbeddedSubId = trackId,
+                    activeSubtitle = null,
+                    activeSubNormLang = null,
+                    userSelectedSub = true,
+                    subtitleOffsetMs = 0L,
+                    infoMessage = "Legenda embutida ativada na TV"
+                )
+            }
+            wsClient.sendControlCommand(
+                ControlCommandPayload(
+                    command = "set_subtitle",
+                    track = trackId,
+                    index = trackId,
+                    value = trackId
+                ),
+                targetDeviceId = current.config.tvDeviceId
+            )
+            return
+        }
         playerEngine.setEmbeddedSubTrack(trackId)
         _uiState.update {
             it.copy(
@@ -1434,25 +2037,45 @@ class MediaViewModel(
     }
 
     fun disableSubtitles() {
+        val current = _uiState.value
         _uiState.update {
             it.copy(
+                castActiveEmbeddedSubId = null,
                 activeSubNormLang = null,
                 activeSubtitle = null,
                 userSelectedSub = true
             )
         }
-        playerEngine.setSubtitleUrl(null)
+        if (current.isCastRemoteMode) {
+            wsClient.sendControlCommand(
+                ControlCommandPayload(
+                    command = "set_subtitle",
+                    track = -1,
+                    index = -1,
+                    value = -1
+                ),
+                targetDeviceId = current.config.tvDeviceId
+            )
+        } else {
+            playerEngine.setSubtitleUrl(null)
+        }
     }
 
     fun triggerAutoSync() {
         val current = _uiState.value
         val title = current.selectedTitle ?: return
-        val audioUrl = current.playerState.activeUrl ?: return
+        val audioUrl = if (current.isCastRemoteMode) {
+            current.castStreamUrl ?: current.remotePlaybackState?.streamUrl
+        } else {
+            current.playerState.activeUrl
+        } ?: return
         val sub = current.activeSubtitle
         if (sub == null || sub.url.isBlank()) {
             _uiState.update { it.copy(errorMessage = "Selecione uma legenda antes de sincronizar.") }
             return
         }
+        val durMs = if (current.isCastRemoteMode) current.remotePlaybackState?.durationMs ?: 0L else current.playerState.durationMs
+        val posMs = if (current.isCastRemoteMode) current.remotePlaybackState?.positionMs ?: 0L else current.playerState.positionMs
         _uiState.update { it.copy(isSyncingSub = true, infoMessage = "Analisando fala vs legenda (Rust VAD)...") }
         viewModelScope.launch {
             runCatching {
@@ -1464,8 +2087,8 @@ class MediaViewModel(
                         lang = sub.lang,
                         audioUrl = audioUrl,
                         subtitleUrl = sub.url,
-                        durationSeconds = (current.playerState.durationMs / 1000.0).takeIf { it > 0.0 },
-                        positionSeconds = (current.playerState.positionMs / 1000.0).coerceAtLeast(0.0)
+                        durationSeconds = (durMs / 1000.0).takeIf { it > 0.0 },
+                        positionSeconds = (posMs / 1000.0).coerceAtLeast(0.0)
                     )
                 )
             }.onFailure { err ->

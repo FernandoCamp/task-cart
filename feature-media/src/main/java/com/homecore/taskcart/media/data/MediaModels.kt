@@ -185,30 +185,41 @@ data class PlaybackStatePayload(
     @SerialName("duration_ms") val durationMs: Long = 0L,
     @SerialName("is_playing") val isPlaying: Boolean = false,
     @SerialName("subtitle_id") val subtitleId: String? = null,
-    @SerialName("subtitle_offset_ms") val subtitleOffsetMs: Long = 0L
+    @SerialName("subtitle_offset_ms") val subtitleOffsetMs: Long = 0L,
+    @SerialName("audio_lang") val audioLang: String? = null,
+    @SerialName("subtitle_lang") val subtitleLang: String? = null
 )
 
 @Serializable
 data class ControlCommandPayload(
     val command: String,
+    val target: String = "tv",
     @SerialName("position_ms") val positionMs: Long? = null,
     @SerialName("delta_ms") val deltaMs: Long? = null,
     val volume: Int? = null,
     @SerialName("subtitle_offset_ms") val subtitleOffsetMs: Long? = null,
-    @SerialName("subtitle_id") val subtitleId: String? = null
+    @SerialName("subtitle_id") val subtitleId: String? = null,
+    val track: Int? = null,
+    val index: Int? = null,
+    val value: Int? = null
 )
 
 @Serializable
 data class HandoffRequestPayload(
     val target: String = "tv",
     @SerialName("title_id") val titleId: String = "",
+    @SerialName("imdb_id") val imdbId: String? = null,
     val title: String = "",
     val type: String = "movie",
+    @SerialName("media_type") val mediaType: String? = null,
     val season: Int? = null,
     val episode: Int? = null,
     @SerialName("stream_url") val streamUrl: String = "",
+    val url: String? = null,
     @SerialName("position_ms") val positionMs: Long = 0L,
     @SerialName("subtitle_id") val subtitleId: String? = null,
+    @SerialName("subtitle_url") val subtitleUrl: String? = null,
+    @SerialName("subtitle_lang") val subtitleLang: String? = null,
     @SerialName("subtitle_offset_ms") val subtitleOffsetMs: Long = 0L
 )
 
@@ -224,10 +235,24 @@ data class SubtitleSyncResultPayload(
 
 @Serializable
 data class SubtitleSwitchPayload(
+    val target: String = "tv",
     @SerialName("subtitle_id") val subtitleId: String = "",
     val url: String? = null,
     val lang: String? = null,
     @SerialName("offset_ms") val offsetMs: Long = 0L
+)
+
+data class MediaDeviceInfo(
+    val deviceId: String,
+    val role: String,
+    val playback: PlaybackStatePayload? = null
+)
+
+data class MediaProbeResult(
+    val durationMs: Long = 0L,
+    val videoCodec: String? = null,
+    val audioTracks: List<com.homecore.taskcart.media.player.AudioTrackInfo> = emptyList(),
+    val subtitleTracks: List<com.homecore.taskcart.media.player.SubtitleTrackInfo> = emptyList()
 )
 
 @Serializable
