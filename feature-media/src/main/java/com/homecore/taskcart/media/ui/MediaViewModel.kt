@@ -76,6 +76,7 @@ data class MediaUiState(
     val subtitleOffsetMs: Long = 0L,
     val config: MediaConfig = MediaConfig(),
     val deviceResolutionTier: Int = 1080,
+    val tvDisplayResolutionTier: Int = 2160,
     val isCastRemoteMode: Boolean = false,
     val castStreamUrl: String? = null,
     val castAudioTracks: List<AudioTrackInfo> = emptyList(),
@@ -93,6 +94,46 @@ data class MediaUiState(
 ) {
     val hasActiveCastPlayback: Boolean
         get() = isCastRemoteMode && (!castStreamUrl.isNullOrBlank() || !remotePlaybackState?.streamUrl.isNullOrBlank())
+}
+
+internal fun parseStreamResolutionTier(quality: String?, title: String, name: String?): Int {
+    val raw = "${quality.orEmpty()} $title ${name.orEmpty()}".lowercase()
+    return when {
+        Regex("\\b(2160p|4k|uhd)\\b").containsMatchIn(raw) -> 2160
+        Regex("\\b(1440p|2k|qhd)\\b").containsMatchIn(raw) -> 1440
+        Regex("\\b(1080p|fhd|full\\s?hd)\\b").containsMatchIn(raw) -> 1080
+        Regex("\\b(720p|hd)\\b").containsMatchIn(raw) -> 720
+        Regex("\\b(480p|576p|sd)\\b").containsMatchIn(raw) -> 480
+        else -> 0
+    }
+}
+
+internal fun isTvUnfriendlyStreamText(quality: String?, title: String, name: String?): Boolean {
+    val raw = "${quality.orEmpty()} $title ${name.orEmpty()}".lowercase()
+    return Regex("\\b(av1|opus)\\b").containsMatchIn(raw)
+}
+
+internal fun rankStreamsForTarget(
+    streams: List<MediaStream>,
+    targetTier: Int,
+    preferTvCompatibleCodecs: Boolean
+): List<MediaStream> {
+    val all = listOf(2160, 1440, 1080, 720, 480)
+    val above = all.filter { it > targetTier }
+    val below = all.filter { it < targetTier }
+    val order = listOf(targetTier) + above + below
+    return streams.sortedWith(
+        compareByDescending<MediaStream> { it.cached == true || !it.url.isNullOrBlank() }
+            .thenBy { s ->
+                val tier = parseStreamResolutionTier(s.quality, s.title, s.name)
+                val idx = order.indexOf(tier)
+                if (idx >= 0) idx else order.size + 1
+            }
+            .thenBy { s ->
+                if (preferTvCompatibleCodecs && isTvUnfriendlyStreamText(s.quality, s.title, s.name)) 1 else 0
+            }
+            .thenByDescending { it.seeders ?: 0 }
+    )
 }
 
 class MediaViewModel(
@@ -162,19 +203,14 @@ class MediaViewModel(
         _uiState.update { it.copy(deviceResolutionTier = tier) }
     }
 
-    private fun parseStreamResolutionTier(stream: MediaStream): Int {
-        val raw = "${stream.quality.orEmpty()} ${stream.title} ${stream.name.orEmpty()}".lowercase()
-        return when {
-            Regex("\\b(2160p|4k|uhd)\\b").containsMatchIn(raw) -> 2160
-            Regex("\\b(1440p|2k|qhd)\\b").containsMatchIn(raw) -> 1440
-            Regex("\\b(1080p|fhd|full\\s?hd)\\b").containsMatchIn(raw) -> 1080
-            Regex("\\b(720p|hd)\\b").containsMatchIn(raw) -> 720
-            Regex("\\b(480p|576p|sd)\\b").containsMatchIn(raw) -> 480
-            else -> 0
-        }
-    }
+    private fun parseStreamResolutionTier(stream: MediaStream): Int =
+        parseStreamResolutionTier(stream.quality, stream.title, stream.name)
 
-    private fun resolveTargetResolutionTier(): Int {
+    private fun isTvUnfriendlyStream(stream: MediaStream): Boolean =
+        isTvUnfriendlyStreamText(stream.quality, stream.title, stream.name)
+
+    private fun resolveTargetResolutionTier(forCast: Boolean = _uiState.value.isCastRemoteMode): Int {
+        if (forCast) return _uiState.value.tvDisplayResolutionTier
         val pref = _uiState.value.config.preferredQuality.trim().lowercase()
         return when (pref) {
             "4k", "2160p", "2160" -> 2160
@@ -186,21 +222,12 @@ class MediaViewModel(
         }
     }
 
-    private fun rankStreamsForDevice(streams: List<MediaStream>): List<MediaStream> {
-        val target = resolveTargetResolutionTier()
-        val all = listOf(2160, 1440, 1080, 720, 480)
-        val above = all.filter { it > target } // descending (4K first)
-        val below = all.filter { it < target } // descending
-        val order = listOf(target) + above + below
-        return streams.sortedWith(
-            compareByDescending<MediaStream> { it.cached == true || !it.url.isNullOrBlank() }
-                .thenBy { s ->
-                    val tier = parseStreamResolutionTier(s)
-                    val idx = order.indexOf(tier)
-                    if (idx >= 0) idx else order.size + 1
-                }
-                .thenByDescending { it.seeders ?: 0 }
-        )
+    private fun rankStreamsForDevice(
+        streams: List<MediaStream>,
+        forCast: Boolean = _uiState.value.isCastRemoteMode
+    ): List<MediaStream> {
+        val target = resolveTargetResolutionTier(forCast = forCast)
+        return rankStreamsForTarget(streams, targetTier = target, preferTvCompatibleCodecs = forCast)
     }
 
     private fun observeRemoteTicker() {
@@ -1414,18 +1441,104 @@ class MediaViewModel(
         val current = _uiState.value
         val activeLocalUrl = current.playerState.activeUrl?.takeIf { it.isNotBlank() }
         if (activeLocalUrl != null) {
-            castResolvedToTv(
-                directUrl = activeLocalUrl,
-                title = current.selectedTitle,
-                episode = current.selectedEpisode,
-                startPositionMs = current.playerState.positionMs,
-                knownDurationMs = current.playerState.durationMs,
-                subtitle = current.activeSubtitle,
-                offsetMs = current.subtitleOffsetMs,
-                filename = current.activeStreamFilename,
-                initialAudioTracks = current.playerState.audioTracks,
-                infoMsg = "Transmitindo na TV Samsung"
-            )
+            val tvTarget = current.tvDisplayResolutionTier
+            val localTier = parseStreamResolutionTier(null, current.activeStreamFilename.orEmpty(), activeLocalUrl)
+            val title = current.selectedTitle
+            val episode = current.selectedEpisode
+            val startPos = current.playerState.positionMs
+            val knownDur = current.playerState.durationMs
+            val activeSub = current.activeSubtitle
+            val offsetMs = current.subtitleOffsetMs
+            val localFilename = current.activeStreamFilename
+            val localAudioTracks = current.playerState.audioTracks
+
+            val canTryUpgrade = title != null && (localTier in 0 until tvTarget)
+            if (!canTryUpgrade) {
+                castResolvedToTv(
+                    directUrl = activeLocalUrl,
+                    title = title,
+                    episode = episode,
+                    startPositionMs = startPos,
+                    knownDurationMs = knownDur,
+                    subtitle = activeSub,
+                    offsetMs = offsetMs,
+                    filename = localFilename,
+                    initialAudioTracks = localAudioTracks,
+                    infoMsg = "Transmitindo na TV Samsung (${tvTarget}p)"
+                )
+                return
+            }
+
+            playerEngine.stop()
+            _uiState.update {
+                it.copy(
+                    isLoading = true,
+                    isCastRemoteMode = true,
+                    infoMessage = "Buscando versão ${if (tvTarget >= 2160) "4K" else "${tvTarget}p"} para a TV..."
+                )
+            }
+            viewModelScope.launch {
+                val upgraded = runCatching {
+                    val fetched = api.getStreams(
+                        titleId = title!!.id,
+                        season = episode?.season,
+                        episode = episode?.episode,
+                        mediaType = title.type
+                    )
+                    val ranked = rankStreamsForDevice(fetched, forCast = true)
+                    _uiState.update { it.copy(streams = ranked) }
+                    val best = ranked.firstOrNull()
+                    if (best != null) {
+                        val bestTier = parseStreamResolutionTier(best)
+                        val bestIsBetter = bestTier > localTier ||
+                            (bestTier == localTier && isTvUnfriendlyStreamText(null, localFilename.orEmpty(), activeLocalUrl) && !isTvUnfriendlyStream(best))
+                        if (bestIsBetter) {
+                            val resolved = api.resolveStream(
+                                MediaResolveRequest(
+                                    streamId = best.id.takeIf { it.isNotBlank() },
+                                    infoHash = best.infoHash,
+                                    fileIdx = best.fileIdx,
+                                    url = best.url,
+                                    title = title.title,
+                                    season = episode?.season,
+                                    episode = episode?.episode
+                                )
+                            )
+                            val direct = api.resolveDirectStreamUrl(resolved.url)
+                            Triple(direct, resolved.filename ?: best.title, bestTier)
+                        } else null
+                    } else null
+                }.getOrNull()
+
+                if (upgraded != null) {
+                    val (url, fname, tier) = upgraded
+                    val label = if (tier >= 2160) "4K" else "${tier}p"
+                    castResolvedToTv(
+                        directUrl = url,
+                        title = title,
+                        episode = episode,
+                        startPositionMs = startPos,
+                        knownDurationMs = knownDur,
+                        subtitle = activeSub,
+                        offsetMs = offsetMs,
+                        filename = fname,
+                        infoMsg = "Transmitindo na TV Samsung ($label)"
+                    )
+                } else {
+                    castResolvedToTv(
+                        directUrl = activeLocalUrl,
+                        title = title,
+                        episode = episode,
+                        startPositionMs = startPos,
+                        knownDurationMs = knownDur,
+                        subtitle = activeSub,
+                        offsetMs = offsetMs,
+                        filename = localFilename,
+                        initialAudioTracks = localAudioTracks,
+                        infoMsg = "Transmitindo na TV Samsung"
+                    )
+                }
+            }
             return
         }
 
