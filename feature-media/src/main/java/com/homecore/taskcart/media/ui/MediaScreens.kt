@@ -7,6 +7,9 @@ import android.view.SurfaceHolder
 import android.view.SurfaceView
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -14,10 +17,12 @@ import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -28,6 +33,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -97,6 +103,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -113,7 +120,10 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.unit.IntOffset
+import kotlin.math.roundToInt
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
@@ -195,11 +205,47 @@ fun MediaRootApp(
                 }
             }
         ) { innerPadding ->
-            Box(
+            BoxWithConstraints(
                 modifier = Modifier
                     .fillMaxSize()
                     .padding(bottom = if (showBottomBar) innerPadding.calculateBottomPadding() else 0.dp)
             ) {
+                val density = LocalDensity.current
+                val containerWidthPx = with(density) { maxWidth.toPx() }
+                val containerHeightPx = with(density) { maxHeight.toPx() }
+                val miniWidthDp = 216.dp
+                val miniHeightDp = 121.5.dp
+                val marginPx = with(density) { 12.dp.toPx() }
+                val topSafePx = with(density) { 48.dp.toPx() }
+                val bottomSafePx = with(density) { 16.dp.toPx() }
+                val miniWidthPx = with(density) { miniWidthDp.toPx() }
+                val miniHeightPx = with(density) { miniHeightDp.toPx() }
+
+                val minX = marginPx
+                val maxX = (containerWidthPx - miniWidthPx - marginPx).coerceAtLeast(minX)
+                val minY = topSafePx
+                val maxY = (containerHeightPx - miniHeightPx - bottomSafePx).coerceAtLeast(minY)
+
+                // Default corner: bottom-right (stored as fractions so rotation keeps it snapped cleanly)
+                var snapRight by remember { mutableStateOf(true) }
+                var snapBottom by remember { mutableStateOf(true) }
+                var isDraggingMini by remember { mutableStateOf(false) }
+                var dragOffsetX by remember { mutableFloatStateOf(0f) }
+                var dragOffsetY by remember { mutableFloatStateOf(0f) }
+
+                val targetX = if (isDraggingMini) dragOffsetX else if (snapRight) maxX else minX
+                val targetY = if (isDraggingMini) dragOffsetY else if (snapBottom) maxY else minY
+                val animX by animateFloatAsState(
+                    targetValue = targetX,
+                    animationSpec = if (isDraggingMini) spring(stiffness = Spring.StiffnessHigh) else spring(dampingRatio = 0.82f, stiffness = Spring.StiffnessMediumLow),
+                    label = "mini_pip_x"
+                )
+                val animY by animateFloatAsState(
+                    targetValue = targetY,
+                    animationSpec = if (isDraggingMini) spring(stiffness = Spring.StiffnessHigh) else spring(dampingRatio = 0.82f, stiffness = Spring.StiffnessMediumLow),
+                    label = "mini_pip_y"
+                )
+
                 if (!isFullscreenPlayer) {
                     AnimatedContent(
                         targetState = if (state.screen == MediaScreen.PLAYER) MediaScreen.HOME else state.screen,
@@ -257,20 +303,42 @@ fun MediaRootApp(
                     }
                 }
 
-                // Single persistent player container for seamless Fullscreen <-> In-App Mini-Player <-> System PiP
+                // Single persistent player container for seamless Fullscreen <-> Draggable In-App Mini-Player <-> System PiP
                 if (isFullscreenPlayer || showMiniPlayer) {
                     val containerModifier = if (isFullscreenPlayer) {
                         Modifier.fillMaxSize()
                     } else {
                         Modifier
-                            .align(Alignment.BottomEnd)
-                            .navigationBarsPadding()
-                            .padding(end = 12.dp, bottom = 12.dp)
-                            .width(216.dp)
+                            .offset { IntOffset(animX.roundToInt(), animY.roundToInt()) }
+                            .width(miniWidthDp)
                             .aspectRatio(16f / 9f)
                             .shadow(16.dp, RoundedCornerShape(14.dp))
                             .clip(RoundedCornerShape(14.dp))
                             .border(1.dp, Color(0x33FFFFFF), RoundedCornerShape(14.dp))
+                            .pointerInput(maxX, maxY) {
+                                detectDragGestures(
+                                    onDragStart = {
+                                        isDraggingMini = true
+                                        dragOffsetX = if (snapRight) maxX else minX
+                                        dragOffsetY = if (snapBottom) maxY else minY
+                                    },
+                                    onDragEnd = {
+                                        isDraggingMini = false
+                                        val centerX = dragOffsetX + miniWidthPx / 2f
+                                        val centerY = dragOffsetY + miniHeightPx / 2f
+                                        snapRight = centerX >= containerWidthPx / 2f
+                                        snapBottom = centerY >= containerHeightPx / 2f
+                                    },
+                                    onDragCancel = {
+                                        isDraggingMini = false
+                                    },
+                                    onDrag = { change, dragAmount ->
+                                        change.consume()
+                                        dragOffsetX = (dragOffsetX + dragAmount.x).coerceIn(minX, maxX)
+                                        dragOffsetY = (dragOffsetY + dragAmount.y).coerceIn(minY, maxY)
+                                    }
+                                )
+                            }
                     }
 
                     Box(modifier = containerModifier.background(Color.Black)) {
@@ -1348,11 +1416,7 @@ private fun MediaPlayerScreen(
         }
 
         if (isMiniPlayer && !isInSystemPip) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .clickable { onExpand() }
-            ) {
+            Box(modifier = Modifier.fillMaxSize()) {
                 Box(
                     modifier = Modifier
                         .align(Alignment.TopEnd)
