@@ -61,6 +61,8 @@ data class MediaUiState(
     val config: MediaConfig = MediaConfig(),
     val deviceResolutionTier: Int = 1080,
     val isCastRemoteMode: Boolean = false,
+    val isMiniPlayer: Boolean = false,
+    val previousScreen: MediaScreen = MediaScreen.HOME,
     val wsConnected: Boolean = false,
     val remotePlaybackState: PlaybackStatePayload? = null,
     val playerState: PlayerSnapshot = PlayerSnapshot()
@@ -432,6 +434,8 @@ class MediaViewModel(
                         subtitleOffsetMs = offset,
                         isSyncingSub = false,
                         isCastRemoteMode = false,
+                        isMiniPlayer = false,
+                        previousScreen = if (it.screen != MediaScreen.PLAYER && it.screen != MediaScreen.STREAMS) it.screen else it.previousScreen,
                         screen = MediaScreen.PLAYER
                     )
                 }
@@ -630,6 +634,31 @@ class MediaViewModel(
         }
     }
 
+    fun minimizeToMiniPlayer() {
+        val current = _uiState.value
+        val target = if (current.previousScreen == MediaScreen.PLAYER || current.previousScreen == MediaScreen.STREAMS) {
+            MediaScreen.DETAIL
+        } else {
+            current.previousScreen
+        }
+        val safeTarget = if (target == MediaScreen.DETAIL && current.selectedTitle == null) MediaScreen.HOME else target
+        _uiState.update { it.copy(isMiniPlayer = true, screen = safeTarget, errorMessage = null) }
+    }
+
+    fun expandMiniPlayer() {
+        _uiState.update { it.copy(isMiniPlayer = false, screen = MediaScreen.PLAYER, errorMessage = null) }
+    }
+
+    fun closeMiniPlayer() {
+        playerEngine.pause()
+        _uiState.update {
+            it.copy(
+                isMiniPlayer = false,
+                isCastRemoteMode = false
+            )
+        }
+    }
+
     fun openHome() {
         _uiState.update { it.copy(screen = MediaScreen.HOME, errorMessage = null) }
     }
@@ -691,7 +720,14 @@ class MediaViewModel(
     }
 
     fun navigateBack() {
-        val next = when (_uiState.value.screen) {
+        val current = _uiState.value
+        if (current.screen == MediaScreen.PLAYER) {
+            if (current.playerState.activeUrl != null || current.isCastRemoteMode) {
+                minimizeToMiniPlayer()
+                return
+            }
+        }
+        val next = when (current.screen) {
             MediaScreen.HOME -> MediaScreen.HOME
             MediaScreen.SEARCH -> MediaScreen.HOME
             MediaScreen.DETAIL -> MediaScreen.HOME

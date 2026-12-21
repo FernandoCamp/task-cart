@@ -105,6 +105,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -156,6 +157,7 @@ private val MediaDarkColorScheme = darkColorScheme(
 @Composable
 fun MediaRootApp(
     viewModel: MediaViewModel,
+    isInSystemPip: Boolean = false,
     onEnterPip: () -> Unit = {}
 ) {
     val state by viewModel.uiState.collectAsState()
@@ -169,9 +171,14 @@ fun MediaRootApp(
         }
     }
 
-    val showBottomBar = state.screen == MediaScreen.HOME ||
-        state.screen == MediaScreen.SEARCH ||
-        state.screen == MediaScreen.SETTINGS
+    val isPlayerLoaded = state.playerState.activeUrl != null || state.isCastRemoteMode
+    val isFullscreenPlayer = state.screen == MediaScreen.PLAYER || (isInSystemPip && isPlayerLoaded)
+    val showMiniPlayer = state.isMiniPlayer && !isFullscreenPlayer && isPlayerLoaded
+    val showBottomBar = !isFullscreenPlayer && (
+        state.screen == MediaScreen.HOME ||
+            state.screen == MediaScreen.SEARCH ||
+            state.screen == MediaScreen.SETTINGS
+        )
 
     MaterialTheme(colorScheme = MediaDarkColorScheme) {
         Scaffold(
@@ -193,46 +200,87 @@ fun MediaRootApp(
                     .fillMaxSize()
                     .padding(bottom = if (showBottomBar) innerPadding.calculateBottomPadding() else 0.dp)
             ) {
-                AnimatedContent(
-                    targetState = state.screen,
-                    transitionSpec = {
-                        fadeIn(animationSpec = tween(150)) togetherWith fadeOut(animationSpec = tween(150))
-                    },
-                    label = "media_screen_transition"
-                ) { screen ->
-                    when (screen) {
-                        MediaScreen.HOME -> MediaHomeScreen(
-                            state = state,
-                            onSearchClick = viewModel::openSearch,
-                            onCastClick = viewModel::toggleCastToTv,
-                            onOpenHistory = viewModel::openHistoryEntry,
-                            onOpenTitle = viewModel::openTitle,
-                            onQuickPlayTitle = { id ->
-                                val h = state.continueWatching.firstOrNull { it.titleId == id }
-                                viewModel.openTitle(id, initialSeason = h?.season, initialEpisode = h?.episode)
-                            }
+                if (!isFullscreenPlayer) {
+                    AnimatedContent(
+                        targetState = if (state.screen == MediaScreen.PLAYER) MediaScreen.HOME else state.screen,
+                        transitionSpec = {
+                            fadeIn(animationSpec = tween(150)) togetherWith fadeOut(animationSpec = tween(150))
+                        },
+                        label = "media_screen_transition"
+                    ) { screen ->
+                        when (screen) {
+                            MediaScreen.HOME -> MediaHomeScreen(
+                                state = state,
+                                onSearchClick = viewModel::openSearch,
+                                onCastClick = viewModel::toggleCastToTv,
+                                onOpenHistory = viewModel::openHistoryEntry,
+                                onOpenTitle = viewModel::openTitle,
+                                onQuickPlayTitle = { id ->
+                                    val h = state.continueWatching.firstOrNull { it.titleId == id }
+                                    viewModel.openTitle(id, initialSeason = h?.season, initialEpisode = h?.episode)
+                                }
+                            )
+                            MediaScreen.SEARCH -> MediaSearchScreen(
+                                state = state,
+                                onQueryChange = viewModel::updateSearchQuery,
+                                onSearch = viewModel::runSearch,
+                                onOpenTitle = viewModel::openTitle
+                            )
+                            MediaScreen.DETAIL -> MediaDetailScreen(
+                                state = state,
+                                onBack = viewModel::navigateBack,
+                                onPlayBest = { ep -> viewModel.playBestStream(ep) },
+                                onOpenManualStreams = { ep -> viewModel.loadStreams(ep) }
+                            )
+                            MediaScreen.STREAMS -> MediaStreamsScreen(
+                                streams = state.streams,
+                                isLoading = state.isLoading,
+                                onBack = viewModel::navigateBack,
+                                onPlayStream = viewModel::playStream
+                            )
+                            MediaScreen.SETTINGS -> MediaSettingsScreen(
+                                state = state,
+                                onSave = viewModel::saveConfig
+                            )
+                            MediaScreen.PLAYER -> Unit
+                        }
+                    }
+
+                    if (state.isLoading) {
+                        LinearProgressIndicator(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .align(Alignment.TopCenter),
+                            color = AccentIndigoBright,
+                            trackColor = Color.Transparent
                         )
-                        MediaScreen.SEARCH -> MediaSearchScreen(
+                    }
+                }
+
+                // Single persistent player container for seamless Fullscreen <-> In-App Mini-Player <-> System PiP
+                if (isFullscreenPlayer || showMiniPlayer) {
+                    val containerModifier = if (isFullscreenPlayer) {
+                        Modifier.fillMaxSize()
+                    } else {
+                        Modifier
+                            .align(Alignment.BottomEnd)
+                            .navigationBarsPadding()
+                            .padding(end = 12.dp, bottom = 12.dp)
+                            .width(216.dp)
+                            .aspectRatio(16f / 9f)
+                            .shadow(16.dp, RoundedCornerShape(14.dp))
+                            .clip(RoundedCornerShape(14.dp))
+                            .border(1.dp, Color(0x33FFFFFF), RoundedCornerShape(14.dp))
+                    }
+
+                    Box(modifier = containerModifier.background(Color.Black)) {
+                        MediaPlayerScreen(
                             state = state,
-                            onQueryChange = viewModel::updateSearchQuery,
-                            onSearch = viewModel::runSearch,
-                            onOpenTitle = viewModel::openTitle
-                        )
-                        MediaScreen.DETAIL -> MediaDetailScreen(
-                            state = state,
-                            onBack = viewModel::navigateBack,
-                            onPlayBest = { ep -> viewModel.playBestStream(ep) },
-                            onOpenManualStreams = { ep -> viewModel.loadStreams(ep) }
-                        )
-                        MediaScreen.STREAMS -> MediaStreamsScreen(
-                            streams = state.streams,
-                            isLoading = state.isLoading,
-                            onBack = viewModel::navigateBack,
-                            onPlayStream = viewModel::playStream
-                        )
-                        MediaScreen.PLAYER -> MediaPlayerScreen(
-                            state = state,
-                            onBack = viewModel::navigateBack,
+                            isMiniPlayer = showMiniPlayer,
+                            isInSystemPip = isInSystemPip,
+                            onMinimize = viewModel::minimizeToMiniPlayer,
+                            onExpand = viewModel::expandMiniPlayer,
+                            onCloseMini = viewModel::closeMiniPlayer,
                             onEnterPip = onEnterPip,
                             onAttachSurface = { surface -> viewModel.playerEngine.attachSurface(surface) },
                             onSurfaceSizeChanged = { w, h -> viewModel.playerEngine.updateSurfaceSize(w, h) },
@@ -249,21 +297,7 @@ fun MediaRootApp(
                             onSelectEpisode = { ep -> viewModel.playBestStream(ep) },
                             onToggleCast = viewModel::toggleCastToTv
                         )
-                        MediaScreen.SETTINGS -> MediaSettingsScreen(
-                            state = state,
-                            onSave = viewModel::saveConfig
-                        )
                     }
-                }
-
-                if (state.isLoading && state.screen != MediaScreen.PLAYER) {
-                    LinearProgressIndicator(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .align(Alignment.TopCenter),
-                        color = AccentIndigoBright,
-                        trackColor = Color.Transparent
-                    )
                 }
             }
         }
@@ -944,28 +978,48 @@ private fun MediaDetailScreen(
                 }
 
                 items(seasonEpisodes, key = { it.id.ifBlank { "${it.season}-${it.episode}" } }) { ep ->
+                    val isCurrentEp = state.selectedEpisode?.season == ep.season && state.selectedEpisode?.episode == ep.episode
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 18.dp, vertical = 5.dp)
+                            .padding(horizontal = 18.dp, vertical = 6.dp)
                             .clip(RoundedCornerShape(12.dp))
                             .background(SurfaceCard)
-                            .border(1.dp, BorderSubtle, RoundedCornerShape(12.dp))
+                            .border(
+                                1.dp,
+                                if (isCurrentEp) AccentIndigoBright else BorderSubtle,
+                                RoundedCornerShape(12.dp)
+                            )
                             .clickable { onPlayBest(ep) }
-                            .padding(14.dp),
+                            .padding(10.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
                         Box(
                             modifier = Modifier
-                                .size(38.dp)
-                                .clip(CircleShape)
-                                .background(AccentSoft),
+                                .width(124.dp)
+                                .aspectRatio(16f / 9f)
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(SurfaceElevated),
                             contentAlignment = Alignment.Center
                         ) {
-                            Icon(Icons.Default.PlayArrow, contentDescription = null, tint = Color(0xFFC7D2FE))
+                            AsyncImage(
+                                model = ep.thumbnailUrl ?: detail.backdropUrl ?: detail.posterUrl,
+                                contentDescription = ep.title,
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                            Box(
+                                modifier = Modifier
+                                    .size(32.dp)
+                                    .clip(CircleShape)
+                                    .background(Color(0x990A0B0F)),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(Icons.Default.PlayArrow, contentDescription = null, tint = Color.White, modifier = Modifier.size(20.dp))
+                            }
                         }
-                        Column(modifier = Modifier.weight(1f)) {
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                             Text(
                                 text = "${ep.episode}. ${ep.title}",
                                 fontSize = 14.sp,
@@ -974,10 +1028,14 @@ private fun MediaDetailScreen(
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
+                            ep.airDate?.takeIf { it.isNotBlank() }?.let { date ->
+                                Text(date, fontSize = 10.5.sp, color = Color(0xFFA5B4FC))
+                            }
                             ep.overview?.takeIf { it.isNotBlank() }?.let {
                                 Text(
                                     text = it,
-                                    fontSize = 12.sp,
+                                    fontSize = 11.5.sp,
+                                    lineHeight = 16.sp,
                                     color = TextMuted,
                                     maxLines = 2,
                                     overflow = TextOverflow.Ellipsis
@@ -1070,7 +1128,11 @@ private fun MediaStreamsScreen(
 @Composable
 private fun MediaPlayerScreen(
     state: MediaUiState,
-    onBack: () -> Unit,
+    isMiniPlayer: Boolean,
+    isInSystemPip: Boolean,
+    onMinimize: () -> Unit,
+    onExpand: () -> Unit,
+    onCloseMini: () -> Unit,
     onEnterPip: () -> Unit,
     onAttachSurface: (android.view.Surface?) -> Unit,
     onSurfaceSizeChanged: (Int, Int) -> Unit,
@@ -1091,7 +1153,7 @@ private fun MediaPlayerScreen(
     val view = LocalView.current
     val configuration = LocalConfiguration.current
     val isLandscape = configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
-    val isInPip = (context as? Activity)?.isInPictureInPictureMode == true
+    val isInPip = isInSystemPip || isMiniPlayer
 
     var userOverrodeOrientation by remember(state.playerState.activeUrl) { mutableStateOf(false) }
 
@@ -1105,10 +1167,18 @@ private fun MediaPlayerScreen(
         }
     }
 
-    // Automatically enter fullscreen in the best orientation for the video as soon as playback starts.
-    LaunchedEffect(state.playerState.activeUrl, state.playerState.videoWidth, state.playerState.videoHeight) {
-        if (userOverrodeOrientation) return@LaunchedEffect
+    LaunchedEffect(isMiniPlayer, isInSystemPip, state.playerState.activeUrl, state.playerState.videoWidth, state.playerState.videoHeight) {
         val activity = context as? Activity ?: return@LaunchedEffect
+        val window = activity.window
+        val controller = WindowCompat.getInsetsController(window, view)
+        if (isMiniPlayer) {
+            controller.show(WindowInsetsCompat.Type.systemBars())
+            activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+            return@LaunchedEffect
+        }
+        controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        controller.hide(WindowInsetsCompat.Type.systemBars())
+        if (isInSystemPip || userOverrodeOrientation) return@LaunchedEffect
         val w = state.playerState.videoWidth
         val h = state.playerState.videoHeight
         val isVerticalVideo = w > 0 && h > 0 && h > w
@@ -1119,16 +1189,13 @@ private fun MediaPlayerScreen(
         }
     }
 
-    // Fullscreen immersive system bars while in Player; restore orientation on exit
     DisposableEffect(view) {
-        val window = (view.context as? Activity)?.window
-        val controller = window?.let { WindowCompat.getInsetsController(it, view) }
-        controller?.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-        controller?.hide(WindowInsetsCompat.Type.systemBars())
-        (view.context as? Activity)?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
         onDispose {
-            controller?.show(WindowInsetsCompat.Type.systemBars())
-            (view.context as? Activity)?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+            val activity = view.context as? Activity
+            activity?.let { act ->
+                WindowCompat.getInsetsController(act.window, view).show(WindowInsetsCompat.Type.systemBars())
+                act.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+            }
         }
     }
 
@@ -1174,14 +1241,18 @@ private fun MediaPlayerScreen(
         modifier = Modifier
             .fillMaxSize()
             .background(Color.Black)
-            .pointerInput(isLocked) {
+            .pointerInput(isLocked, isLandscape, isInPip, isMiniPlayer) {
+                if (isMiniPlayer) {
+                    detectTapGestures(onTap = { onExpand() })
+                    return@pointerInput
+                }
                 detectTapGestures(
                     onTap = {
                         controlsVisible = !controlsVisible
                         interactionTick++
                     },
                     onDoubleTap = { offset ->
-                        if (isLocked) return@detectTapGestures
+                        if (isLocked || isInPip) return@detectTapGestures
                         if (offset.x < size.width / 2f) onSeekBy(-10_000L)
                         else onSeekBy(10_000L)
                         controlsVisible = true
@@ -1189,8 +1260,8 @@ private fun MediaPlayerScreen(
                     }
                 )
             }
-            .pointerInput(isLocked, isLandscape, isInPip) {
-                if (isLocked || isInPip) return@pointerInput
+            .pointerInput(isLocked, isLandscape, isInPip, isMiniPlayer) {
+                if (isLocked || isInPip || isMiniPlayer) return@pointerInput
                 var accumY = 0f
                 var triggered = false
                 detectVerticalDragGestures(
@@ -1202,12 +1273,10 @@ private fun MediaPlayerScreen(
                         accumY += dragAmount
                         if (!triggered) {
                             if (accumY > 110f) {
-                                // Swipe down anywhere: put video into PiP and return to the app behind it.
                                 triggered = true
                                 controlsVisible = false
-                                onEnterPip()
+                                onMinimize()
                             } else if (!isLandscape && accumY < -110f) {
-                                // Swipe up in portrait: enter landscape fullscreen.
                                 triggered = true
                                 toggleOrientation(true)
                             }
@@ -1276,7 +1345,60 @@ private fun MediaPlayerScreen(
             )
         }
 
-        // Unlocked Overlay Controls (hidden automatically inside PiP window)
+        if (isMiniPlayer && !isInSystemPip) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .clickable { onExpand() }
+            ) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(6.dp)
+                        .size(26.dp)
+                        .clip(CircleShape)
+                        .background(Color(0xBB0A0B0F))
+                        .clickable { onCloseMini() },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(Icons.Default.Close, contentDescription = "Fechar", tint = Color.White, modifier = Modifier.size(16.dp))
+                }
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomStart)
+                        .padding(start = 6.dp, bottom = 8.dp)
+                        .size(28.dp)
+                        .clip(CircleShape)
+                        .background(Color(0xBB0A0B0F))
+                        .clickable { onTogglePlayPause() },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
+                        contentDescription = if (isPlaying) "Pausar" else "Play",
+                        tint = Color.White,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+                val miniProg = if (durationMs > 0L) (positionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f) else 0f
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(3.dp)
+                        .align(Alignment.BottomCenter)
+                        .background(Color(0x44FFFFFF))
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth(miniProg)
+                            .fillMaxHeight()
+                            .background(AccentIndigoBright)
+                    )
+                }
+            }
+        }
+
+        // Unlocked Overlay Controls (hidden automatically inside PiP window & mini-player)
         AnimatedVisibility(
             visible = controlsVisible && !isLocked && !isInPip,
             enter = fadeIn(tween(150)),
@@ -1294,8 +1416,8 @@ private fun MediaPlayerScreen(
                         .padding(horizontal = 12.dp, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    IconButton(onClick = onBack) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Voltar", tint = Color.White)
+                    IconButton(onClick = onMinimize) {
+                        Icon(Icons.Default.ExpandMore, contentDescription = "Minimizar", tint = Color.White, modifier = Modifier.size(28.dp))
                     }
                     Column(modifier = Modifier.weight(1f).padding(horizontal = 6.dp)) {
                         Text(

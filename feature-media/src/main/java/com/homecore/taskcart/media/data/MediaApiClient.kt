@@ -48,6 +48,19 @@ private data class BackendHistoryUpsert(
 )
 
 @Serializable
+private data class BackendEpisodeItem(
+    @SerialName("imdb_id") val imdbId: String? = null,
+    val season: Int = 1,
+    val episode: Int = 1,
+    val title: String? = null,
+    val overview: String? = null,
+    @SerialName("still_url") val stillUrl: String? = null,
+    @SerialName("thumbnail_url") val thumbnailUrl: String? = null,
+    @SerialName("runtime_minutes") val runtimeMinutes: Int? = null,
+    @SerialName("air_date") val airDate: String? = null
+)
+
+@Serializable
 private data class BackendTitleItem(
     @SerialName("imdb_id") val imdbId: String = "",
     @SerialName("media_type") val mediaType: String = "movie",
@@ -60,7 +73,7 @@ private data class BackendTitleItem(
     val genres: List<String> = emptyList(),
     @SerialName("runtime_minutes") val runtimeMinutes: Int? = null,
     @SerialName("original_language") val originalLanguage: String? = null,
-    val episodes: List<MediaEpisode> = emptyList()
+    val episodes: List<BackendEpisodeItem> = emptyList()
 )
 
 @Serializable
@@ -186,7 +199,18 @@ class MediaApiClient(
             genres = item.genres,
             runtimeMinutes = item.runtimeMinutes,
             originalLanguage = item.originalLanguage,
-            episodes = item.episodes
+            episodes = item.episodes.map { ep ->
+                MediaEpisode(
+                    id = ep.imdbId ?: "${item.imdbId}:${ep.season}:${ep.episode}",
+                    season = ep.season,
+                    episode = ep.episode,
+                    title = ep.title?.takeIf { it.isNotBlank() } ?: "Episódio ${ep.episode}",
+                    overview = ep.overview,
+                    thumbnailUrl = ep.thumbnailUrl ?: ep.stillUrl,
+                    runtimeMinutes = ep.runtimeMinutes,
+                    airDate = ep.airDate
+                )
+            }
         )
     }
 
