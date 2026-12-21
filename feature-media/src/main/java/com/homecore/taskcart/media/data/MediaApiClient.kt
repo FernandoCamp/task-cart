@@ -230,6 +230,49 @@ class MediaApiClient(
         }
     }
 
+    suspend fun resolveDirectStreamUrl(url: String): String = withContext(Dispatchers.IO) {
+        if (url.isBlank() || !url.contains("torrentio.strem.fun")) return@withContext url
+        runCatching {
+            val clientNoFollow = httpClient.newBuilder()
+                .followRedirects(false)
+                .followSslRedirects(false)
+                .build()
+            val req = Request.Builder()
+                .url(url)
+                .header("User-Agent", "Mozilla/5.0 (Linux; Android 15) HomeCoreMedia/1.0")
+                .header("Range", "bytes=0-0")
+                .get()
+                .build()
+            clientNoFollow.newCall(req).execute().use { resp ->
+                val loc = resp.header("Location")
+                if (resp.isRedirect && !loc.isNullOrBlank()) loc else url
+            }
+        }.getOrDefault(url)
+    }
+
+    suspend fun downloadSubtitleToCache(cacheDir: java.io.File, url: String): String? = withContext(Dispatchers.IO) {
+        if (url.isBlank()) return@withContext null
+        if (!url.startsWith("http://") && !url.startsWith("https://")) return@withContext url
+        runCatching {
+            val subsDir = java.io.File(cacheDir, "subs").apply { mkdirs() }
+            val key = url.hashCode().toUInt().toString(16)
+            val dest = java.io.File(subsDir, "sub_$key.srt")
+            if (dest.exists() && dest.length() > 64L) return@withContext dest.absolutePath
+            val req = Request.Builder()
+                .url(url)
+                .header("User-Agent", "Mozilla/5.0 (Linux; Android 15) HomeCoreMedia/1.0")
+                .get()
+                .build()
+            httpClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@withContext null
+                val bytes = resp.body?.bytes() ?: return@withContext null
+                if (bytes.size < 32) return@withContext null
+                dest.writeBytes(bytes)
+                dest.absolutePath
+            }
+        }.getOrNull()
+    }
+
     suspend fun resolveStream(request: MediaResolveRequest): MediaResolveResponse =
         withContext(Dispatchers.IO) {
             if (!request.url.isNullOrBlank() && request.infoHash.isNullOrBlank()) {

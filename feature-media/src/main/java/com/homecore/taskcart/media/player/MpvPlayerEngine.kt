@@ -1,9 +1,12 @@
 package com.homecore.taskcart.media.player
 
 import android.content.Context
+import android.util.Base64
 import android.util.Log
 import android.view.Surface
 import dev.jdtech.mpv.MPVLib
+import java.io.File
+import java.security.KeyStore
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -87,11 +90,51 @@ class MpvPlayerEngine(
     @Volatile
     private var pendingStartMs: Long = 0L
 
+    @Volatile
+    private var fileLoaded: Boolean = false
+
+    @Volatile
+    private var pendingSubtitlePath: String? = null
+
+    @Volatile
+    private var pendingSubtitleDelayMs: Long = 0L
+
+    private fun exportSystemCaBundle(context: Context): String? = runCatching {
+        val outFile = File(context.filesDir, "mpv-cacert.pem")
+        val ks = KeyStore.getInstance("AndroidCAStore").apply { load(null) }
+        val sb = StringBuilder()
+        val aliases = ks.aliases()
+        var count = 0
+        while (aliases.hasMoreElements()) {
+            val alias = aliases.nextElement()
+            val cert = ks.getCertificate(alias) ?: continue
+            val encoded = Base64.encodeToString(cert.encoded, Base64.DEFAULT)
+            sb.append("-----BEGIN CERTIFICATE-----\n")
+            sb.append(encoded)
+            if (!encoded.endsWith("\n")) sb.append("\n")
+            sb.append("-----END CERTIFICATE-----\n")
+            count++
+        }
+        if (count == 0) return null
+        outFile.writeText(sb.toString())
+        Log.i(TAG, "Exported $count system CA certs to ${outFile.absolutePath}")
+        outFile.absolutePath
+    }.onFailure { err ->
+        Log.w(TAG, "Failed to export AndroidCAStore: ${err.message}")
+    }.getOrNull()
+
     override fun initialize(context: Context) {
         if (initialized) return
         initialized = true
         runCatching {
+            val caBundlePath = exportSystemCaBundle(context.applicationContext)
             MPVLib.create(context.applicationContext)
+            if (caBundlePath != null) {
+                MPVLib.setOptionString("tls-ca-file", caBundlePath)
+                MPVLib.setOptionString("tls-verify", "yes")
+            }
+            MPVLib.setOptionString("ytdl", "no")
+            MPVLib.setOptionString("user-agent", "Mozilla/5.0 (Linux; Android 15) HomeCoreMedia/1.0")
             MPVLib.setOptionString("vo", options.vo)
             MPVLib.setOptionString("gpu-context", "android")
             MPVLib.setOptionString("hwdec", options.hwdec)
@@ -199,9 +242,11 @@ class MpvPlayerEngine(
             }
             MPVLib.setPropertyBoolean("pause", false)
             MPVLib.setPropertyDouble("speed", _state.value.speed.toDouble())
+            fileLoaded = false
             _state.value = _state.value.copy(
                 activeUrl = url,
                 positionMs = startPositionMs.coerceAtLeast(0L),
+                durationMs = 0L,
                 isPlaying = true,
                 audioTracks = emptyList(),
                 selectedAudioTrackId = null,
@@ -283,10 +328,14 @@ class MpvPlayerEngine(
 
     override fun setSubtitleUrl(url: String?) {
         _state.value = _state.value.copy(activeSubtitleUrl = url)
+        pendingSubtitlePath = url
         if (!initialized) return
         if (!url.isNullOrBlank()) {
-            runCatching { MPVLib.command(arrayOf("sub-add", url, "select")) }
-                .onFailure { Log.w(TAG, "sub-add erro: ${it.message}") }
+            // If file hasn't finished opening yet, MPV_EVENT_FILE_LOADED will attach pendingSubtitlePath cleanly.
+            if (fileLoaded) {
+                runCatching { MPVLib.command(arrayOf("sub-add", url, "select")) }
+                    .onFailure { Log.w(TAG, "sub-add erro: ${it.message}") }
+            }
         } else {
             runCatching { MPVLib.setPropertyString("sid", "no") }
                 .onFailure { Log.w(TAG, "sid=no erro: ${it.message}") }
@@ -294,6 +343,7 @@ class MpvPlayerEngine(
     }
 
     override fun setSubtitleDelayMs(offsetMs: Long) {
+        pendingSubtitleDelayMs = offsetMs
         if (initialized) runCatching { MPVLib.setPropertyDouble("sub-delay", -offsetMs / 1000.0) }
         _state.value = _state.value.copy(subtitleDelayMs = offsetMs)
     }
@@ -339,9 +389,25 @@ class MpvPlayerEngine(
 
     override fun event(eventId: Int) {
         if (eventId == MPVLib.MPV_EVENT_FILE_LOADED) {
+            fileLoaded = true
             refreshAudioTracks()
+            pendingSubtitlePath?.takeIf { it.isNotBlank() }?.let { subPath ->
+                runCatching {
+                    MPVLib.command(arrayOf("sub-add", subPath, "select"))
+                    MPVLib.setPropertyDouble("sub-delay", -pendingSubtitleDelayMs / 1000.0)
+                }.onFailure { Log.w(TAG, "deferred sub-add erro: ${it.message}") }
+            }
         } else if (eventId == MPVLib.MPV_EVENT_END_FILE) {
-            _state.value = _state.value.copy(isPlaying = false)
+            val wasLoaded = fileLoaded
+            fileLoaded = false
+            _state.value = _state.value.copy(
+                isPlaying = false,
+                statusMessage = if (!wasLoaded && _state.value.activeUrl != null) {
+                    "Falha ao abrir vídeo — tente outra fonte"
+                } else {
+                    _state.value.statusMessage
+                }
+            )
         }
     }
 

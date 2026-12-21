@@ -1333,11 +1333,16 @@ private fun MediaPlayerScreen(
                 modifier = Modifier
                     .align(Alignment.Center)
                     .clip(RoundedCornerShape(12.dp))
-                    .background(Color(0xBB0A0B0F))
+                    .background(Color(0xCC0A0B0F))
                     .padding(horizontal = 16.dp, vertical = 10.dp)
             ) {
                 Text(state.playerState.statusMessage, color = Color.White, fontSize = 13.sp)
             }
+        } else if (!state.isCastRemoteMode && state.playerState.activeUrl != null && durationMs <= 0L) {
+            CircularProgressIndicator(
+                color = AccentIndigoBright,
+                modifier = Modifier.align(Alignment.Center).size(42.dp)
+            )
         }
 
         // Unlocked Overlay Controls

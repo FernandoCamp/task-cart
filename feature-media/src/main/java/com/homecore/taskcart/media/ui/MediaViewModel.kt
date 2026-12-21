@@ -75,6 +75,8 @@ class MediaViewModel(
     private val _uiState = MutableStateFlow(MediaUiState())
     val uiState: StateFlow<MediaUiState> = _uiState.asStateFlow()
 
+    private var appContext: Context? = null
+
     init {
         observeWs()
         observePlayer()
@@ -83,6 +85,7 @@ class MediaViewModel(
     }
 
     fun initPlayer(context: Context) {
+        appContext = context.applicationContext
         playerEngine.initialize(context.applicationContext)
     }
 
@@ -408,10 +411,14 @@ class MediaViewModel(
                 val activeSub = autoLang?.let { grouped[it]?.firstOrNull() }
                 val offset = activeSub?.offsetMs ?: 0L
 
+                val directUrl = api.resolveDirectStreamUrl(resolved.url)
+                val localSubPath = activeSub?.url?.let { subUrl ->
+                    appContext?.let { ctx -> api.downloadSubtitleToCache(ctx.cacheDir, subUrl) } ?: subUrl
+                }
                 val audioPriority = buildAudioPriorityList(title?.originalLanguage)
                 playerEngine.setPreferredAudioLangs(audioPriority)
-                playerEngine.load(resolved.url, headers = resolved.headers, startPositionMs = 0L)
-                playerEngine.setSubtitleUrl(activeSub?.url)
+                playerEngine.load(directUrl, headers = resolved.headers, startPositionMs = 0L)
+                playerEngine.setSubtitleUrl(localSubPath)
                 playerEngine.setSubtitleDelayMs(offset)
                 _uiState.update {
                     it.copy(
@@ -499,9 +506,19 @@ class MediaViewModel(
                 targetDeviceId = _uiState.value.config.tvDeviceId
             )
         } else {
-            playerEngine.setSubtitleUrl(subtitle.url)
-            playerEngine.setSubtitleDelayMs(subtitle.offsetMs)
-            broadcastPlaybackState()
+            val ctx = appContext
+            if (ctx != null) {
+                viewModelScope.launch {
+                    val localSubPath = api.downloadSubtitleToCache(ctx.cacheDir, subtitle.url) ?: subtitle.url
+                    playerEngine.setSubtitleUrl(localSubPath)
+                    playerEngine.setSubtitleDelayMs(subtitle.offsetMs)
+                    broadcastPlaybackState()
+                }
+            } else {
+                playerEngine.setSubtitleUrl(subtitle.url)
+                playerEngine.setSubtitleDelayMs(subtitle.offsetMs)
+                broadcastPlaybackState()
+            }
         }
     }
 
