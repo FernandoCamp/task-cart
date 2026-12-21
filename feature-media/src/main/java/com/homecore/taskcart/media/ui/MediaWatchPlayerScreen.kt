@@ -289,14 +289,29 @@ fun PersistentVideoStage(
         }
     }
 
-    // Auto-play next episode countdown when near end
+    // Auto-play next episode countdown & seamless auto-advance when near end
     var nextEpDismissedForUrl by remember { mutableStateOf<String?>(null) }
+    var autoAdvancedForUrl by remember { mutableStateOf<String?>(null) }
     val remainingMs = (durationMs - positionMs).coerceAtLeast(0L)
     val showNextEpCountdown = !isInPip &&
         nextEpisode != null &&
         durationMs > 60_000L &&
         remainingMs in 1L..12_000L &&
         nextEpDismissedForUrl != state.playerState.activeUrl
+
+    LaunchedEffect(state.config.autoPlayNext, nextEpisode?.id, state.playerState.activeUrl, remainingMs, durationMs) {
+        val url = state.playerState.activeUrl ?: return@LaunchedEffect
+        if (state.config.autoPlayNext &&
+            nextEpisode != null &&
+            durationMs > 60_000L &&
+            remainingMs in 1L..1_500L &&
+            nextEpDismissedForUrl != url &&
+            autoAdvancedForUrl != url
+        ) {
+            autoAdvancedForUrl = url
+            onPlayNextEpisode()
+        }
+    }
 
     val effectivePos = if (isScrubbing) scrubPositionMs else positionMs
     val effectiveRemaining = (durationMs - effectivePos).coerceAtLeast(0L)
@@ -531,7 +546,11 @@ fun PersistentVideoStage(
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         Column {
-                            Text("A seguir", style = MaterialTheme.typography.labelSmall, color = MediaTokens.AccentTint)
+                            Text(
+                                if (state.isNextEpisodePreloaded) "A seguir · Pronto" else "A seguir",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (state.isNextEpisodePreloaded) MediaTokens.Success else MediaTokens.AccentTint
+                            )
                             Text(
                                 "T${next.season}:E${next.episode} (${(remainingMs / 1000L)}s)",
                                 style = MaterialTheme.typography.labelMedium,
@@ -1193,7 +1212,7 @@ fun WatchPortraitDetailsColumn(
                     item {
                         WatchActionPill(
                             icon = Icons.Default.SkipNext,
-                            label = "Próximo ep.",
+                            label = if (state.isNextEpisodePreloaded) "Próximo ep. · Pronto" else "Próximo ep.",
                             highlighted = true,
                             onClick = onPlayNextEpisode
                         )

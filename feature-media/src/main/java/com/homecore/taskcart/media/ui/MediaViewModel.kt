@@ -77,6 +77,7 @@ data class MediaUiState(
     val isCastRemoteMode: Boolean = false,
     val isMiniPlayer: Boolean = false,
     val isFullscreenLandscape: Boolean = false,
+    val isNextEpisodePreloaded: Boolean = false,
     val previousScreen: MediaScreen = MediaScreen.HOME,
     val wsConnected: Boolean = false,
     val remotePlaybackState: PlaybackStatePayload? = null,
@@ -101,6 +102,26 @@ class MediaViewModel(
     private var resumeFallbackStartMs: Long = 0L
     private var lastProgressPersistAtMs: Long = 0L
     private var searchDebounceJob: Job? = null
+    private var preloadJob: Job? = null
+    private var preloadedNext: PreloadedNextEpisode? = null
+    private var preloadingNextKey: String? = null
+
+    private data class PreloadedNextEpisode(
+        val key: String,
+        val titleId: String,
+        val episode: MediaEpisode,
+        val streams: List<MediaStream>,
+        val bestStream: MediaStream,
+        val resolved: com.homecore.taskcart.media.data.MediaResolveResponse,
+        val directUrl: String,
+        val filename: String,
+        val subtitles: List<MediaSubtitle>,
+        val subtitleGroups: Map<String, List<MediaSubtitle>>,
+        val autoSubLang: String?,
+        val chosenSub: MediaSubtitle?,
+        val localSubPath: String?,
+        val preloadedAtMs: Long
+    )
 
     init {
         observeWs()
@@ -283,6 +304,116 @@ class MediaViewModel(
                         persistWatchProgress()
                     }
                 }
+                // Preload next episode torrent metadata/streams/URL/subtitle once playback reaches 80%.
+                if (snapshot.isPlaying && snapshot.durationMs >= 60_000L &&
+                    snapshot.positionMs >= (snapshot.durationMs * 80L) / 100L
+                ) {
+                    maybePreloadNextEpisode()
+                }
+            }
+        }
+    }
+
+    private fun clearPreloadedNext() {
+        preloadJob?.cancel()
+        preloadJob = null
+        preloadedNext = null
+        preloadingNextKey = null
+        if (_uiState.value.isNextEpisodePreloaded) {
+            _uiState.update { it.copy(isNextEpisodePreloaded = false) }
+        }
+    }
+
+    private fun maybePreloadNextEpisode() {
+        val current = _uiState.value
+        val title = current.selectedTitle ?: return
+        val nextEp = getNextEpisode(current) ?: return
+        val key = "${title.id}:${nextEp.season}:${nextEp.episode}"
+        if (preloadedNext?.key == key || preloadingNextKey == key) return
+        preloadingNextKey = key
+        preloadJob?.cancel()
+        preloadJob = viewModelScope.launch {
+            runCatching {
+                val (streamsRes, subsRes) = coroutineScope {
+                    val st = async {
+                        runCatching {
+                            api.getStreams(
+                                titleId = title.id,
+                                season = nextEp.season,
+                                episode = nextEp.episode,
+                                mediaType = title.type
+                            )
+                        }
+                    }
+                    val sb = async {
+                        runCatching {
+                            api.getSubtitles(
+                                titleId = title.id,
+                                season = nextEp.season,
+                                episode = nextEp.episode,
+                                mediaType = title.type
+                            )
+                        }
+                    }
+                    st.await() to sb.await()
+                }
+                val streams = streamsRes.getOrNull().orEmpty()
+                val ranked = rankStreamsForDevice(streams)
+                val best = ranked.firstOrNull() ?: return@runCatching
+                val resolved = api.resolveStream(
+                    MediaResolveRequest(
+                        streamId = best.id.takeIf { it.isNotBlank() },
+                        infoHash = best.infoHash,
+                        fileIdx = best.fileIdx,
+                        url = best.url,
+                        title = title.title,
+                        season = nextEp.season,
+                        episode = nextEp.episode
+                    )
+                )
+                val directUrl = api.resolveDirectStreamUrl(resolved.url)
+                val subs = resolved.subtitles.ifEmpty { subsRes.getOrDefault(emptyList()) }
+                val filename = resolved.filename ?: best.title
+                val grouped = groupAndRankSubtitles(subs, filename)
+                val prefNorm = normalizeSubLang(_uiState.value.config.preferredSubtitleLang)
+                val autoLang = if (_uiState.value.config.subtitleAutoSync) {
+                    grouped.keys.firstOrNull { it == prefNorm } ?: grouped.keys.firstOrNull()
+                } else null
+                var chosenSub = autoLang?.let { grouped[it]?.firstOrNull() }
+                var localSubPath: String? = null
+                if (autoLang != null) {
+                    val ctx = appContext
+                    for (cand in grouped[autoLang].orEmpty().take(5)) {
+                        val dl = if (ctx != null) api.downloadSubtitleToCache(ctx.cacheDir, cand.url) else cand.url
+                        if (dl != null) {
+                            chosenSub = cand
+                            localSubPath = dl
+                            break
+                        }
+                    }
+                }
+                if (_uiState.value.selectedTitle?.id == title.id) {
+                    preloadedNext = PreloadedNextEpisode(
+                        key = key,
+                        titleId = title.id,
+                        episode = nextEp,
+                        streams = ranked,
+                        bestStream = best,
+                        resolved = resolved,
+                        directUrl = directUrl,
+                        filename = filename,
+                        subtitles = subs,
+                        subtitleGroups = grouped,
+                        autoSubLang = autoLang,
+                        chosenSub = chosenSub,
+                        localSubPath = localSubPath,
+                        preloadedAtMs = android.os.SystemClock.elapsedRealtime()
+                    )
+                    _uiState.update { it.copy(isNextEpisodePreloaded = true) }
+                }
+            }
+            if (preloadingNextKey == key) {
+                preloadingNextKey = null
             }
         }
     }
@@ -411,6 +542,7 @@ class MediaViewModel(
     }
 
     fun quickPlayTitle(titleId: String) {
+        if (_uiState.value.selectedTitle?.id != titleId) clearPreloadedNext()
         val existingHistory = _uiState.value.continueWatching.firstOrNull { it.titleId == titleId }
         if (existingHistory != null) {
             openHistoryEntry(existingHistory)
@@ -492,6 +624,7 @@ class MediaViewModel(
     }
 
     fun openTitle(titleId: String, initialSeason: Int? = null, initialEpisode: Int? = null) {
+        if (_uiState.value.selectedTitle?.id != titleId) clearPreloadedNext()
         viewModelScope.launch {
             _uiState.update { it.copy(isLoading = true, errorMessage = null) }
             runCatching { api.getTitleDetail(titleId) }
@@ -525,6 +658,7 @@ class MediaViewModel(
     }
 
     fun openHistoryEntry(entry: WatchHistoryEntry) {
+        if (_uiState.value.selectedTitle?.id != entry.titleId) clearPreloadedNext()
         val resumeMs = entry.positionMs.coerceAtLeast(0L)
         viewModelScope.launch {
             _uiState.update {
@@ -937,6 +1071,67 @@ class MediaViewModel(
         val targetEpisode = episode ?: _uiState.value.selectedEpisode ?: if (isSeries) {
             MediaEpisode(id = "${title.id}:1:1", season = 1, episode = 1, title = "Episódio 1")
         } else null
+        val pre = preloadedNext
+        val targetKey = targetEpisode?.let { "${title.id}:${it.season}:${it.episode}" }
+        val canUsePreload = startPositionMs <= 0L &&
+            pre != null &&
+            targetKey != null &&
+            pre.key == targetKey &&
+            (android.os.SystemClock.elapsedRealtime() - pre.preloadedAtMs) < 20 * 60_000L
+        if (canUsePreload && pre != null) {
+            preloadedNext = null
+            preloadingNextKey = null
+            activeStreamInfoHash = pre.bestStream.infoHash
+            activeStreamFileIdx = pre.bestStream.fileIdx
+            resumingFromSavedUrl = true
+            resumeFallbackAttempted = false
+            resumeFallbackEpisode = targetEpisode
+            resumeFallbackStartMs = 0L
+            val prefNorm = normalizeSubLang(_uiState.value.config.preferredSubtitleLang)
+            val autoEnabled = _uiState.value.config.subtitleAutoSync
+            val offset = pre.chosenSub?.offsetMs ?: 0L
+            (playerEngine as? com.homecore.taskcart.media.player.MpvPlayerEngine)
+                ?.setSubtitlePreference(prefNorm, autoEnabled)
+            playerEngine.setPreferredAudioLangs(buildAudioPriorityList(title.originalLanguage))
+            playerEngine.load(pre.directUrl, headers = pre.resolved.headers, startPositionMs = 0L)
+            playerEngine.setSubtitleUrl(pre.localSubPath)
+            playerEngine.setSubtitleDelayMs(offset)
+            _uiState.update {
+                it.copy(
+                    isLoading = false,
+                    isNextEpisodePreloaded = false,
+                    selectedEpisode = targetEpisode,
+                    streams = pre.streams,
+                    subtitles = pre.subtitles,
+                    subtitleGroups = pre.subtitleGroups,
+                    subtitleGroupIdx = emptyMap(),
+                    activeSubNormLang = pre.autoSubLang,
+                    activeStreamFilename = pre.filename,
+                    activeSubtitle = pre.chosenSub,
+                    autoSyncFallbackTries = 0,
+                    userSelectedSub = false,
+                    subtitleOffsetMs = offset,
+                    isSyncingSub = false,
+                    isCastRemoteMode = false,
+                    isMiniPlayer = false,
+                    isFullscreenLandscape = false,
+                    previousScreen = MediaScreen.DETAIL,
+                    screen = MediaScreen.PLAYER,
+                    infoMessage = "Próximo episódio pré-carregado!"
+                )
+            }
+            broadcastPlaybackState()
+            if (autoEnabled && pre.chosenSub != null) {
+                viewModelScope.launch {
+                    delay(2500L)
+                    val st = _uiState.value
+                    if (st.playerState.activeEmbeddedSubId == null && st.activeSubtitle != null && !st.userSelectedSub && !st.isSyncingSub) {
+                        triggerAutoSync()
+                    }
+                }
+            }
+            return
+        }
         viewModelScope.launch {
             _uiState.update {
                 it.copy(
