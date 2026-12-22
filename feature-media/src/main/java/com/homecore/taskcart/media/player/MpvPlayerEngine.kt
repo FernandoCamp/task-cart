@@ -200,8 +200,8 @@ class MpvPlayerEngine(
                 MPVLib.setOptionString("sub-font", "Roboto")
                 MPVLib.setOptionString("osd-fonts-dir", fontsDirPath)
                 MPVLib.setOptionString("osd-font", "Roboto")
-                MPVLib.setOptionString("sub-font-size", "46")
-                MPVLib.setOptionString("sub-border-size", "2.5")
+                MPVLib.setOptionString("sub-font-size", "69")
+                MPVLib.setOptionString("sub-border-size", "3.0")
                 MPVLib.setOptionString("sub-shadow-offset", "1.5")
                 MPVLib.setOptionString("sub-margin-y", "38")
             }

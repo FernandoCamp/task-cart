@@ -109,7 +109,9 @@ private data class BackendSubtitleItem(
     val url: String = "",
     val source: String? = null,
     val label: String? = null,
-    @SerialName("is_hearing_impaired") val isHearingImpaired: Boolean = false
+    @SerialName("is_hearing_impaired") val isHearingImpaired: Boolean = false,
+    @SerialName("uploaded_at") val uploadedAt: String? = null,
+    @SerialName("recency_rank") val recencyRank: Long? = null
 )
 
 @Serializable
@@ -386,7 +388,10 @@ class MediaApiClient(
                 lang = s.lang,
                 label = s.label ?: "${s.lang} · ${s.source.orEmpty()}",
                 url = s.url,
-                source = s.source
+                source = s.source,
+                isHearingImpaired = s.isHearingImpaired,
+                uploadedAt = s.uploadedAt,
+                recencyRank = s.recencyRank
             )
         }
     }

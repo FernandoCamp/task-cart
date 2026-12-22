@@ -1300,10 +1300,12 @@ class MediaViewModel(
                 )
             }
             if (autoEnabled && cand != null && !_uiState.value.isCastRemoteMode && _uiState.value.playerState.activeEmbeddedSubId == null) {
-                val ctx = appContext
-                val localPath = if (ctx != null) api.downloadSubtitleToCache(ctx.cacheDir, cand.url) else cand.url
-                if (localPath != null && !_uiState.value.isCastRemoteMode && _uiState.value.playerState.activeEmbeddedSubId == null) {
-                    playerEngine.setSubtitleUrl(localPath)
+                if (!cand.url.contains("/api/media/embedded-sub")) {
+                    val ctx = appContext
+                    val localPath = if (ctx != null) api.downloadSubtitleToCache(ctx.cacheDir, cand.url) else cand.url
+                    if (localPath != null && !_uiState.value.isCastRemoteMode && _uiState.value.playerState.activeEmbeddedSubId == null) {
+                        playerEngine.setSubtitleUrl(localPath)
+                    }
                 }
             }
         }
@@ -2533,7 +2535,16 @@ class MediaViewModel(
 
 
 
-    private fun groupAndRankSubtitles(subs: List<MediaSubtitle>, videoFilename: String?): Map<String, List<MediaSubtitle>> {
+    private fun subtitleTier(sub: MediaSubtitle): Int {
+        val txt = "${sub.label.orEmpty()} ${sub.id}".lowercase()
+        return when {
+            txt.contains("forced") -> 2
+            sub.isHearingImpaired || Regex("\\b(sdh|hi|cc)\\b").containsMatchIn(txt) -> 1
+            else -> 0
+        }
+    }
+
+    private fun groupAndRankSubtitles(subs: List<MediaSubtitle>, _videoFilename: String?): Map<String, List<MediaSubtitle>> {
         val allowed = setOf("en", "pt")
         val grouped = mutableMapOf<String, MutableList<MediaSubtitle>>()
         for (s in subs) {
@@ -2545,7 +2556,13 @@ class MediaViewModel(
         val sortedKeys = grouped.keys.sortedWith(compareBy { if (it == pref) 0 else 1 })
         return buildMap {
             for (k in sortedKeys) {
-                put(k, grouped[k]!!.sortedByDescending { scoreSubtitleCompat(it, videoFilename) })
+                put(
+                    k,
+                    grouped[k]!!.sortedWith(
+                        compareBy<MediaSubtitle> { subtitleTier(it) }
+                            .thenByDescending { it.recencyRank ?: 0L }
+                    )
+                )
             }
         }
     }

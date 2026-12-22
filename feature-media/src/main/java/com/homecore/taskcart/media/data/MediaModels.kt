@@ -110,7 +110,10 @@ data class MediaSubtitle(
     val format: String? = null,
     val source: String? = null,
     @SerialName("offset_ms") val offsetMs: Long = 0L,
-    @SerialName("is_default") val isDefault: Boolean = false
+    @SerialName("is_default") val isDefault: Boolean = false,
+    @SerialName("is_hearing_impaired") val isHearingImpaired: Boolean = false,
+    @SerialName("uploaded_at") val uploadedAt: String? = null,
+    @SerialName("recency_rank") val recencyRank: Long? = null
 )
 
 @Serializable
@@ -247,6 +250,7 @@ data class HandoffRequestPayload(
 data class SubtitleSyncResultPayload(
     @SerialName("subtitle_id") val subtitleId: String? = null,
     @SerialName("offset_ms") val offsetMs: Long = 0L,
+    val scale: Double? = null,
     val confidence: Double? = null,
     val applied: Boolean? = null,
     val method: String? = null,
