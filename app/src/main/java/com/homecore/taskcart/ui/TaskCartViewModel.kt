@@ -3,6 +3,8 @@ package com.homecore.taskcart.ui
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.homecore.taskcart.assist.AssistFlowRouter
+import com.homecore.taskcart.assist.AssistJobTracker
+import com.homecore.taskcart.assist.AssistResultFormatter
 import com.homecore.taskcart.data.local.SessionPreferences
 import com.homecore.taskcart.data.local.isAllowedServerUrl
 import com.homecore.taskcart.data.local.normalizeServerUrl
@@ -95,7 +97,9 @@ class TaskCartViewModel(
     private val reminderScheduler: ReminderScheduler? = null,
     private val enablePolling: Boolean = true,
     private val autoRestoreSession: Boolean = true,
-    private val autoRedirectSso: Boolean = true
+    private val autoRedirectSso: Boolean = true,
+    private val onVoiceJobAccepted: ((String) -> Unit)? = null,
+    private val onVoiceJobDelivered: ((String) -> Unit)? = null
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(TaskCartUiState())
@@ -794,83 +798,45 @@ class TaskCartViewModel(
             _uiState.update {
                 it.copy(
                     isProcessingVoice = true,
-                    voiceStatusLabel = "Transcrevendo áudio…"
+                    voiceStatusLabel = "Enviando áudio…"
                 )
             }
             try {
                 val wavBytes = withContext(Dispatchers.IO) {
-                    runCatching { wavFile.readBytes() }.also { wavFile.delete() }.getOrThrow()
+                    wavFile.readBytes()
                 }
-                val transcription = repository.transcribeVoice(state.serverUrl, token, wavBytes)
-                val transcript = transcription.text.trim()
-                if (transcript.isBlank()) {
+                val tzOffsetMinutes = TimeZone.getDefault().getOffset(System.currentTimeMillis()) / 60_000
+                val accepted = repository.submitVoiceAsync(
+                    serverUrl = state.serverUrl,
+                    token = token,
+                    wavBytes = wavBytes,
+                    defaultHour = state.assistDefaultHour,
+                    timezoneOffsetMinutes = tzOffsetMinutes
+                )
+
+                if (accepted.ok && accepted.jobId.isNotBlank()) {
+                    withContext(Dispatchers.IO) { runCatching { wavFile.delete() } }
+                    onVoiceJobAccepted?.invoke(accepted.jobId)
+                    val message = if (enablePolling) {
+                        "Áudio enviado! Processando em segundo plano…"
+                    } else {
+                        "Áudio enviado! Você será avisado ao concluir."
+                    }
                     _uiState.update {
                         it.copy(
                             isProcessingVoice = false,
                             voiceStatusLabel = null,
-                            snackbarMessage = "Não entendi o áudio. Tente falar novamente."
+                            snackbarMessage = message
                         )
                     }
-                    return@launch
-                }
-
-                val preview = if (transcript.length > 42) transcript.take(42) + "…" else transcript
-                _uiState.update {
-                    it.copy(voiceStatusLabel = "Processando: \"$preview\"")
-                }
-
-                val tzOffsetMinutes = TimeZone.getDefault().getOffset(System.currentTimeMillis()) / 60_000
-                val ingest = repository.ingestAssistCapture(
-                    serverUrl = state.serverUrl,
-                    token = token,
-                    payload = AssistIngestRequest(
-                        intent = "indefinido",
-                        evidencia = transcript,
-                        rawText = transcript,
-                        defaultHour = state.assistDefaultHour,
-                        timezoneOffsetMinutes = tzOffsetMinutes,
-                        autoCreate = true
-                    )
-                )
-
-                val allCreated = ingest.createdItems.ifEmpty { listOfNotNull(ingest.createdItem) }
-                val allUpdated = ingest.updatedItems.ifEmpty { listOfNotNull(ingest.updatedItem) }
-                val allDuplicates = ingest.duplicateItems.ifEmpty { listOfNotNull(ingest.duplicateItem) }
-                val resolved = ingest.resolvedItems
-                val touchedItems = allCreated + allUpdated + resolved
-
-                val message = when {
-                    resolved.isNotEmpty() -> {
-                        val titles = resolved.joinToString(", ") { it.title }
-                        if (resolved.size == 1) "Concluído: $titles"
-                        else "${resolved.size} ações concluídas: $titles"
+                } else {
+                    _uiState.update {
+                        it.copy(
+                            isProcessingVoice = false,
+                            voiceStatusLabel = null,
+                            snackbarMessage = "Falha ao enfileirar áudio no servidor."
+                        )
                     }
-                    else -> {
-                        AssistFlowRouter.formatBatchResultMessage(
-                            created = allCreated,
-                            updated = allUpdated,
-                            duplicates = allDuplicates,
-                            assignedToName = ingest.assignedToName
-                        )?.bannerMessage ?: "Nenhuma ação encontrada em: \"$preview\""
-                    }
-                }
-
-                _uiState.update { current ->
-                    val mergedItems = if (touchedItems.isNotEmpty()) {
-                        sortItems(mergeById(current.items, touchedItems) { it.id })
-                    } else {
-                        current.items
-                    }
-                    current.copy(
-                        items = mergedItems,
-                        isProcessingVoice = false,
-                        voiceStatusLabel = null,
-                        snackbarMessage = message
-                    )
-                }
-                if (touchedItems.isNotEmpty()) {
-                    syncAllItemReminders(touchedItems)
-                    syncNotificationSchedules()
                 }
             } catch (err: Throwable) {
                 if (err is CancellationException) throw err
@@ -984,6 +950,26 @@ class TaskCartViewModel(
     }
 
     private suspend fun applyStreamEvent(event: TaskCartStreamEvent) {
+        val assist = event.assistResult
+        if (assist != null && assist.jobId.isNotBlank() && AssistJobTracker.markDelivered(assist.jobId)) {
+            onVoiceJobDelivered?.invoke(assist.jobId)
+            val touchedItems = assist.createdItems + assist.updatedItems + assist.resolvedItems
+            val formatted = AssistResultFormatter.format(assist)
+            _uiState.update { current ->
+                val mergedItems = if (touchedItems.isNotEmpty()) {
+                    sortItems(mergeById(current.items, touchedItems) { it.id })
+                } else {
+                    current.items
+                }
+                current.copy(items = mergedItems, snackbarMessage = formatted.bannerMessage)
+            }
+            assist.resolvedItems.forEach { reminderScheduler?.cancelItemReminder(it.id) }
+            if (touchedItems.isNotEmpty()) {
+                syncAllItemReminders(assist.createdItems + assist.updatedItems)
+                syncNotificationSchedules()
+            }
+        }
+
         if (event.category != activeCategory.queryValue) return
 
         val incomingUsers = event.users

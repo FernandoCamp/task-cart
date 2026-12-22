@@ -18,6 +18,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.lifecycleScope
 import com.homecore.taskcart.assist.AssistFlowRouter
+import com.homecore.taskcart.assist.AssistJobTracker
 import com.homecore.taskcart.assist.LocalModelManager
 import com.homecore.taskcart.data.local.SessionPreferences
 import com.homecore.taskcart.data.remote.PkceAuth
@@ -50,7 +51,9 @@ class MainActivity : ComponentActivity() {
             override fun <T : ViewModel> create(modelClass: Class<T>): T {
                 return TaskCartViewModel(
                     repository = repository,
-                    reminderScheduler = scheduler
+                    reminderScheduler = scheduler,
+                    onVoiceJobAccepted = { jobId -> AssistJobTracker.enqueueJobWatcher(appContext, jobId) },
+                    onVoiceJobDelivered = { jobId -> AssistJobTracker.cancelJobWatcher(appContext, jobId) }
                 ) as T
             }
         }

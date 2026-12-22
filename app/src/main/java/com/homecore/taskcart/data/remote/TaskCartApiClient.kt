@@ -23,6 +23,7 @@ import com.homecore.taskcart.data.model.TaskCartStreamEvent
 import com.homecore.taskcart.data.model.TaskCartUsersResponse
 import com.homecore.taskcart.data.model.UpdateItemRequest
 import com.homecore.taskcart.data.model.UpdateReimbursementStatusRequest
+import com.homecore.taskcart.data.model.VoiceAsyncAcceptedResponse
 import com.homecore.taskcart.data.model.VoiceTranscribeResponse
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -77,7 +78,7 @@ class TaskCartApiClient(
 
     private val assistClient: OkHttpClient = client.newBuilder()
         .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(65, TimeUnit.SECONDS)
+        .readTimeout(180, TimeUnit.SECONDS)
         .writeTimeout(30, TimeUnit.SECONDS)
         .followSslRedirects(false)
         .build()
@@ -286,16 +287,52 @@ class TaskCartApiClient(
         }
     }
 
+    suspend fun submitVoiceAsync(
+        baseUrl: String,
+        token: String,
+        wavBytes: ByteArray,
+        defaultHour: Int,
+        timezoneOffsetMinutes: Int
+    ): VoiceAsyncAcceptedResponse {
+        val urlBuilder = "${normalizeServerUrl(baseUrl)}/api/taskcart/assist/voice"
+            .toHttpUrlOrNull()
+            ?.newBuilder()
+            ?: throw IOException("URL do servidor inválida")
+        urlBuilder
+            .addQueryParameter("async", "1")
+            .addQueryParameter("defaultHour", defaultHour.toString())
+            .addQueryParameter("timezoneOffsetMinutes", timezoneOffsetMinutes.toString())
+            .addQueryParameter("autoCreate", "true")
+            .addQueryParameter("intent", "indefinido")
+        val wavMediaType = "audio/wav".toMediaType()
+        val request = authenticatedBuilder(urlBuilder.build().toString(), token)
+            .post(wavBytes.toRequestBody(wavMediaType))
+            .build()
+        return withContext(Dispatchers.IO) {
+            client.newCall(request).execute().use { response ->
+                val rawBody = response.body?.string().orEmpty()
+                if (!response.isSuccessful) {
+                    handleErrorIfNeeded(response.code, rawBody)
+                }
+                json.decodeFromString<VoiceAsyncAcceptedResponse>(rawBody)
+            }
+        }
+    }
+
     fun streamCategory(
         baseUrl: String,
         token: String,
-        category: TaskCartStreamCategory
+        category: TaskCartStreamCategory,
+        jobId: String? = null
     ): Flow<TaskCartStreamEvent> = flow {
         val urlBuilder = "${normalizeServerUrl(baseUrl)}/api/taskcart/stream"
             .toHttpUrlOrNull()
             ?.newBuilder()
             ?: throw IOException("URL do servidor inválida")
         urlBuilder.addQueryParameter("category", category.queryValue)
+        if (!jobId.isNullOrBlank()) {
+            urlBuilder.addQueryParameter("jobId", jobId)
+        }
 
         val request = Request.Builder()
             .url(urlBuilder.build())

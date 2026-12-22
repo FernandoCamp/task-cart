@@ -57,6 +57,7 @@ import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
+import com.homecore.taskcart.assist.AssistJobTracker
 import com.homecore.taskcart.assist.SilenceDetector
 import com.homecore.taskcart.assist.VoiceCaptureRecorder
 import com.homecore.taskcart.data.local.SessionPreferences
@@ -67,8 +68,8 @@ import com.homecore.taskcart.ui.theme.TaskCartTheme
 import kotlinx.coroutines.delay
 
 private const val OVERLAY_ANIMATION_MS = 150
-private const val RESULT_VISIBLE_MS = 2_500L
-private const val SUBMIT_TIMEOUT_MS = 90_000L
+private const val RESULT_VISIBLE_MS = 1_600L
+private const val SUBMIT_TIMEOUT_MS = 35_000L
 
 private enum class QuickCapturePhase { LISTENING, SUBMITTED, FINISHING }
 
@@ -94,7 +95,8 @@ class VoiceQuickCaptureActivity : ComponentActivity() {
                 return TaskCartViewModel(
                     repository = repository,
                     enablePolling = false,
-                    autoRedirectSso = false
+                    autoRedirectSso = false,
+                    onVoiceJobAccepted = { jobId -> AssistJobTracker.enqueueJobWatcher(appContext, jobId) }
                 ) as T
             }
         }

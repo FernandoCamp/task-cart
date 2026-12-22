@@ -2,7 +2,9 @@ package com.homecore.taskcart
 
 import com.homecore.taskcart.data.local.SessionPreferences
 import com.homecore.taskcart.data.local.StoredSession
+import com.homecore.taskcart.data.model.AssistStreamResult
 import com.homecore.taskcart.data.model.CreateItemRequest
+import com.homecore.taskcart.data.model.VoiceAsyncAcceptedResponse
 import com.homecore.taskcart.data.model.CreateReimbursementRequest
 import com.homecore.taskcart.data.model.ItemKind
 import com.homecore.taskcart.data.model.ReimbursementStatus
@@ -769,6 +771,80 @@ class TaskCartViewModelTest {
         }
     }
 
+    @Test
+    fun submitVoiceCapture_enqueuesAsyncJobAndAppliesSseAssistResult() = runTest(testDispatcher) {
+        val repo = InMemoryFakeRepository(listOf(fernando, cristhinne))
+        val acceptedJobs = mutableListOf<String>()
+        val deliveredJobs = mutableListOf<String>()
+        val vm = TaskCartViewModel(
+            repository = repo,
+            reminderScheduler = null,
+            enablePolling = true,
+            autoRestoreSession = false,
+            onVoiceJobAccepted = { acceptedJobs.add(it) },
+            onVoiceJobDelivered = { deliveredJobs.add(it) }
+        )
+
+        authenticateViaSso(vm)
+        vm.setAppForeground(true)
+        vm.setActiveCategory(TaskCartStreamCategory.TASKS)
+        runCurrent()
+
+        val tmpWav = java.io.File.createTempFile("voice_test_", ".wav")
+        try {
+            tmpWav.writeBytes("RIFFxxxxWAVEdata".toByteArray())
+            vm.submitVoiceCapture(tmpWav)
+            advanceUntilIdle()
+            val deadline = System.currentTimeMillis() + 5_000L
+            while (
+                (vm.uiState.value.isProcessingVoice || vm.uiState.value.snackbarMessage == null) &&
+                System.currentTimeMillis() < deadline
+            ) {
+                Thread.sleep(15)
+                advanceUntilIdle()
+            }
+
+            assertFalse(vm.uiState.value.isProcessingVoice)
+            assertFalse("WAV should be deleted after 202 Accepted", tmpWav.exists())
+            assertEquals(listOf("vj-async-test-1"), acceptedJobs)
+            assertEquals("Áudio enviado! Processando em segundo plano…", vm.uiState.value.snackbarMessage)
+
+            val createdItem = TaskCartItem(
+                id = 555L,
+                kind = ItemKind.SHOPPING,
+                title = "Presente para Emily",
+                alertAtSupermarket = true,
+                createdByUserId = cristhinne.id,
+                assignedToUserId = cristhinne.id,
+                createdAt = "2026-12-22T15:10:00Z",
+                updatedAt = "2026-12-22T15:10:00Z"
+            )
+            repo.streamEvents.emit(
+                TaskCartStreamEvent(
+                    category = "shopping",
+                    serverTime = "2026-12-22T15:10:05Z",
+                    assistResult = AssistStreamResult(
+                        jobId = "vj-async-test-1",
+                        ok = true,
+                        status = "ok",
+                        intent = "compra",
+                        transcript = "Comprar presente para Emily",
+                        createdItems = listOf(createdItem),
+                        assignedToName = "Cristhinne"
+                    )
+                )
+            )
+            runCurrent()
+
+            assertEquals(listOf("vj-async-test-1"), deliveredJobs)
+            assertTrue(vm.uiState.value.items.any { it.id == 555L && it.title == "Presente para Emily" })
+            assertTrue(vm.uiState.value.snackbarMessage?.contains("Presente para Emily") == true)
+        } finally {
+            vm.setAppForeground(false)
+            tmpWav.delete()
+        }
+    }
+
     private class InMemoryFakeRepository(
         private val seededUsers: List<TaskCartUser>
     ) : TaskCartRepository {
@@ -1002,5 +1078,17 @@ class TaskCartViewModelTest {
             this.settings = settings
             this.cachedSettingsCount = settings.supermarketRadiusMeters
         }
+
+        override suspend fun submitVoiceAsync(
+            serverUrl: String,
+            token: String,
+            wavBytes: ByteArray,
+            defaultHour: Int,
+            timezoneOffsetMinutes: Int
+        ): VoiceAsyncAcceptedResponse = VoiceAsyncAcceptedResponse(
+            ok = true,
+            accepted = true,
+            jobId = "vj-async-test-1"
+        )
     }
 }

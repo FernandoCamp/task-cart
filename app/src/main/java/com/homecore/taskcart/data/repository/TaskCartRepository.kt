@@ -7,6 +7,7 @@ import com.homecore.taskcart.data.model.AssistHealthResponse
 import com.homecore.taskcart.data.model.AssistIngestRequest
 import com.homecore.taskcart.data.model.AssistIngestResponse
 import com.homecore.taskcart.data.model.CreateItemRequest
+import com.homecore.taskcart.data.model.VoiceAsyncAcceptedResponse
 import com.homecore.taskcart.data.model.VoiceTranscribeResponse
 import com.homecore.taskcart.data.model.CreateReimbursementRequest
 import com.homecore.taskcart.data.model.ReimbursementStatus
@@ -88,6 +89,13 @@ interface TaskCartRepository {
     suspend fun checkAssistHealth(serverUrl: String, token: String): AssistHealthResponse? = null
     suspend fun transcribeVoice(serverUrl: String, token: String, wavBytes: ByteArray): VoiceTranscribeResponse =
         VoiceTranscribeResponse(ok = false, text = "")
+    suspend fun submitVoiceAsync(
+        serverUrl: String,
+        token: String,
+        wavBytes: ByteArray,
+        defaultHour: Int,
+        timezoneOffsetMinutes: Int
+    ): VoiceAsyncAcceptedResponse = throw UnsupportedOperationException("submitVoiceAsync not implemented")
     suspend fun ingestAssistCapture(
         serverUrl: String,
         token: String,
@@ -244,6 +252,15 @@ class NetworkTaskCartRepository(
         token: String,
         wavBytes: ByteArray
     ): VoiceTranscribeResponse = api.transcribeVoice(serverUrl, token, wavBytes)
+
+    override suspend fun submitVoiceAsync(
+        serverUrl: String,
+        token: String,
+        wavBytes: ByteArray,
+        defaultHour: Int,
+        timezoneOffsetMinutes: Int
+    ): VoiceAsyncAcceptedResponse =
+        api.submitVoiceAsync(serverUrl, token, wavBytes, defaultHour, timezoneOffsetMinutes)
 
     override suspend fun ingestAssistCapture(
         serverUrl: String,

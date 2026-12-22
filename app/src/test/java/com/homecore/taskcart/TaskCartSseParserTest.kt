@@ -78,4 +78,45 @@ class TaskCartSseParserTest {
         assertEquals(ItemKind.TASK, parsed.items?.first()?.kind)
         assertEquals(listOf(7L, 9L), parsed.deletedItemIds)
     }
+
+    @Test
+    fun decodeStreamEvent_parsesAssistResultPayload() {
+        val apiClient = TaskCartApiClient()
+        val json = """
+            {
+              "category": "shopping",
+              "serverTime": "2026-12-22T15:10:00Z",
+              "assistResult": {
+                "jobId": "vj-123-4",
+                "ok": true,
+                "status": "ok",
+                "intent": "compra",
+                "transcript": "Comprar café para Cristhinne",
+                "usedFallback": false,
+                "assignedToName": "Cristhinne",
+                "createdItems": [
+                  {
+                    "id": 91,
+                    "kind": "shopping",
+                    "title": "Café",
+                    "createdByUserId": 3,
+                    "assignedToUserId": 3,
+                    "createdAt": "2026-12-22T15:10:00Z",
+                    "updatedAt": "2026-12-22T15:10:00Z"
+                  }
+                ]
+              }
+            }
+        """.trimIndent()
+
+        val parsed = apiClient.decodeStreamEvent(json)
+        val result = parsed.assistResult
+        assertNotNull(result)
+        assertEquals("vj-123-4", result?.jobId)
+        assertEquals("ok", result?.status)
+        assertEquals("Comprar café para Cristhinne", result?.transcript)
+        assertEquals("Cristhinne", result?.assignedToName)
+        assertEquals(1, result?.createdItems?.size)
+        assertEquals("Café", result?.createdItems?.first()?.title)
+    }
 }

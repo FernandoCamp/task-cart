@@ -244,6 +244,29 @@ data class VoiceTranscribeResponse(
     val elapsedMs: Long = 0L
 )
 
+@Serializable
+data class VoiceAsyncAcceptedResponse(
+    val ok: Boolean = false,
+    val accepted: Boolean = false,
+    val jobId: String = ""
+)
+
+@Serializable
+data class AssistStreamResult(
+    val jobId: String = "",
+    val ok: Boolean = false,
+    val status: String = "",
+    val intent: String = "indefinido",
+    val transcript: String? = null,
+    val error: String? = null,
+    val usedFallback: Boolean = false,
+    val createdItems: List<TaskCartItem> = emptyList(),
+    val updatedItems: List<TaskCartItem> = emptyList(),
+    val duplicateItems: List<TaskCartItem> = emptyList(),
+    val resolvedItems: List<TaskCartItem> = emptyList(),
+    val assignedToName: String? = null
+)
+
 enum class TaskCartStreamCategory(val queryValue: String) {
     TASKS("tasks"),
     SHOPPING("shopping"),
@@ -262,7 +285,8 @@ data class TaskCartStreamEvent(
     val deletedReimbursementIds: List<Long>? = null,
     val settings: TaskCartSettings? = null,
     val users: List<TaskCartUser>? = null,
-    val currentUserId: Long? = null
+    val currentUserId: Long? = null,
+    val assistResult: AssistStreamResult? = null
 )
 
 fun parseIsoInstant(isoTimestamp: String?): Instant? {
