@@ -132,7 +132,7 @@ internal fun parseStreamResolutionTier(quality: String?, title: String, name: St
 
 internal fun isTvUnfriendlyStreamText(quality: String?, title: String, name: String?): Boolean {
     val raw = "${quality.orEmpty()} $title ${name.orEmpty()}".lowercase()
-    return Regex("\\b(av1|opus)\\b").containsMatchIn(raw)
+    return Regex("\\b(av1|opus|dts|dtshd|dts-hd|truehd|bdremux)\\b").containsMatchIn(raw)
 }
 
 internal fun rankStreamsForTarget(
