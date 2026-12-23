@@ -105,6 +105,7 @@ data class MediaUiState(
     val castEmbeddedSubTracks: List<SubtitleTrackInfo> = emptyList(),
     val castActiveEmbeddedSubId: Int? = null,
     val tvOnline: Boolean = false,
+    val castStatusMessage: String? = null,
     val isMiniPlayer: Boolean = false,
     val isFullscreenLandscape: Boolean = false,
     val isNextEpisodePreloaded: Boolean = false,
@@ -500,7 +501,8 @@ class MediaViewModel(
                 previousScreen = prev,
                 screen = MediaScreen.PLAYER,
                 remotePlaybackState = optimistic,
-                infoMessage = infoMsg
+                castStatusMessage = if (current.tvOnline) "Enviando para a TV Samsung..." else "Abrindo HomeCore TV...",
+                infoMessage = if (current.tvOnline) infoMsg else "Abrindo HomeCore TV..."
             )
         }
         probeCastStream(directUrl)
@@ -557,6 +559,7 @@ class MediaViewModel(
                             }
                             cur.copy(
                                 tvOnline = true,
+                                castStatusMessage = if (cur.isCastRemoteMode && (merged.positionMs > 0L || merged.durationMs > 0L)) null else cur.castStatusMessage,
                                 remotePlaybackState = merged,
                                 castStreamUrl = if (cur.isCastRemoteMode) merged.streamUrl else cur.castStreamUrl,
                                 subtitleOffsetMs = if (cur.isCastRemoteMode) merged.subtitleOffsetMs else cur.subtitleOffsetMs
@@ -572,6 +575,19 @@ class MediaViewModel(
                             return@collect
                         }
                         handleIncomingControl(event.command)
+                    }
+                    is MediaWsEvent.HandoffStatus -> {
+                        _uiState.update { cur ->
+                            if (cur.isCastRemoteMode) cur.copy(castStatusMessage = event.message) else cur
+                        }
+                    }
+                    is MediaWsEvent.HandoffError -> {
+                        _uiState.update { cur ->
+                            cur.copy(
+                                castStatusMessage = null,
+                                errorMessage = event.error
+                            )
+                        }
                     }
                     is MediaWsEvent.HandoffRequest -> {
                         if (event.fromDeviceId == wsClient.deviceId) return@collect

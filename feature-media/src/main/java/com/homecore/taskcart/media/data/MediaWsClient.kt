@@ -41,6 +41,8 @@ sealed interface MediaWsEvent {
         val target: String? = null
     ) : MediaWsEvent
     data class HandoffRequest(val request: HandoffRequestPayload, val fromDeviceId: String?) : MediaWsEvent
+    data class HandoffStatus(val stage: String, val message: String) : MediaWsEvent
+    data class HandoffError(val error: String) : MediaWsEvent
     data class SubtitleSyncResult(val result: SubtitleSyncResultPayload) : MediaWsEvent
     data class SubtitleBindingReady(
         val streamUrl: String?,
@@ -287,6 +289,15 @@ class MediaWsClient(
                         value = cmdObj.int("value")
                     )
                     MediaWsEvent.ControlCommand(payload, fromDev, target)
+                }
+                "handoff.status" -> {
+                    val stage = obj?.str("stage") ?: ""
+                    val msg = obj?.str("message") ?: return null
+                    MediaWsEvent.HandoffStatus(stage, msg)
+                }
+                "handoff.error" -> {
+                    val err = obj?.str("error") ?: "Não foi possível abrir o app na TV"
+                    MediaWsEvent.HandoffError(err)
                 }
                 "handoff.start", "handoff.request" -> {
                     val fromDev = obj?.str("from") ?: envelope.deviceId

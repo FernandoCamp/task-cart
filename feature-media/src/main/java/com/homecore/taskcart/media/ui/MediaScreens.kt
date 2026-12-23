@@ -523,6 +523,37 @@ fun MediaRootApp(
                         }
                     )
                 }
+
+                state.castStatusMessage?.takeIf { it.isNotBlank() }?.let { castMsg ->
+                    Surface(
+                        color = Color(0xEE181A24),
+                        shape = RoundedCornerShape(999.dp),
+                        border = BorderStroke(1.dp, MediaTokens.AccentIndigoBright),
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .padding(top = statusBarTopDp + 12.dp, start = 16.dp, end = 16.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            androidx.compose.material3.CircularProgressIndicator(
+                                modifier = Modifier.size(16.dp),
+                                strokeWidth = 2.dp,
+                                color = MediaTokens.AccentIndigoBright
+                            )
+                            Text(
+                                text = castMsg,
+                                color = Color.White,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
             }
 
             if (showCastActionSheet) {
