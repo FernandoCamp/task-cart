@@ -72,7 +72,9 @@ fun MediaDetailScreen(
     onPlayBest: (MediaEpisode?) -> Unit,
     onLoadStreamsInPlace: (MediaEpisode?) -> Unit,
     onPlayStream: (MediaStream, MediaEpisode?) -> Unit,
-    onDownload: (MediaEpisode?) -> Unit = {}
+    onDownload: (MediaEpisode?) -> Unit = {},
+    onRateTitle: (String, Int) -> Unit = { _, _ -> },
+    onClearRating: (String) -> Unit = {}
 ) {
     val detail = state.browsingTitle ?: return
     key(detail.id) {
@@ -337,6 +339,12 @@ fun MediaDetailScreen(
                         text = "Download offline: ${state.downloadCodecCapabilities.ruleSummary}",
                         style = MaterialTheme.typography.bodySmall,
                         color = MediaTokens.TextMuted
+                    )
+
+                    StarRatingBar(
+                        rating = state.userRatings[detail.id],
+                        onRate = { stars -> onRateTitle(detail.id, stars) },
+                        onClear = { onClearRating(detail.id) }
                     )
                 }
             }

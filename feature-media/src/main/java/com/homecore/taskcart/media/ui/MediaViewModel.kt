@@ -10,10 +10,13 @@ import com.homecore.taskcart.media.data.MediaApiClient
 import com.homecore.taskcart.media.data.MediaConfig
 import com.homecore.taskcart.media.data.MediaConfigPatch
 import com.homecore.taskcart.media.data.MediaEpisode
+import com.homecore.taskcart.media.data.MediaRecommendationShelf
+import com.homecore.taskcart.media.data.MediaRecommendationsResponse
 import com.homecore.taskcart.media.data.MediaResolveRequest
 import com.homecore.taskcart.media.data.MediaStream
 import com.homecore.taskcart.media.data.MediaSubtitle
 import com.homecore.taskcart.media.data.MediaSubtitleSyncRequest
+import com.homecore.taskcart.media.data.MediaTasteProfile
 import com.homecore.taskcart.media.data.MediaTitleDetail
 import com.homecore.taskcart.media.data.MediaTitleSummary
 import com.homecore.taskcart.media.data.MediaWsClient
@@ -65,6 +68,10 @@ data class MediaUiState(
     val selectedHomeCategory: String = "all",
     val continueWatching: List<WatchHistoryEntry> = emptyList(),
     val watchedHistory: List<WatchHistoryEntry> = emptyList(),
+    val userRatings: Map<String, Int> = emptyMap(),
+    val recommendations: List<MediaRecommendationShelf> = emptyList(),
+    val tasteProfile: MediaTasteProfile? = null,
+    val isSyncingRecommendations: Boolean = false,
     val downloads: List<DownloadItem> = emptyList(),
     val downloadCodecCapabilities: DeviceCodecCapabilities = DeviceCodecCapabilities(),
     val catalog: List<MediaTitleSummary> = emptyList(),
@@ -843,7 +850,9 @@ class MediaViewModel(
                 val m = async { runCatching { api.getCatalog(type = "movie") } }
                 val s = async { runCatching { api.getCatalog(type = "series") } }
                 val cfg = async { runCatching { api.getConfig() } }
-                listOf(h.await(), w.await(), c.await(), m.await(), s.await(), cfg.await())
+                val rat = async { runCatching { api.getRatings() } }
+                val rec = async { runCatching { api.getRecommendations() } }
+                listOf(h.await(), w.await(), c.await(), m.await(), s.await(), cfg.await(), rat.await(), rec.await())
             }
             @Suppress("UNCHECKED_CAST")
             val hRes = results[0] as Result<List<WatchHistoryEntry>>
@@ -857,13 +866,26 @@ class MediaViewModel(
             val sRes = results[4] as Result<List<MediaTitleSummary>>
             @Suppress("UNCHECKED_CAST")
             val cfgRes = results[5] as Result<MediaConfig>
+            @Suppress("UNCHECKED_CAST")
+            val ratRes = results[6] as Result<Map<String, Int>>
+            @Suppress("UNCHECKED_CAST")
+            val recRes = results[7] as Result<MediaRecommendationsResponse>
 
             _uiState.update { current ->
+                val mergedWatched = wRes.getOrElse { current.watchedHistory }
+                val ratingsFromWatched = mergedWatched.mapNotNull { e ->
+                    e.userRating?.let { r -> e.titleId to r }
+                }.toMap()
+                val mergedRatings = ratRes.getOrElse { current.userRatings } + ratingsFromWatched
+                val recData = recRes.getOrNull()
                 current.copy(
                     isLoading = false,
                     isRefreshing = false,
                     continueWatching = hRes.getOrElse { current.continueWatching },
-                    watchedHistory = wRes.getOrElse { current.watchedHistory },
+                    watchedHistory = mergedWatched,
+                    userRatings = mergedRatings,
+                    recommendations = recData?.shelves ?: current.recommendations,
+                    tasteProfile = recData?.profile ?: current.tasteProfile,
                     catalog = cRes.getOrElse { current.catalog },
                     moviesCatalog = mRes.getOrElse { current.moviesCatalog },
                     seriesCatalog = sRes.getOrElse { current.seriesCatalog },
@@ -2218,6 +2240,111 @@ class MediaViewModel(
 
     fun openDownloads() {
         _uiState.update { it.copy(screen = MediaScreen.DOWNLOADS, errorMessage = null) }
+    }
+
+    fun rateTitle(titleId: String, rating: Int) {
+        val clean = titleId.trim()
+        if (clean.isBlank() || rating !in 1..5) return
+        val prevRatings = _uiState.value.userRatings
+        val prevWatched = _uiState.value.watchedHistory
+        _uiState.update { cur ->
+            cur.copy(
+                userRatings = cur.userRatings + (clean to rating),
+                watchedHistory = cur.watchedHistory.map { e ->
+                    if (e.titleId == clean) e.copy(userRating = rating) else e
+                },
+                infoMessage = "Avaliação salva: $rating★ (${starRatingLabel(rating)})"
+            )
+        }
+        viewModelScope.launch {
+            runCatching {
+                api.rateTitle(clean, rating)
+                api.getRecommendations()
+            }.onSuccess { rec ->
+                _uiState.update { cur ->
+                    cur.copy(
+                        recommendations = rec.shelves,
+                        tasteProfile = rec.profile
+                    )
+                }
+            }.onFailure { err ->
+                _uiState.update { cur ->
+                    cur.copy(
+                        userRatings = prevRatings,
+                        watchedHistory = prevWatched,
+                        errorMessage = err.message ?: "Falha ao salvar avaliação"
+                    )
+                }
+            }
+        }
+    }
+
+    fun clearRating(titleId: String) {
+        val clean = titleId.trim()
+        if (clean.isBlank()) return
+        val prevRatings = _uiState.value.userRatings
+        val prevWatched = _uiState.value.watchedHistory
+        _uiState.update { cur ->
+            cur.copy(
+                userRatings = cur.userRatings - clean,
+                watchedHistory = cur.watchedHistory.map { e ->
+                    if (e.titleId == clean) e.copy(userRating = null) else e
+                },
+                infoMessage = "Avaliação removida"
+            )
+        }
+        viewModelScope.launch {
+            runCatching {
+                api.deleteRating(clean)
+                api.getRecommendations()
+            }.onSuccess { rec ->
+                _uiState.update { cur ->
+                    cur.copy(
+                        recommendations = rec.shelves,
+                        tasteProfile = rec.profile
+                    )
+                }
+            }.onFailure { err ->
+                _uiState.update { cur ->
+                    cur.copy(
+                        userRatings = prevRatings,
+                        watchedHistory = prevWatched,
+                        errorMessage = err.message ?: "Falha ao remover avaliação"
+                    )
+                }
+            }
+        }
+    }
+
+    fun syncRecommendationMetadata() {
+        if (_uiState.value.isSyncingRecommendations) return
+        _uiState.update {
+            it.copy(
+                isSyncingRecommendations = true,
+                infoMessage = "Baixando metadados para recomendações..."
+            )
+        }
+        viewModelScope.launch {
+            runCatching { api.syncRecommendationsMetadata() }
+                .onSuccess { res ->
+                    _uiState.update { cur ->
+                        cur.copy(
+                            isSyncingRecommendations = false,
+                            recommendations = res.shelves,
+                            tasteProfile = res.profile,
+                            infoMessage = "Recomendações atualizadas (${res.catalogCount} títulos no catálogo)"
+                        )
+                    }
+                }
+                .onFailure { err ->
+                    _uiState.update { cur ->
+                        cur.copy(
+                            isSyncingRecommendations = false,
+                            errorMessage = err.message ?: "Falha ao atualizar metadados"
+                        )
+                    }
+                }
+        }
     }
 
     fun enqueueDownload(

@@ -241,7 +241,8 @@ fun MediaRootApp(
                                 onOpenHistory = viewModel::openHistoryEntry,
                                 onRemoveHistory = viewModel::removeFromContinueWatching,
                                 onOpenTitleDetail = { id, s, e -> viewModel.openTitleDetailOnly(id, s, e) },
-                                onQuickPlayTitle = viewModel::quickPlayTitle
+                                onQuickPlayTitle = viewModel::quickPlayTitle,
+                                onSyncRecommendations = viewModel::syncRecommendationMetadata
                             )
                             MediaScreen.SEARCH -> MediaSearchScreen(
                                 state = state,
@@ -270,7 +271,9 @@ fun MediaRootApp(
                                     state.browsingTitle?.let { detail ->
                                         viewModel.enqueueDownload(detail, ep)
                                     }
-                                }
+                                },
+                                onRateTitle = viewModel::rateTitle,
+                                onClearRating = viewModel::clearRating
                             )
                             MediaScreen.STREAMS -> MediaStreamsScreen(
                                 streams = state.streams,

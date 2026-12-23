@@ -36,8 +36,37 @@ private data class BackendContinueItem(
     val episode: Int = 0,
     @SerialName("position_seconds") val positionSeconds: Long = 0L,
     @SerialName("duration_seconds") val durationSeconds: Long = 0L,
+    @SerialName("user_rating") val userRating: Int? = null,
     @SerialName("last_stream_info") val lastStreamInfo: SavedStreamInfo? = null,
     @SerialName("updated_at") val updatedAt: String? = null
+)
+
+@Serializable
+private data class BackendRatingUpsert(
+    @SerialName("imdb_id") val imdbId: String,
+    val rating: Int
+)
+
+@Serializable
+private data class BackendRatingItem(
+    @SerialName("imdb_id") val imdbId: String = "",
+    val rating: Int = 0
+)
+
+@Serializable
+private data class BackendRecommendationShelf(
+    val id: String = "",
+    val title: String = "",
+    val subtitle: String? = null,
+    val items: List<BackendTitleItem> = emptyList()
+)
+
+@Serializable
+private data class BackendRecommendationsResponse(
+    val shelves: List<BackendRecommendationShelf> = emptyList(),
+    val profile: MediaTasteProfile = MediaTasteProfile(),
+    @SerialName("catalog_count") val catalogCount: Int = 0,
+    val synced: Int = 0
 )
 
 @Serializable
@@ -200,10 +229,69 @@ class MediaApiClient(
                 positionMs = (if (item.durationSeconds > 0L) item.durationSeconds else item.positionSeconds) * 1000L,
                 durationMs = item.durationSeconds * 1000L,
                 completed = true,
+                userRating = item.userRating,
                 lastStreamInfo = item.lastStreamInfo,
                 updatedAt = item.updatedAt
             )
         }
+    }
+
+    suspend fun getRatings(): Map<String, Int> = withContext(Dispatchers.IO) {
+        val body = execute(path = "/api/media/ratings", method = "GET")
+        decodeList<BackendRatingItem>(body, "items")
+            .filter { it.imdbId.isNotBlank() && it.rating in 1..5 }
+            .associate { it.imdbId to it.rating }
+    }
+
+    suspend fun rateTitle(titleId: String, rating: Int) = withContext(Dispatchers.IO) {
+        val payload = json.encodeToString(
+            BackendRatingUpsert(
+                imdbId = titleId.trim(),
+                rating = rating.coerceIn(1, 5)
+            )
+        )
+        execute(path = "/api/media/ratings", method = "PUT", bodyJson = payload)
+    }
+
+    suspend fun deleteRating(titleId: String) = withContext(Dispatchers.IO) {
+        val clean = titleId.trim()
+        require(clean.isNotBlank()) { "titleId obrigatório" }
+        execute(path = "/api/media/ratings/$clean", method = "DELETE")
+    }
+
+    suspend fun getRecommendations(limit: Int = 12): MediaRecommendationsResponse = withContext(Dispatchers.IO) {
+        val body = execute(
+            path = "/api/media/recommendations",
+            method = "GET",
+            queryParams = mapOf("limit" to limit.toString())
+        )
+        parseRecommendations(body)
+    }
+
+    suspend fun syncRecommendationsMetadata(): MediaRecommendationsResponse = withContext(Dispatchers.IO) {
+        val body = execute(
+            path = "/api/media/recommendations/sync",
+            method = "POST",
+            bodyJson = "{}"
+        )
+        parseRecommendations(body)
+    }
+
+    private fun parseRecommendations(body: String): MediaRecommendationsResponse {
+        val parsed = json.decodeFromString<BackendRecommendationsResponse>(body)
+        return MediaRecommendationsResponse(
+            shelves = parsed.shelves.map { sh ->
+                MediaRecommendationShelf(
+                    id = sh.id,
+                    title = sh.title,
+                    subtitle = sh.subtitle,
+                    items = sh.items.map(::toSummary)
+                )
+            },
+            profile = parsed.profile,
+            catalogCount = parsed.catalogCount,
+            synced = parsed.synced
+        )
     }
 
     suspend fun updateWatchHistory(update: WatchProgressUpdate) = withContext(Dispatchers.IO) {

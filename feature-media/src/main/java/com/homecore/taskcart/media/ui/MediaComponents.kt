@@ -1057,3 +1057,70 @@ fun ShimmerSearchSkeleton() {
         }
     }
 }
+
+fun starRatingLabel(rating: Int?): String = when (rating) {
+    1 -> "Odiei"
+    2 -> "Não gostei"
+    3 -> "Ok"
+    4 -> "Gostei"
+    5 -> "Gostei muito"
+    else -> "Toque para avaliar"
+}
+
+@Composable
+fun StarRatingBar(
+    rating: Int?,
+    onRate: (Int) -> Unit,
+    onClear: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        color = MediaTokens.SurfaceLow,
+        shape = RoundedCornerShape(14.dp),
+        border = BorderStroke(1.dp, MediaTokens.BorderSubtle),
+        modifier = modifier.fillMaxWidth()
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = "Sua avaliação",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = Color.White,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Text(
+                    text = starRatingLabel(rating),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (rating != null) MediaTokens.Warning else MediaTokens.TextMuted
+                )
+            }
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                for (star in 1..5) {
+                    val selected = rating != null && star <= rating
+                    IconButton(
+                        onClick = {
+                            if (rating == star) onClear() else onRate(star)
+                        },
+                        modifier = Modifier.size(34.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Star,
+                            contentDescription = "$star estrelas",
+                            tint = if (selected) MediaTokens.Warning else Color(0x44FFFFFF),
+                            modifier = Modifier.size(22.dp)
+                        )
+                    }
+                }
+            }
+        }
+    }
+}

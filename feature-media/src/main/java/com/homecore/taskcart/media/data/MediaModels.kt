@@ -143,8 +143,33 @@ data class WatchHistoryEntry(
     @SerialName("subtitle_offset_ms") val subtitleOffsetMs: Long = 0L,
     @SerialName("subtitle_id") val subtitleId: String? = null,
     val completed: Boolean = false,
+    @SerialName("user_rating") val userRating: Int? = null,
     @SerialName("last_stream_info") val lastStreamInfo: SavedStreamInfo? = null,
     @SerialName("updated_at") val updatedAt: String? = null
+)
+
+@Serializable
+data class MediaRecommendationShelf(
+    val id: String = "",
+    val title: String = "",
+    val subtitle: String? = null,
+    val items: List<MediaTitleSummary> = emptyList()
+)
+
+@Serializable
+data class MediaTasteProfile(
+    @SerialName("rated_count") val ratedCount: Int = 0,
+    @SerialName("watched_count") val watchedCount: Int = 0,
+    @SerialName("top_genres") val topGenres: List<String> = emptyList(),
+    @SerialName("avoided_genres") val avoidedGenres: List<String> = emptyList()
+)
+
+@Serializable
+data class MediaRecommendationsResponse(
+    val shelves: List<MediaRecommendationShelf> = emptyList(),
+    val profile: MediaTasteProfile = MediaTasteProfile(),
+    @SerialName("catalog_count") val catalogCount: Int = 0,
+    val synced: Int = 0
 )
 
 @Serializable

@@ -66,7 +66,8 @@ fun MediaHomeScreen(
     onOpenHistory: (WatchHistoryEntry) -> Unit,
     onRemoveHistory: (WatchHistoryEntry) -> Unit,
     onOpenTitleDetail: (String, Int?, Int?) -> Unit,
-    onQuickPlayTitle: (String) -> Unit
+    onQuickPlayTitle: (String) -> Unit,
+    onSyncRecommendations: () -> Unit = {}
 ) {
     var pendingRemoveEntry by remember { mutableStateOf<WatchHistoryEntry?>(null) }
     val listState = rememberLazyListState()
@@ -225,6 +226,7 @@ fun MediaHomeScreen(
                                 horizontalArrangement = Arrangement.spacedBy(10.dp)
                             ) {
                                 items(dedupedWatched, key = { "wt-${it.id.ifBlank { it.titleId }}" }) { entry ->
+                                    val userStars = state.userRatings[entry.titleId] ?: entry.userRating
                                     PosterCard(
                                         item = MediaTitleSummary(
                                             id = entry.titleId,
@@ -232,13 +234,40 @@ fun MediaHomeScreen(
                                             type = entry.type,
                                             title = entry.title,
                                             posterUrl = entry.posterUrl,
-                                            backdropUrl = entry.backdropUrl
+                                            backdropUrl = entry.backdropUrl,
+                                            rating = userStars?.toDouble()
                                         ),
                                         onClick = { onOpenTitleDetail(entry.titleId, entry.season, entry.episode) },
                                         modifier = Modifier.width(122.dp)
                                     )
                                 }
                             }
+                            Spacer(Modifier.height(14.dp))
+                        }
+                    }
+
+                    // Personalized Recommendation Shelves (based on 1..5 star ratings)
+                    if (isAll && state.recommendations.isNotEmpty()) {
+                        items(state.recommendations, key = { "rec-${it.id}" }) { shelf ->
+                            SectionHeader(
+                                title = shelf.title,
+                                actionLabel = if (shelf.id == "for_you") {
+                                    if (state.isSyncingRecommendations) "Atualizando..." else "Atualizar"
+                                } else null,
+                                onActionClick = if (shelf.id == "for_you") onSyncRecommendations else null
+                            )
+                            shelf.subtitle?.takeIf { it.isNotBlank() }?.let { sub ->
+                                Text(
+                                    text = sub,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MediaTokens.TextMuted,
+                                    modifier = Modifier.padding(horizontal = 16.dp).padding(bottom = 8.dp)
+                                )
+                            }
+                            HorizontalPosterShelf(
+                                items = shelf.items.take(15),
+                                onOpenTitle = { id -> onOpenTitleDetail(id, null, null) }
+                            )
                             Spacer(Modifier.height(14.dp))
                         }
                     }
