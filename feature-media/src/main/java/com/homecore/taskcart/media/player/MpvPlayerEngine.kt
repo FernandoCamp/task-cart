@@ -50,6 +50,7 @@ data class PlayerSnapshot(
     val activeUrl: String? = null,
     val activeSubtitleUrl: String? = null,
     val nativeAvailable: Boolean = false,
+    val eofReached: Boolean = false,
     val statusMessage: String? = null
 )
 
@@ -225,6 +226,7 @@ class MpvPlayerEngine(
             MPVLib.observeProperty("time-pos", MPVLib.MPV_FORMAT_DOUBLE)
             MPVLib.observeProperty("duration", MPVLib.MPV_FORMAT_DOUBLE)
             MPVLib.observeProperty("pause", MPVLib.MPV_FORMAT_FLAG)
+            MPVLib.observeProperty("eof-reached", MPVLib.MPV_FORMAT_FLAG)
             MPVLib.observeProperty("video-params/w", MPVLib.MPV_FORMAT_INT64)
             MPVLib.observeProperty("video-params/h", MPVLib.MPV_FORMAT_INT64)
 
@@ -326,6 +328,7 @@ class MpvPlayerEngine(
                 selectedAudioTrackId = null,
                 embeddedSubTracks = emptyList(),
                 activeEmbeddedSubId = null,
+                eofReached = false,
                 statusMessage = null
             )
         }.onFailure { err ->
@@ -366,6 +369,7 @@ class MpvPlayerEngine(
             selectedAudioTrackId = null,
             embeddedSubTracks = emptyList(),
             activeEmbeddedSubId = null,
+            eofReached = false,
             statusMessage = null
         )
     }
@@ -546,8 +550,24 @@ class MpvPlayerEngine(
     override fun eventProperty(property: String, value: String) = Unit
 
     override fun eventProperty(property: String, value: Boolean) {
-        if (property == "pause") {
-            _state.value = _state.value.copy(isPlaying = !value)
+        when (property) {
+            "pause" -> _state.value = _state.value.copy(isPlaying = !value)
+            "eof-reached" -> {
+                if (value && fileLoaded) {
+                    val cur = _state.value
+                    val finalPos = if (cur.durationMs > 0L) cur.durationMs else cur.positionMs
+                    _state.value = cur.copy(
+                        isPlaying = false,
+                        positionMs = finalPos,
+                        eofReached = true
+                    )
+                } else if (!value) {
+                    val cur = _state.value
+                    if (cur.eofReached) {
+                        _state.value = cur.copy(eofReached = false)
+                    }
+                }
+            }
         }
     }
 
@@ -620,8 +640,13 @@ class MpvPlayerEngine(
                 val wasLoaded = fileLoaded
                 fileLoaded = false
                 val cur = _state.value
+                val reachedEndNaturally = wasLoaded &&
+                    cur.durationMs > 0L &&
+                    cur.positionMs >= (cur.durationMs * 90L) / 100L
                 _state.value = cur.copy(
                     isPlaying = false,
+                    positionMs = if (reachedEndNaturally) cur.durationMs else cur.positionMs,
+                    eofReached = reachedEndNaturally || cur.eofReached,
                     statusMessage = if (!wasLoaded && cur.activeUrl != null && cur.durationMs <= 0L) {
                         "Falha ao abrir vídeo — tente outra fonte"
                     } else {

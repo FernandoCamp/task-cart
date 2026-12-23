@@ -99,6 +99,9 @@ fun MediaHomeScreen(
     val dedupedContinue = remember(state.continueWatching) {
         state.continueWatching.distinctBy { it.titleId.ifBlank { it.title } }
     }
+    val dedupedWatched = remember(state.watchedHistory) {
+        state.watchedHistory.distinctBy { it.titleId.ifBlank { it.title } }
+    }
     val heroHistory = dedupedContinue.firstOrNull()
     val heroCatalog = state.catalog.firstOrNull()
 
@@ -206,6 +209,33 @@ fun MediaHomeScreen(
                                         onPlayClick = { onOpenHistory(entry) },
                                         onDetailClick = { onOpenTitleDetail(entry.titleId, entry.season, entry.episode) },
                                         onRemoveClick = { pendingRemoveEntry = entry }
+                                    )
+                                }
+                            }
+                            Spacer(Modifier.height(14.dp))
+                        }
+                    }
+
+                    // Watched ("Assistidos") Shelf
+                    if (isAll && dedupedWatched.isNotEmpty()) {
+                        item(key = "watched") {
+                            SectionHeader(title = "Assistidos")
+                            LazyRow(
+                                contentPadding = PaddingValues(horizontal = 16.dp),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                items(dedupedWatched, key = { "wt-${it.id.ifBlank { it.titleId }}" }) { entry ->
+                                    PosterCard(
+                                        item = MediaTitleSummary(
+                                            id = entry.titleId,
+                                            imdbId = entry.titleId,
+                                            type = entry.type,
+                                            title = entry.title,
+                                            posterUrl = entry.posterUrl,
+                                            backdropUrl = entry.backdropUrl
+                                        ),
+                                        onClick = { onOpenTitleDetail(entry.titleId, entry.season, entry.episode) },
+                                        modifier = Modifier.width(122.dp)
                                     )
                                 }
                             }

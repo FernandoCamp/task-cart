@@ -33,12 +33,14 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Star
+import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.Home
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.Search
@@ -93,8 +95,10 @@ import kotlin.math.roundToInt
 @Composable
 fun MediaBottomBar(
     current: MediaScreen,
+    activeDownloadCount: Int = 0,
     onHome: () -> Unit,
     onSearch: () -> Unit,
+    onDownloads: () -> Unit = {},
     onSettings: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -109,7 +113,7 @@ fun MediaBottomBar(
                 modifier = Modifier
                     .fillMaxWidth()
                     .navigationBarsPadding()
-                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                    .padding(horizontal = 8.dp, vertical = 8.dp),
                 horizontalArrangement = Arrangement.SpaceEvenly,
                 verticalAlignment = Alignment.CenterVertically
             ) {
@@ -127,6 +131,14 @@ fun MediaBottomBar(
                     unselectedIcon = Icons.Outlined.Search,
                     isSelected = current == MediaScreen.SEARCH,
                     onClick = onSearch,
+                    modifier = Modifier.weight(1f)
+                )
+                MediaBottomNavItem(
+                    label = if (activeDownloadCount > 0) "Baix. ($activeDownloadCount)" else "Baixados",
+                    selectedIcon = Icons.Filled.Download,
+                    unselectedIcon = Icons.Outlined.Download,
+                    isSelected = current == MediaScreen.DOWNLOADS,
+                    onClick = onDownloads,
                     modifier = Modifier.weight(1f)
                 )
                 MediaBottomNavItem(

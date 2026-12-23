@@ -48,6 +48,7 @@ private data class BackendHistoryUpsert(
     val episode: Int,
     @SerialName("position_seconds") val positionSeconds: Int,
     @SerialName("duration_seconds") val durationSeconds: Int,
+    val completed: Boolean? = null,
     @SerialName("last_stream_info") val lastStreamInfo: SavedStreamInfo? = null
 )
 
@@ -180,6 +181,31 @@ class MediaApiClient(
         }
     }
 
+    suspend fun getWatchedHistory(): List<WatchHistoryEntry> = withContext(Dispatchers.IO) {
+        val body = execute(
+            path = "/api/media/watched",
+            method = "GET",
+            queryParams = mapOf("limit" to "30")
+        )
+        decodeList<BackendContinueItem>(body, "items").map { item ->
+            WatchHistoryEntry(
+                id = "${item.imdbId}:${item.season}:${item.episode}",
+                titleId = item.imdbId,
+                title = item.title,
+                type = item.mediaType,
+                posterUrl = item.posterUrl,
+                backdropUrl = item.backdropUrl,
+                season = item.season.takeIf { it > 0 },
+                episode = item.episode.takeIf { it > 0 },
+                positionMs = (if (item.durationSeconds > 0L) item.durationSeconds else item.positionSeconds) * 1000L,
+                durationMs = item.durationSeconds * 1000L,
+                completed = true,
+                lastStreamInfo = item.lastStreamInfo,
+                updatedAt = item.updatedAt
+            )
+        }
+    }
+
     suspend fun updateWatchHistory(update: WatchProgressUpdate) = withContext(Dispatchers.IO) {
         val payload = json.encodeToString(
             BackendHistoryUpsert(
@@ -189,6 +215,7 @@ class MediaApiClient(
                 episode = update.episode ?: 0,
                 positionSeconds = (update.positionMs / 1000L).toInt(),
                 durationSeconds = (update.durationMs / 1000L).toInt(),
+                completed = update.completed,
                 lastStreamInfo = update.lastStreamInfo
             )
         )

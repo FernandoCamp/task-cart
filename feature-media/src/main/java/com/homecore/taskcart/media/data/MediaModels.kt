@@ -142,6 +142,7 @@ data class WatchHistoryEntry(
     @SerialName("duration_ms") val durationMs: Long = 0L,
     @SerialName("subtitle_offset_ms") val subtitleOffsetMs: Long = 0L,
     @SerialName("subtitle_id") val subtitleId: String? = null,
+    val completed: Boolean = false,
     @SerialName("last_stream_info") val lastStreamInfo: SavedStreamInfo? = null,
     @SerialName("updated_at") val updatedAt: String? = null
 )
@@ -155,6 +156,7 @@ data class WatchProgressUpdate(
     val episode: Int? = null,
     @SerialName("position_ms") val positionMs: Long,
     @SerialName("duration_ms") val durationMs: Long,
+    val completed: Boolean? = null,
     @SerialName("subtitle_offset_ms") val subtitleOffsetMs: Long = 0L,
     @SerialName("subtitle_id") val subtitleId: String? = null,
     @SerialName("last_stream_info") val lastStreamInfo: SavedStreamInfo? = null

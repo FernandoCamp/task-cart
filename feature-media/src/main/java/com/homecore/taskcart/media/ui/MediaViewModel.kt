@@ -23,6 +23,10 @@ import com.homecore.taskcart.media.data.ResolvedSubtitleBinding
 import com.homecore.taskcart.media.data.SubtitleSwitchPayload
 import com.homecore.taskcart.media.data.WatchHistoryEntry
 import com.homecore.taskcart.media.data.WatchProgressUpdate
+import com.homecore.taskcart.media.download.DeviceCodecCapabilities
+import com.homecore.taskcart.media.download.DownloadCodecPolicy
+import com.homecore.taskcart.media.download.DownloadItem
+import com.homecore.taskcart.media.download.MediaDownloadManager
 import com.homecore.taskcart.media.player.AudioTrackInfo
 import com.homecore.taskcart.media.player.MediaPlayerEngine
 import com.homecore.taskcart.media.player.PlayerSnapshot
@@ -40,6 +44,7 @@ import kotlinx.coroutines.launch
 enum class MediaScreen {
     HOME,
     SEARCH,
+    DOWNLOADS,
     DETAIL,
     STREAMS,
     PLAYER,
@@ -59,6 +64,9 @@ data class MediaUiState(
     val recentSearches: List<String> = emptyList(),
     val selectedHomeCategory: String = "all",
     val continueWatching: List<WatchHistoryEntry> = emptyList(),
+    val watchedHistory: List<WatchHistoryEntry> = emptyList(),
+    val downloads: List<DownloadItem> = emptyList(),
+    val downloadCodecCapabilities: DeviceCodecCapabilities = DeviceCodecCapabilities(),
     val catalog: List<MediaTitleSummary> = emptyList(),
     val moviesCatalog: List<MediaTitleSummary> = emptyList(),
     val seriesCatalog: List<MediaTitleSummary> = emptyList(),
@@ -195,6 +203,8 @@ class MediaViewModel(
     val uiState: StateFlow<MediaUiState> = _uiState.asStateFlow()
 
     private var appContext: Context? = null
+    private var downloadManager: MediaDownloadManager? = null
+    private var currentPlaybackCompleted: Boolean = false
     private var activeStreamInfoHash: String? = null
     private var activeStreamFileIdx: Int? = null
     private var resumingFromSavedUrl: Boolean = false
@@ -238,8 +248,20 @@ class MediaViewModel(
     }
 
     fun initPlayer(context: Context) {
-        appContext = context.applicationContext
-        playerEngine.initialize(context.applicationContext)
+        val appCtx = context.applicationContext
+        appContext = appCtx
+        playerEngine.initialize(appCtx)
+        if (downloadManager == null) {
+            val mgr = MediaDownloadManager.getInstance(appCtx)
+            downloadManager = mgr
+            val caps = DownloadCodecPolicy.detectDeviceCapabilities()
+            _uiState.update { it.copy(downloadCodecCapabilities = caps, downloads = mgr.downloads.value) }
+            viewModelScope.launch {
+                mgr.downloads.collect { list ->
+                    _uiState.update { it.copy(downloads = list) }
+                }
+            }
+        }
     }
 
     fun setDeviceResolution(widthPx: Int, heightPx: Int) {
@@ -649,6 +671,24 @@ class MediaViewModel(
                 if (resumingFromSavedUrl && snapshot.positionMs > 1_000L && snapshot.durationMs > 0L) {
                     resumingFromSavedUrl = false
                 }
+                // Reset completion flag when starting a new playback session well before the end.
+                if (snapshot.isPlaying && !snapshot.eofReached && snapshot.durationMs > 0L &&
+                    snapshot.positionMs < (snapshot.durationMs * 85L) / 100L
+                ) {
+                    currentPlaybackCompleted = false
+                }
+                // Mark as watched immediately when reaching natural end-of-file (avoids resetting to 0%).
+                if (snapshot.eofReached && !currentPlaybackCompleted && snapshot.durationMs > 0L) {
+                    currentPlaybackCompleted = true
+                    persistWatchProgress(forceCompleted = true)
+                    val cur = _uiState.value
+                    val nextEp = getNextEpisode(cur)
+                    if (nextEp != null && cur.config.autoPlayNext) {
+                        _uiState.update { it.copy(infoMessage = "Episódio concluído") }
+                    } else {
+                        _uiState.update { it.copy(infoMessage = "Marcado como assistido") }
+                    }
+                }
                 // Periodically persist watch progress + last_stream_info every 15s while playing.
                 if (snapshot.isPlaying && snapshot.positionMs > 5_000L && snapshot.durationMs > 0L) {
                     val now = android.os.SystemClock.elapsedRealtime()
@@ -796,30 +836,34 @@ class MediaViewModel(
                     errorMessage = null
                 )
             }
-            val (historyResult, catalogResult, moviesResult, seriesResult, configResult) = coroutineScope {
+            val results = coroutineScope {
                 val h = async { runCatching { api.getContinueWatching() } }
+                val w = async { runCatching { api.getWatchedHistory() } }
                 val c = async { runCatching { api.getCatalog() } }
                 val m = async { runCatching { api.getCatalog(type = "movie") } }
                 val s = async { runCatching { api.getCatalog(type = "series") } }
                 val cfg = async { runCatching { api.getConfig() } }
-                listOf(h.await(), c.await(), m.await(), s.await(), cfg.await())
+                listOf(h.await(), w.await(), c.await(), m.await(), s.await(), cfg.await())
             }
             @Suppress("UNCHECKED_CAST")
-            val hRes = historyResult as Result<List<WatchHistoryEntry>>
+            val hRes = results[0] as Result<List<WatchHistoryEntry>>
             @Suppress("UNCHECKED_CAST")
-            val cRes = catalogResult as Result<List<MediaTitleSummary>>
+            val wRes = results[1] as Result<List<WatchHistoryEntry>>
             @Suppress("UNCHECKED_CAST")
-            val mRes = moviesResult as Result<List<MediaTitleSummary>>
+            val cRes = results[2] as Result<List<MediaTitleSummary>>
             @Suppress("UNCHECKED_CAST")
-            val sRes = seriesResult as Result<List<MediaTitleSummary>>
+            val mRes = results[3] as Result<List<MediaTitleSummary>>
             @Suppress("UNCHECKED_CAST")
-            val cfgRes = configResult as Result<MediaConfig>
+            val sRes = results[4] as Result<List<MediaTitleSummary>>
+            @Suppress("UNCHECKED_CAST")
+            val cfgRes = results[5] as Result<MediaConfig>
 
             _uiState.update { current ->
                 current.copy(
                     isLoading = false,
                     isRefreshing = false,
                     continueWatching = hRes.getOrElse { current.continueWatching },
+                    watchedHistory = wRes.getOrElse { current.watchedHistory },
                     catalog = cRes.getOrElse { current.catalog },
                     moviesCatalog = mRes.getOrElse { current.moviesCatalog },
                     seriesCatalog = sRes.getOrElse { current.seriesCatalog },
@@ -837,9 +881,13 @@ class MediaViewModel(
     fun removeFromContinueWatching(entry: WatchHistoryEntry) {
         val targetId = entry.titleId
         if (targetId.isBlank()) return
-        val previous = _uiState.value.continueWatching
+        val prevContinue = _uiState.value.continueWatching
+        val prevWatched = _uiState.value.watchedHistory
         _uiState.update { current ->
-            current.copy(continueWatching = current.continueWatching.filterNot { it.titleId == targetId })
+            current.copy(
+                continueWatching = current.continueWatching.filterNot { it.titleId == targetId },
+                watchedHistory = current.watchedHistory.filterNot { it.titleId == targetId }
+            )
         }
         viewModelScope.launch {
             runCatching { api.deleteWatchHistory(targetId) }
@@ -849,7 +897,8 @@ class MediaViewModel(
                 .onFailure { err ->
                     _uiState.update {
                         it.copy(
-                            continueWatching = previous,
+                            continueWatching = prevContinue,
+                            watchedHistory = prevWatched,
                             errorMessage = err.message ?: "Falha ao remover do histórico"
                         )
                     }
@@ -2167,6 +2216,198 @@ class MediaViewModel(
         _uiState.update { it.copy(screen = MediaScreen.SEARCH, errorMessage = null) }
     }
 
+    fun openDownloads() {
+        _uiState.update { it.copy(screen = MediaScreen.DOWNLOADS, errorMessage = null) }
+    }
+
+    fun enqueueDownload(
+        title: MediaTitleDetail,
+        episode: MediaEpisode? = null,
+        preferredStream: MediaStream? = null
+    ) {
+        val ctx = appContext
+        val mgr = downloadManager ?: ctx?.let { MediaDownloadManager.getInstance(it) }?.also { downloadManager = it }
+        if (mgr == null) {
+            _uiState.update { it.copy(errorMessage = "Gerenciador de downloads indisponível") }
+            return
+        }
+        _uiState.update { it.copy(infoMessage = "Preparando download de \"${title.title}\"...") }
+        viewModelScope.launch {
+            runCatching {
+                val caps = _uiState.value.downloadCodecCapabilities
+                val streams = if (preferredStream != null) {
+                    listOf(preferredStream)
+                } else {
+                    api.getStreams(
+                        titleId = title.id,
+                        season = episode?.season,
+                        episode = episode?.episode,
+                        mediaType = title.type
+                    )
+                }
+                if (streams.isEmpty()) error("Nenhuma fonte encontrada para download")
+
+                val ranked = DownloadCodecPolicy.rankStreamsForDownload(streams, caps)
+                val best = ranked.firstOrNull() ?: error("Nenhuma fonte compatível")
+
+                val resolved = api.resolveStream(
+                    MediaResolveRequest(
+                        streamId = best.id.takeIf { it.isNotBlank() },
+                        infoHash = best.infoHash,
+                        fileIdx = best.fileIdx,
+                        url = best.url,
+                        title = title.title,
+                        imdbId = title.id,
+                        mediaType = title.type,
+                        season = episode?.season,
+                        episode = episode?.episode,
+                        positionSeconds = 0.0
+                    )
+                )
+                val directUrl = api.resolveDirectStreamUrl(resolved.url)
+                if (directUrl.isBlank()) error("Link direto indisponível")
+
+                val subs = resolved.subtitles.ifEmpty {
+                    runCatching {
+                        api.getSubtitles(
+                            titleId = title.id,
+                            season = episode?.season,
+                            episode = episode?.episode,
+                            mediaType = title.type
+                        )
+                    }.getOrDefault(emptyList())
+                }
+                val filename = resolved.filename ?: best.title
+                val grouped = groupAndRankSubtitles(subs, filename)
+                val prefNorm = normalizeSubLang(_uiState.value.config.preferredSubtitleLang)
+                val chosenLang = grouped.keys.firstOrNull { it == prefNorm }
+                    ?: grouped.keys.firstOrNull { it.startsWith("pt") }
+                    ?: grouped.keys.firstOrNull { it == "en" }
+                    ?: grouped.keys.firstOrNull()
+                var chosenSub: MediaSubtitle? = null
+                var cachedSubPath: String? = null
+                if (chosenLang != null) {
+                    for (cand in grouped[chosenLang].orEmpty().take(5)) {
+                        val dl = if (ctx != null) api.downloadSubtitleToCache(ctx.cacheDir, cand.url) else null
+                        if (dl != null) {
+                            chosenSub = cand
+                            cachedSubPath = dl
+                            break
+                        }
+                    }
+                    if (chosenSub == null) chosenSub = grouped[chosenLang]?.firstOrNull()
+                }
+
+                val codec = DownloadCodecPolicy.detectStreamCodec(best)
+                val resTier = parseStreamResolutionTier(best.quality, best.title, best.name)
+                val resLabel = resTier.takeIf { it > 0 }?.let { "${it}p" }
+                val sizeGb = DownloadCodecPolicy.parseStreamSizeGb(best.size, best.title, best.name)
+                val expectedBytes = sizeGb?.let { (it * 1024.0 * 1024.0 * 1024.0).toLong() } ?: 0L
+
+                mgr.enqueue(
+                    titleId = title.id,
+                    title = title.title,
+                    mediaType = title.type,
+                    season = episode?.season,
+                    episode = episode?.episode,
+                    episodeTitle = episode?.title,
+                    posterUrl = title.posterUrl,
+                    backdropUrl = title.backdropUrl,
+                    streamTitle = filename,
+                    streamUrl = directUrl,
+                    codec = codec.label,
+                    resolution = resLabel,
+                    expectedBytes = expectedBytes,
+                    subtitleSourceUrl = chosenSub?.url,
+                    subtitleLocalCachePath = cachedSubPath,
+                    subtitleLang = chosenSub?.lang,
+                    subtitleLabel = chosenSub?.label
+                )
+                val metaSummary = listOfNotNull(codec.label, resLabel, best.size).joinToString(" · ")
+                val subMsg = if (chosenSub != null) " + legenda ${chosenSub.lang}" else ""
+                _uiState.update {
+                    it.copy(infoMessage = "Download na fila: $metaSummary$subMsg")
+                }
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(errorMessage = "Erro ao iniciar download: ${err.message ?: "falha"}")
+                }
+            }
+        }
+    }
+
+    fun playDownloaded(item: DownloadItem) {
+        val videoFile = java.io.File(item.localVideoPath)
+        if (!videoFile.exists()) {
+            _uiState.update { it.copy(errorMessage = "Arquivo local não encontrado") }
+            return
+        }
+        currentPlaybackCompleted = false
+        activeStreamInfoHash = null
+        activeStreamFileIdx = null
+        val detail = MediaTitleDetail(
+            id = item.titleId,
+            imdbId = item.titleId,
+            type = item.mediaType,
+            title = item.title,
+            posterUrl = item.posterUrl,
+            backdropUrl = item.backdropUrl
+        )
+        val ep = if (item.season != null && item.episode != null) {
+            MediaEpisode(
+                id = "${item.titleId}:${item.season}:${item.episode}",
+                season = item.season,
+                episode = item.episode,
+                title = item.episodeTitle ?: "Episódio ${item.episode}"
+            )
+        } else null
+        val prev = _uiState.value.screen.takeIf { it != MediaScreen.PLAYER } ?: MediaScreen.DOWNLOADS
+        playerEngine.load(videoFile.absolutePath, startPositionMs = 0L)
+        val subPath = item.localSubtitlePath?.takeIf { java.io.File(it).exists() }
+        if (subPath != null) {
+            playerEngine.setSubtitleUrl(subPath)
+            playerEngine.setSubtitleDelayMs(0L)
+        }
+        val activeSub = subPath?.let {
+            MediaSubtitle(
+                id = "offline:${item.id}",
+                lang = item.subtitleLang ?: "pt-BR",
+                label = item.subtitleLabel ?: "Legenda offline",
+                url = it,
+                source = "offline"
+            )
+        }
+        _uiState.update {
+            it.copy(
+                selectedTitle = detail,
+                selectedEpisode = ep,
+                activeStreamFilename = videoFile.name,
+                activeSubtitle = activeSub,
+                activeSubNormLang = activeSub?.lang?.let(::normalizeSubLang),
+                subtitleOffsetMs = 0L,
+                isCastRemoteMode = false,
+                isMiniPlayer = false,
+                isFullscreenLandscape = false,
+                previousScreen = prev,
+                screen = MediaScreen.PLAYER,
+                infoMessage = "Reproduzindo offline"
+            )
+        }
+    }
+
+    fun cancelDownload(id: String) {
+        downloadManager?.cancelDownload(id)
+    }
+
+    fun retryDownload(id: String) {
+        downloadManager?.retryDownload(id)
+    }
+
+    fun deleteDownload(id: String) {
+        downloadManager?.deleteDownload(id)
+        _uiState.update { it.copy(infoMessage = "Download removido") }
+    }
+
     fun seekTo(positionMs: Long) {
         val current = _uiState.value
         if (current.isCastRemoteMode) {
@@ -2270,6 +2511,7 @@ class MediaViewModel(
         val next = when (current.screen) {
             MediaScreen.HOME -> MediaScreen.HOME
             MediaScreen.SEARCH -> MediaScreen.HOME
+            MediaScreen.DOWNLOADS -> MediaScreen.HOME
             MediaScreen.DETAIL -> current.detailReturnScreen
             MediaScreen.STREAMS -> MediaScreen.DETAIL
             MediaScreen.PLAYER -> MediaScreen.DETAIL
@@ -2305,12 +2547,44 @@ class MediaViewModel(
         )
     }
 
-    private fun persistWatchProgress() {
+    private fun persistWatchProgress(forceCompleted: Boolean = false) {
         val current = _uiState.value
         if (current.isCastRemoteMode) return
         val title = current.selectedTitle ?: return
         val episode = current.selectedEpisode
-        if (current.playerState.positionMs <= 0L && current.playerState.durationMs <= 0L) return
+        val rawPosMs = current.playerState.positionMs
+        val durMs = current.playerState.durationMs
+        if (rawPosMs <= 0L && durMs <= 0L && !forceCompleted) return
+        val isCompleted = forceCompleted ||
+            currentPlaybackCompleted ||
+            current.playerState.eofReached ||
+            (durMs > 0L && rawPosMs >= (durMs * 92L) / 100L)
+        val effectivePosMs = if (isCompleted && durMs > 0L) maxOf(rawPosMs, durMs) else rawPosMs
+        if (isCompleted) {
+            currentPlaybackCompleted = true
+            val entry = WatchHistoryEntry(
+                id = "${title.id}:${episode?.season ?: 0}:${episode?.episode ?: 0}",
+                titleId = title.id,
+                title = title.title,
+                type = title.type,
+                posterUrl = title.posterUrl,
+                backdropUrl = title.backdropUrl,
+                season = episode?.season,
+                episode = episode?.episode,
+                episodeTitle = episode?.title,
+                positionMs = effectivePosMs,
+                durationMs = durMs,
+                completed = true
+            )
+            _uiState.update { cur ->
+                cur.copy(
+                    continueWatching = cur.continueWatching.filterNot {
+                        it.titleId == title.id && it.season == episode?.season && it.episode == episode?.episode
+                    },
+                    watchedHistory = listOf(entry) + cur.watchedHistory.filterNot { it.titleId == title.id }
+                )
+            }
+        }
         val activeUrl = current.playerState.activeUrl?.takeIf { it.startsWith("http://") || it.startsWith("https://") }
         val savedStream = activeUrl?.let { url ->
             com.homecore.taskcart.media.data.SavedStreamInfo(
@@ -2332,8 +2606,9 @@ class MediaViewModel(
                         type = title.type,
                         season = episode?.season,
                         episode = episode?.episode,
-                        positionMs = current.playerState.positionMs,
-                        durationMs = current.playerState.durationMs,
+                        positionMs = effectivePosMs,
+                        durationMs = durMs,
+                        completed = if (isCompleted) true else null,
                         subtitleOffsetMs = current.subtitleOffsetMs,
                         subtitleId = current.activeSubtitle?.id,
                         lastStreamInfo = savedStream

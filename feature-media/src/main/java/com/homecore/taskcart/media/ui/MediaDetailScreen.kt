@@ -28,6 +28,9 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.DownloadDone
+import androidx.compose.material.icons.filled.Downloading
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.Button
@@ -58,6 +61,8 @@ import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import com.homecore.taskcart.media.data.MediaEpisode
 import com.homecore.taskcart.media.data.MediaStream
+import com.homecore.taskcart.media.download.DownloadStatus
+import com.homecore.taskcart.media.download.buildDownloadId
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -66,7 +71,8 @@ fun MediaDetailScreen(
     onBack: () -> Unit,
     onPlayBest: (MediaEpisode?) -> Unit,
     onLoadStreamsInPlace: (MediaEpisode?) -> Unit,
-    onPlayStream: (MediaStream, MediaEpisode?) -> Unit
+    onPlayStream: (MediaStream, MediaEpisode?) -> Unit,
+    onDownload: (MediaEpisode?) -> Unit = {}
 ) {
     val detail = state.browsingTitle ?: return
     key(detail.id) {
@@ -267,6 +273,8 @@ fun MediaDetailScreen(
                     }
 
                     Spacer(Modifier.height(2.dp))
+                    val targetDownloadId = buildDownloadId(detail.id, targetEpisode?.season, targetEpisode?.episode)
+                    val targetDownload = state.downloads.firstOrNull { it.id == targetDownloadId }
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(10.dp)
@@ -283,6 +291,31 @@ fun MediaDetailScreen(
                             Text(label, style = MaterialTheme.typography.labelLarge, maxLines = 1)
                         }
                         OutlinedButton(
+                            onClick = { onDownload(targetEpisode) },
+                            modifier = Modifier.height(48.dp),
+                            shape = CircleShape,
+                            border = BorderStroke(
+                                1.dp,
+                                if (targetDownload?.status == DownloadStatus.COMPLETED) MediaTokens.Success else MediaTokens.BorderStrong
+                            ),
+                            colors = ButtonDefaults.outlinedButtonColors(
+                                containerColor = if (targetDownload?.status == DownloadStatus.COMPLETED) Color(0x2234D399) else MediaTokens.SurfaceCard,
+                                contentColor = if (targetDownload?.status == DownloadStatus.COMPLETED) MediaTokens.Success else Color.White
+                            ),
+                            contentPadding = PaddingValues(horizontal = 14.dp)
+                        ) {
+                            val icon = when (targetDownload?.status) {
+                                DownloadStatus.COMPLETED -> Icons.Default.DownloadDone
+                                DownloadStatus.DOWNLOADING, DownloadStatus.QUEUED -> Icons.Default.Downloading
+                                else -> Icons.Default.Download
+                            }
+                            Icon(icon, contentDescription = "Baixar", modifier = Modifier.size(18.dp))
+                            if (targetDownload?.status == DownloadStatus.DOWNLOADING) {
+                                Spacer(Modifier.width(4.dp))
+                                Text("${targetDownload.progressPercent}%", style = MaterialTheme.typography.labelMedium)
+                            }
+                        }
+                        OutlinedButton(
                             onClick = {
                                 onLoadStreamsInPlace(targetEpisode)
                                 showSourcesSheet = true
@@ -294,14 +327,14 @@ fun MediaDetailScreen(
                                 containerColor = MediaTokens.SurfaceCard,
                                 contentColor = Color.White
                             ),
-                            contentPadding = PaddingValues(horizontal = 16.dp)
+                            contentPadding = PaddingValues(horizontal = 14.dp)
                         ) {
                             Icon(Icons.Default.Tune, contentDescription = "Fontes", modifier = Modifier.size(18.dp))
                         }
                     }
 
                     Text(
-                        text = "Áudio: Original → EN → PT • Legenda automática • Melhor fonte",
+                        text = "Download offline: ${state.downloadCodecCapabilities.ruleSummary}",
                         style = MaterialTheme.typography.bodySmall,
                         color = MediaTokens.TextMuted
                     )

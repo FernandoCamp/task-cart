@@ -124,6 +124,7 @@ fun MediaRootApp(
     val showBottomBarChrome = !isWatchOpen && (
         state.screen == MediaScreen.HOME ||
             state.screen == MediaScreen.SEARCH ||
+            state.screen == MediaScreen.DOWNLOADS ||
             state.screen == MediaScreen.SETTINGS ||
             state.screen == MediaScreen.DETAIL
         )
@@ -250,12 +251,26 @@ fun MediaRootApp(
                                 onSearch = { viewModel.runSearch(recordHistory = true) },
                                 onOpenTitle = { id -> viewModel.openTitleDetailOnly(id) }
                             )
+                            MediaScreen.DOWNLOADS -> MediaDownloadsScreen(
+                                downloads = state.downloads,
+                                codecCapabilities = state.downloadCodecCapabilities,
+                                onPlayOffline = viewModel::playDownloaded,
+                                onCancelDownload = viewModel::cancelDownload,
+                                onRetryDownload = viewModel::retryDownload,
+                                onDeleteDownload = viewModel::deleteDownload,
+                                onOpenTitleDetail = { id, s, e -> viewModel.openTitleDetailOnly(id, s, e) }
+                            )
                             MediaScreen.DETAIL -> MediaDetailScreen(
                                 state = state,
                                 onBack = viewModel::navigateBack,
                                 onPlayBest = { ep -> viewModel.playBestFromDetail(ep) },
                                 onLoadStreamsInPlace = { ep -> viewModel.loadDetailStreams(ep) },
-                                onPlayStream = { stream, ep -> viewModel.playDetailStream(stream, ep) }
+                                onPlayStream = { stream, ep -> viewModel.playDetailStream(stream, ep) },
+                                onDownload = { ep ->
+                                    state.browsingTitle?.let { detail ->
+                                        viewModel.enqueueDownload(detail, ep)
+                                    }
+                                }
                             )
                             MediaScreen.STREAMS -> MediaStreamsScreen(
                                 streams = state.streams,
@@ -495,8 +510,10 @@ fun MediaRootApp(
                 ) {
                     MediaBottomBar(
                         current = state.screen,
+                        activeDownloadCount = state.downloads.count { it.isActive },
                         onHome = viewModel::openHome,
                         onSearch = viewModel::openSearch,
+                        onDownloads = viewModel::openDownloads,
                         onSettings = viewModel::openSettings,
                         modifier = Modifier.onSizeChanged { size ->
                             if (size.height > 0) bottomBarHeightPx = size.height
