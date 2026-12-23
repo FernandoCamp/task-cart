@@ -13,8 +13,8 @@ android {
         applicationId = "com.homecore.taskcart"
         minSdk = 35
         targetSdk = 36
-        versionCode = 46
-        versionName = "1.0.45"
+        versionCode = 47
+        versionName = "1.0.46"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
