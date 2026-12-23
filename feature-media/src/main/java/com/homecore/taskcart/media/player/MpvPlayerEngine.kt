@@ -219,6 +219,8 @@ class MpvPlayerEngine(
             MPVLib.setOptionString("cache-secs", options.cacheSecs.toString())
             MPVLib.setOptionString("keepaspect", "yes")
             MPVLib.setOptionString("keepaspect-window", "no")
+            MPVLib.setOptionString("hr-seek", "yes")
+            MPVLib.setOptionString("hr-seek-framedrop", "yes")
             MPVLib.setOptionString("sub-auto", "fuzzy")
             MPVLib.init()
 
@@ -377,12 +379,30 @@ class MpvPlayerEngine(
     override fun seekTo(positionMs: Long) {
         val max = _state.value.durationMs.takeIf { it > 0L } ?: Long.MAX_VALUE
         val clamped = positionMs.coerceIn(0L, max)
-        if (initialized) runCatching { MPVLib.setPropertyDouble("time-pos", clamped / 1000.0) }
-        _state.value = _state.value.copy(positionMs = clamped)
+        val shouldClearEof = max != Long.MAX_VALUE && clamped < (max * 90L) / 100L
+        if (initialized) {
+            runCatching {
+                MPVLib.command(arrayOf("seek", (clamped / 1000.0).toString(), "absolute+exact"))
+            }.onFailure {
+                runCatching { MPVLib.setPropertyDouble("time-pos", clamped / 1000.0) }
+            }
+        }
+        _state.value = _state.value.copy(
+            positionMs = clamped,
+            eofReached = if (shouldClearEof) false else _state.value.eofReached
+        )
     }
 
     override fun seekBy(deltaMs: Long) {
-        seekTo(_state.value.positionMs + deltaMs)
+        val baseMs = if (initialized) {
+            runCatching { MPVLib.getPropertyDouble("time-pos")?.let { (it * 1000.0).toLong() } }
+                .getOrNull()
+                ?.takeIf { it >= 0L }
+                ?: _state.value.positionMs
+        } else {
+            _state.value.positionMs
+        }
+        seekTo(baseMs + deltaMs)
     }
 
     override fun setSpeed(speed: Float) {
