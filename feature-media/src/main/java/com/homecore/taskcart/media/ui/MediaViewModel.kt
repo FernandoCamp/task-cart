@@ -35,6 +35,7 @@ import com.homecore.taskcart.media.player.AudioTrackInfo
 import com.homecore.taskcart.media.player.MediaPlayerEngine
 import com.homecore.taskcart.media.player.PlayerSnapshot
 import com.homecore.taskcart.media.player.SubtitleTrackInfo
+import com.homecore.taskcart.media.player.shouldIgnoreStaleCastSeekPosition
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
@@ -314,8 +315,17 @@ class MediaViewModel(
     private var lastCastHandoffAtMs: Long = 0L
     private var lastTvStateReceivedAtMs: Long = 0L
     private var lastStaleReconcileAtMs: Long = 0L
+    private var lastCastSeekAtMs: Long = 0L
+    private var lastCastSeekTargetMs: Long = -1L
+    private var lastCastSeekDirection: Int = 0
     private var reconcileTvJob: Job? = null
     private var castProbeJob: Job? = null
+
+    private fun clearCastSeekGuard() {
+        lastCastSeekAtMs = 0L
+        lastCastSeekTargetMs = -1L
+        lastCastSeekDirection = 0
+    }
 
     private data class PreloadedNextEpisode(
         val key: String,
@@ -430,6 +440,7 @@ class MediaViewModel(
                         continue
                     }
                     if (!st.tvOnline) continue
+                    if (lastCastSeekAtMs > 0L && now - lastCastSeekAtMs < 1_000L) continue
                     val maxDur = remote.durationMs
                     val nextPos = if (maxDur > 0L) (remote.positionMs + 1_000L).coerceAtMost(maxDur) else remote.positionMs + 1_000L
                     _uiState.update { cur ->
@@ -447,6 +458,7 @@ class MediaViewModel(
 
     private fun handleTvDisconnected(reason: String) {
         lastTvStateReceivedAtMs = 0L
+        clearCastSeekGuard()
         _uiState.update { cur ->
             val wasCasting = cur.isCastRemoteMode
             val nextScreen = if (wasCasting && cur.screen == MediaScreen.PLAYER && cur.playerState.activeUrl.isNullOrBlank()) {
@@ -479,6 +491,7 @@ class MediaViewModel(
         val now = android.os.SystemClock.elapsedRealtime()
         lastTvStateReceivedAtMs = now
         lastStaleReconcileAtMs = now
+        clearCastSeekGuard()
         val pickedTitle = if (tvPlayback.titleId.isNotBlank()) {
             _uiState.value.selectedTitle?.takeIf { it.id == tvPlayback.titleId }
                 ?: MediaTitleDetail(
@@ -690,6 +703,7 @@ class MediaViewModel(
         val current = _uiState.value
         val clampedStart = startPositionMs.coerceAtLeast(0L)
         playerEngine.stop()
+        clearCastSeekGuard()
         lastCastHandoffAtMs = android.os.SystemClock.elapsedRealtime()
         wsClient.sendHandoffRequest(
             HandoffRequestPayload(
@@ -814,10 +828,24 @@ class MediaViewModel(
                             val prev = cur.remotePlaybackState
                             val sameStream = prev?.streamUrl == incoming.streamUrl ||
                                 (incoming.titleId.isNotBlank() && prev?.titleId == incoming.titleId)
-                            val merged = if (incoming.durationMs <= 0L && sameStream && (prev?.durationMs ?: 0L) > 0L) {
+                            var merged = if (incoming.durationMs <= 0L && sameStream && (prev?.durationMs ?: 0L) > 0L) {
                                 incoming.copy(durationMs = prev!!.durationMs)
                             } else {
                                 incoming
+                            }
+                            if (cur.isCastRemoteMode && sameStream && prev != null && lastCastSeekAtMs > 0L) {
+                                val elapsed = android.os.SystemClock.elapsedRealtime() - lastCastSeekAtMs
+                                if (shouldIgnoreStaleCastSeekPosition(
+                                        incomingPosMs = merged.positionMs,
+                                        lastSeekTargetMs = lastCastSeekTargetMs,
+                                        lastSeekDirection = lastCastSeekDirection,
+                                        elapsedSinceSeekMs = elapsed
+                                    )
+                                ) {
+                                    merged = merged.copy(positionMs = prev.positionMs)
+                                } else {
+                                    clearCastSeekGuard()
+                                }
                             }
                             if (shouldSyncCastPlaybackMetadata(cur, incoming)) {
                                 shouldSyncMeta = true
@@ -1970,10 +1998,21 @@ class MediaViewModel(
     fun seekBy(deltaMs: Long) {
         val current = _uiState.value
         if (current.isCastRemoteMode) {
-            _uiState.update { cur ->
-                val r = cur.remotePlaybackState ?: return@update cur
-                val max = r.durationMs.takeIf { it > 0L } ?: Long.MAX_VALUE
-                cur.copy(remotePlaybackState = r.copy(positionMs = (r.positionMs + deltaMs).coerceIn(0L, max)))
+            val prevRemote = current.remotePlaybackState
+            if (prevRemote != null) {
+                val max = prevRemote.durationMs.takeIf { it > 0L } ?: Long.MAX_VALUE
+                val nextPos = (prevRemote.positionMs + deltaMs).coerceIn(0L, max)
+                lastCastSeekAtMs = android.os.SystemClock.elapsedRealtime()
+                lastCastSeekTargetMs = nextPos
+                lastCastSeekDirection = when {
+                    deltaMs < 0L -> -1
+                    deltaMs > 0L -> 1
+                    else -> 0
+                }
+                _uiState.update { cur ->
+                    val r = cur.remotePlaybackState ?: return@update cur
+                    cur.copy(remotePlaybackState = r.copy(positionMs = nextPos))
+                }
             }
             wsClient.sendControlCommand(
                 ControlCommandPayload(command = "seek_by", deltaMs = deltaMs),
@@ -2197,6 +2236,7 @@ class MediaViewModel(
         val sub = current.activeSubtitle
         val offset = current.subtitleOffsetMs
         castProbeJob?.cancel()
+        clearCastSeekGuard()
         wsClient.sendControlCommand(
             ControlCommandPayload(command = "stop"),
             targetDeviceId = current.config.tvDeviceId
@@ -2236,6 +2276,7 @@ class MediaViewModel(
     fun stopTvPlayback() {
         val current = _uiState.value
         castProbeJob?.cancel()
+        clearCastSeekGuard()
         wsClient.sendControlCommand(
             ControlCommandPayload(command = "stop"),
             targetDeviceId = current.config.tvDeviceId
@@ -2274,6 +2315,7 @@ class MediaViewModel(
     fun disconnectCastKeepTvPlaying() {
         val current = _uiState.value
         castProbeJob?.cancel()
+        clearCastSeekGuard()
         val safeScreen = if (current.screen == MediaScreen.PLAYER) {
             when {
                 hasEpisodeList(current) -> MediaScreen.DETAIL
@@ -2850,10 +2892,22 @@ class MediaViewModel(
     fun seekTo(positionMs: Long) {
         val current = _uiState.value
         if (current.isCastRemoteMode) {
-            _uiState.update { cur ->
-                val r = cur.remotePlaybackState ?: return@update cur
-                val max = r.durationMs.takeIf { it > 0L } ?: Long.MAX_VALUE
-                cur.copy(remotePlaybackState = r.copy(positionMs = positionMs.coerceIn(0L, max)))
+            val prevRemote = current.remotePlaybackState
+            if (prevRemote != null) {
+                val max = prevRemote.durationMs.takeIf { it > 0L } ?: Long.MAX_VALUE
+                val prevPos = prevRemote.positionMs
+                val nextPos = positionMs.coerceIn(0L, max)
+                lastCastSeekAtMs = android.os.SystemClock.elapsedRealtime()
+                lastCastSeekTargetMs = nextPos
+                lastCastSeekDirection = when {
+                    nextPos < prevPos - 500L -> -1
+                    nextPos > prevPos + 500L -> 1
+                    else -> 0
+                }
+                _uiState.update { cur ->
+                    val r = cur.remotePlaybackState ?: return@update cur
+                    cur.copy(remotePlaybackState = r.copy(positionMs = nextPos))
+                }
             }
             wsClient.sendControlCommand(
                 ControlCommandPayload(command = "seek", positionMs = positionMs),

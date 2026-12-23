@@ -1,12 +1,14 @@
 package com.homecore.taskcart.media.player
 
 import android.content.Context
+import android.os.SystemClock
 import android.util.Base64
 import android.util.Log
 import android.view.Surface
 import dev.jdtech.mpv.MPVLib
 import java.io.File
 import java.security.KeyStore
+import java.util.Locale
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -125,6 +127,45 @@ class MpvPlayerEngine(
     @Volatile
     private var autoSubEnabled: Boolean = true
 
+    @Volatile
+    private var seekInFlight: Boolean = false
+
+    @Volatile
+    private var seekIssuedAtMs: Long = 0L
+
+    @Volatile
+    private var pendingSeekOriginMs: Long = 0L
+
+    @Volatile
+    private var pendingSeekDesiredMs: Long = -1L
+
+    @Volatile
+    private var pendingSeekLastRequestedMs: Long = -1L
+
+    @Volatile
+    private var pendingSeekDirection: Int = 0
+
+    @Volatile
+    private var pendingSeekRetries: Int = 0
+
+    @Volatile
+    private var awaitingPostSeekVerify: Boolean = false
+
+    @Volatile
+    private var postSeekSettledAtMs: Long = 0L
+
+    private fun clearSeekTracking() {
+        seekInFlight = false
+        seekIssuedAtMs = 0L
+        pendingSeekOriginMs = 0L
+        pendingSeekDesiredMs = -1L
+        pendingSeekLastRequestedMs = -1L
+        pendingSeekDirection = 0
+        pendingSeekRetries = 0
+        awaitingPostSeekVerify = false
+        postSeekSettledAtMs = 0L
+    }
+
     fun setSubtitlePreference(normLang: String, autoEnabled: Boolean) {
         preferredSubLang = normLang
         autoSubEnabled = autoEnabled
@@ -216,6 +257,8 @@ class MpvPlayerEngine(
             MPVLib.setOptionString("keep-open", if (options.keepOpen) "yes" else "no")
             MPVLib.setOptionString("cache", "yes")
             MPVLib.setOptionString("demuxer-max-bytes", "64MiB")
+            MPVLib.setOptionString("demuxer-max-back-bytes", "64MiB")
+            MPVLib.setOptionString("demuxer-donate-buffer", "yes")
             MPVLib.setOptionString("cache-secs", options.cacheSecs.toString())
             MPVLib.setOptionString("keepaspect", "yes")
             MPVLib.setOptionString("keepaspect-window", "no")
@@ -313,6 +356,7 @@ class MpvPlayerEngine(
             awaitingStartFile = hasIssuedLoad
             hasIssuedLoad = true
             fileLoaded = false
+            clearSeekTracking()
             if (startPositionMs > 0L) {
                 val secs = startPositionMs / 1000.0
                 MPVLib.command(arrayOf("loadfile", url, "replace", "-1", "start=$secs"))
@@ -354,6 +398,7 @@ class MpvPlayerEngine(
         pendingStartMs = 0L
         fileLoaded = false
         awaitingStartFile = false
+        clearSeekTracking()
         if (initialized) {
             runCatching {
                 MPVLib.command(arrayOf("stop"))
@@ -376,25 +421,76 @@ class MpvPlayerEngine(
         )
     }
 
-    override fun seekTo(positionMs: Long) {
+    private fun issueSeek(
+        targetMs: Long,
+        desiredMs: Long,
+        originMs: Long,
+        direction: Int,
+        isRetry: Boolean
+    ) {
         val max = _state.value.durationMs.takeIf { it > 0L } ?: Long.MAX_VALUE
-        val clamped = positionMs.coerceIn(0L, max)
-        val shouldClearEof = max != Long.MAX_VALUE && clamped < (max * 90L) / 100L
+        val clamped = targetMs.coerceIn(0L, max)
+        val desiredClamped = desiredMs.coerceIn(0L, max)
+        val shouldClearEof = max != Long.MAX_VALUE && desiredClamped < (max * 90L) / 100L
+        seekIssuedAtMs = SystemClock.elapsedRealtime()
+        pendingSeekOriginMs = originMs
+        pendingSeekDesiredMs = desiredClamped
+        pendingSeekLastRequestedMs = clamped
+        pendingSeekDirection = direction
+        if (!isRetry) {
+            pendingSeekRetries = 0
+        }
+        awaitingPostSeekVerify = false
+        seekInFlight = initialized
         if (initialized) {
+            val formattedSec = String.format(Locale.US, "%.3f", clamped / 1000.0)
             runCatching {
-                MPVLib.command(arrayOf("seek", (clamped / 1000.0).toString(), "absolute+exact"))
+                MPVLib.command(arrayOf("seek", formattedSec, "absolute+exact"))
             }.onFailure {
                 runCatching { MPVLib.setPropertyDouble("time-pos", clamped / 1000.0) }
             }
         }
         _state.value = _state.value.copy(
-            positionMs = clamped,
+            positionMs = desiredClamped,
             eofReached = if (shouldClearEof) false else _state.value.eofReached
         )
     }
 
+    override fun seekTo(positionMs: Long) {
+        val now = SystemClock.elapsedRealtime()
+        val max = _state.value.durationMs.takeIf { it > 0L } ?: Long.MAX_VALUE
+        val clamped = positionMs.coerceIn(0L, max)
+        val originMs = if ((seekInFlight || now - seekIssuedAtMs < 900L) && pendingSeekDesiredMs >= 0L) {
+            pendingSeekOriginMs
+        } else {
+            if (initialized) {
+                runCatching { MPVLib.getPropertyDouble("time-pos")?.let { (it * 1000.0).toLong() } }
+                    .getOrNull()
+                    ?.takeIf { it >= 0L }
+                    ?: _state.value.positionMs
+            } else {
+                _state.value.positionMs
+            }
+        }
+        val direction = when {
+            clamped < originMs - 500L -> -1
+            clamped > originMs + 500L -> 1
+            else -> 0
+        }
+        issueSeek(
+            targetMs = clamped,
+            desiredMs = clamped,
+            originMs = originMs,
+            direction = direction,
+            isRetry = false
+        )
+    }
+
     override fun seekBy(deltaMs: Long) {
-        val baseMs = if (initialized) {
+        val now = SystemClock.elapsedRealtime()
+        val baseMs = if ((seekInFlight || now - seekIssuedAtMs < 900L) && pendingSeekDesiredMs >= 0L) {
+            pendingSeekDesiredMs
+        } else if (initialized) {
             runCatching { MPVLib.getPropertyDouble("time-pos")?.let { (it * 1000.0).toLong() } }
                 .getOrNull()
                 ?.takeIf { it >= 0L }
@@ -548,6 +644,7 @@ class MpvPlayerEngine(
         currentSurface = null
         initialized = false
         pendingUrl = null
+        clearSeekTracking()
         if (wasInit) {
             runCatching {
                 MPVLib.removeObserver(this)
@@ -595,6 +692,41 @@ class MpvPlayerEngine(
         when (property) {
             "time-pos" -> {
                 val ms = (value * 1000.0).toLong().coerceAtLeast(0L)
+                val now = SystemClock.elapsedRealtime()
+                if (seekInFlight) {
+                    if (now - seekIssuedAtMs < 1_500L) {
+                        return
+                    }
+                    seekInFlight = false
+                }
+                if (awaitingPostSeekVerify) {
+                    if (now - postSeekSettledAtMs >= 1_500L) {
+                        awaitingPostSeekVerify = false
+                        pendingSeekDirection = 0
+                    } else {
+                        val retryTarget = computeBackwardSeekOvershootRetryMs(
+                            desiredTargetMs = pendingSeekDesiredMs,
+                            lastRequestedMs = pendingSeekLastRequestedMs,
+                            actualMs = ms,
+                            direction = pendingSeekDirection,
+                            retries = pendingSeekRetries
+                        )
+                        if (retryTarget != null) {
+                            pendingSeekRetries += 1
+                            awaitingPostSeekVerify = false
+                            issueSeek(
+                                targetMs = retryTarget,
+                                desiredMs = pendingSeekDesiredMs,
+                                originMs = pendingSeekOriginMs,
+                                direction = -1,
+                                isRetry = true
+                            )
+                            return
+                        }
+                        awaitingPostSeekVerify = false
+                        pendingSeekDirection = 0
+                    }
+                }
                 val cur = _state.value
                 _state.value = cur.copy(
                     positionMs = ms,
@@ -617,6 +749,7 @@ class MpvPlayerEngine(
             MPVLib.MPV_EVENT_START_FILE -> {
                 awaitingStartFile = false
                 fileLoaded = false
+                clearSeekTracking()
                 _state.value = _state.value.copy(statusMessage = null)
             }
             MPVLib.MPV_EVENT_FILE_LOADED -> {
@@ -646,6 +779,37 @@ class MpvPlayerEngine(
                 }
             }
             MPVLib.MPV_EVENT_PLAYBACK_RESTART -> {
+                seekInFlight = false
+                if (pendingSeekDirection < 0 && pendingSeekDesiredMs >= 0L) {
+                    val realMs = runCatching {
+                        MPVLib.getPropertyDouble("time-pos")?.let { (it * 1000.0).toLong() }
+                    }.getOrNull()
+                    if (realMs != null && realMs >= 0L) {
+                        val retryTarget = computeBackwardSeekOvershootRetryMs(
+                            desiredTargetMs = pendingSeekDesiredMs,
+                            lastRequestedMs = pendingSeekLastRequestedMs,
+                            actualMs = realMs,
+                            direction = pendingSeekDirection,
+                            retries = pendingSeekRetries
+                        )
+                        if (retryTarget != null) {
+                            pendingSeekRetries += 1
+                            issueSeek(
+                                targetMs = retryTarget,
+                                desiredMs = pendingSeekDesiredMs,
+                                originMs = pendingSeekOriginMs,
+                                direction = -1,
+                                isRetry = true
+                            )
+                            return
+                        }
+                        pendingSeekDirection = 0
+                        awaitingPostSeekVerify = false
+                    } else {
+                        awaitingPostSeekVerify = true
+                        postSeekSettledAtMs = SystemClock.elapsedRealtime()
+                    }
+                }
                 val paused = runCatching { MPVLib.getPropertyBoolean("pause") }.getOrNull() ?: false
                 _state.value = _state.value.copy(
                     isPlaying = !paused,
