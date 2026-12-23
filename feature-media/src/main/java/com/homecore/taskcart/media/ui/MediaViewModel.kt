@@ -159,6 +159,63 @@ internal fun rankStreamsForTarget(
     )
 }
 
+internal fun findOptimisticTitleDetail(state: MediaUiState, titleId: String): MediaTitleDetail? {
+    val cleanId = titleId.trim()
+    if (cleanId.isBlank()) return null
+    state.browsingTitle?.takeIf { it.id == cleanId }?.let { return it }
+    state.selectedTitle?.takeIf { it.id == cleanId }?.let { return it }
+
+    val summary = sequenceOf(
+        state.catalog.asSequence(),
+        state.moviesCatalog.asSequence(),
+        state.seriesCatalog.asSequence(),
+        state.searchResults.asSequence(),
+        state.recommendations.asSequence().flatMap { it.items.asSequence() }
+    ).flatten().firstOrNull { it.id == cleanId || it.imdbId == cleanId }
+
+    if (summary != null) {
+        return MediaTitleDetail(
+            id = summary.id.ifBlank { cleanId },
+            imdbId = summary.imdbId ?: cleanId,
+            type = summary.type,
+            title = summary.title,
+            year = summary.year,
+            overview = summary.overview,
+            posterUrl = summary.posterUrl,
+            backdropUrl = summary.backdropUrl,
+            rating = summary.rating,
+            genres = summary.genres
+        )
+    }
+
+    val hist = state.continueWatching.firstOrNull { it.titleId == cleanId }
+        ?: state.watchedHistory.firstOrNull { it.titleId == cleanId }
+    if (hist != null) {
+        return MediaTitleDetail(
+            id = hist.titleId,
+            imdbId = hist.titleId,
+            type = hist.type,
+            title = hist.title,
+            posterUrl = hist.posterUrl,
+            backdropUrl = hist.backdropUrl
+        )
+    }
+
+    val dl = state.downloads.firstOrNull { it.titleId == cleanId }
+    if (dl != null) {
+        return MediaTitleDetail(
+            id = dl.titleId,
+            imdbId = dl.titleId,
+            type = dl.mediaType,
+            title = dl.title,
+            posterUrl = dl.posterUrl,
+            backdropUrl = dl.backdropUrl
+        )
+    }
+
+    return null
+}
+
 internal fun resolveDetailActiveSeason(seasons: List<Int>, preferredEpisode: MediaEpisode?): Int {
     return preferredEpisode?.season?.takeIf { s -> s > 0 && (seasons.isEmpty() || s in seasons) }
         ?: seasons.firstOrNull()
@@ -1305,8 +1362,40 @@ class MediaViewModel(
     fun openTitle(titleId: String, initialSeason: Int? = null, initialEpisode: Int? = null) {
         openTitleJob?.cancel()
         detailStreamsJob?.cancel()
-        openTitleJob = viewModelScope.launch {
+        val optimistic = findOptimisticTitleDetail(_uiState.value, titleId)
+        if (optimistic != null) {
+            val isOptSeries = optimistic.type.equals("series", ignoreCase = true) || optimistic.episodes.isNotEmpty()
+            val optEp = if (isOptSeries && (initialSeason != null || initialEpisode != null)) {
+                val s = initialSeason?.takeIf { it > 0 } ?: 1
+                val e = initialEpisode?.takeIf { it > 0 } ?: 1
+                optimistic.episodes.firstOrNull { it.season == s && it.episode == e }
+                    ?: MediaEpisode(id = "${optimistic.id}:$s:$e", season = s, episode = e, title = "Episódio $e")
+            } else null
+            _uiState.update { cur ->
+                val hasPlayback = cur.playerState.activeUrl != null || cur.hasActiveCastPlayback
+                val returnScreen = when (cur.screen) {
+                    MediaScreen.SEARCH -> MediaScreen.SEARCH
+                    MediaScreen.DOWNLOADS -> MediaScreen.DOWNLOADS
+                    MediaScreen.DETAIL -> cur.detailReturnScreen
+                    else -> MediaScreen.HOME
+                }
+                cur.copy(
+                    isLoading = true,
+                    errorMessage = null,
+                    browsingTitle = optimistic,
+                    browsingEpisode = optEp,
+                    browsingStreams = emptyList(),
+                    isLoadingBrowsingStreams = false,
+                    detailReturnScreen = returnScreen,
+                    isMiniPlayer = if (cur.screen == MediaScreen.PLAYER && hasPlayback) true else cur.isMiniPlayer,
+                    isFullscreenLandscape = false,
+                    screen = MediaScreen.DETAIL
+                )
+            }
+        } else {
             _uiState.update { it.copy(isLoading = true, errorMessage = null) }
+        }
+        openTitleJob = viewModelScope.launch {
             runCatching { api.getTitleDetail(titleId) }
                 .onSuccess { detail ->
                     val isSeries = detail.type.equals("series", ignoreCase = true) || detail.episodes.isNotEmpty()
@@ -1354,9 +1443,13 @@ class MediaViewModel(
                         }
                     } else null
                     _uiState.update { cur ->
+                        if (optimistic != null && cur.browsingTitle?.id != null && cur.browsingTitle.id != detail.id) {
+                            return@update cur.copy(isLoading = false)
+                        }
                         val hasPlayback = cur.playerState.activeUrl != null || cur.hasActiveCastPlayback
                         val returnScreen = when (cur.screen) {
                             MediaScreen.SEARCH -> MediaScreen.SEARCH
+                            MediaScreen.DOWNLOADS -> MediaScreen.DOWNLOADS
                             MediaScreen.DETAIL -> cur.detailReturnScreen
                             else -> MediaScreen.HOME
                         }
@@ -1364,8 +1457,8 @@ class MediaViewModel(
                             isLoading = false,
                             browsingTitle = detail,
                             browsingEpisode = pickedEp,
-                            browsingStreams = emptyList(),
-                            isLoadingBrowsingStreams = false,
+                            browsingStreams = if (cur.browsingTitle?.id == detail.id) cur.browsingStreams else emptyList(),
+                            isLoadingBrowsingStreams = if (cur.browsingTitle?.id == detail.id) cur.isLoadingBrowsingStreams else false,
                             detailReturnScreen = returnScreen,
                             isMiniPlayer = if (cur.screen == MediaScreen.PLAYER && hasPlayback) true else cur.isMiniPlayer,
                             isFullscreenLandscape = false,
@@ -1374,7 +1467,13 @@ class MediaViewModel(
                     }
                 }
                 .onFailure { err ->
-                    _uiState.update { it.copy(isLoading = false, errorMessage = err.message) }
+                    _uiState.update { cur ->
+                        if (optimistic != null && cur.browsingTitle?.id == optimistic.id) {
+                            cur.copy(isLoading = false, infoMessage = "Não foi possível atualizar todos os detalhes agora")
+                        } else {
+                            cur.copy(isLoading = false, errorMessage = err.message)
+                        }
+                    }
                 }
         }
     }

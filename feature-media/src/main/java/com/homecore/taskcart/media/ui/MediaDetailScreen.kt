@@ -243,34 +243,53 @@ fun MediaDetailScreen(
                     }
 
                     if (isSeries && detail.episodes.isEmpty()) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            OutlinedButton(
-                                onClick = { if (activeSeason > 1) activeSeason-- },
-                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                                shape = CircleShape
-                            ) { Text("T-") }
-                            Text("T$activeSeason", color = Color.White, fontWeight = FontWeight.Bold)
-                            OutlinedButton(
-                                onClick = { activeSeason++ },
-                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                                shape = CircleShape
-                            ) { Text("T+") }
-                            Spacer(Modifier.width(6.dp))
-                            OutlinedButton(
-                                onClick = { if (manualEpisode > 1) manualEpisode-- },
-                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                                shape = CircleShape
-                            ) { Text("E-") }
-                            Text("E$manualEpisode", color = Color.White, fontWeight = FontWeight.Bold)
-                            OutlinedButton(
-                                onClick = { manualEpisode++ },
-                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                                shape = CircleShape
-                            ) { Text("E+") }
+                        if (state.isLoading) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(18.dp),
+                                    strokeWidth = 2.dp,
+                                    color = MediaTokens.AccentIndigoBright
+                                )
+                                Text(
+                                    text = "Carregando episódios...",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MediaTokens.TextMuted
+                                )
+                            }
+                        } else {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                OutlinedButton(
+                                    onClick = { if (activeSeason > 1) activeSeason-- },
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                    shape = CircleShape
+                                ) { Text("T-") }
+                                Text("T$activeSeason", color = Color.White, fontWeight = FontWeight.Bold)
+                                OutlinedButton(
+                                    onClick = { activeSeason++ },
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                    shape = CircleShape
+                                ) { Text("T+") }
+                                Spacer(Modifier.width(6.dp))
+                                OutlinedButton(
+                                    onClick = { if (manualEpisode > 1) manualEpisode-- },
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                    shape = CircleShape
+                                ) { Text("E-") }
+                                Text("E$manualEpisode", color = Color.White, fontWeight = FontWeight.Bold)
+                                OutlinedButton(
+                                    onClick = { manualEpisode++ },
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                    shape = CircleShape
+                                ) { Text("E+") }
+                            }
                         }
                     }
 

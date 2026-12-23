@@ -289,7 +289,7 @@ fun MediaRootApp(
                         }
                     }
 
-                    if (state.isLoading && state.screen != MediaScreen.HOME) {
+                    if (state.isLoading && (state.screen != MediaScreen.HOME || state.catalog.isNotEmpty())) {
                         LinearProgressIndicator(
                             modifier = Modifier
                                 .fillMaxWidth()
