@@ -9,6 +9,7 @@ import com.homecore.taskcart.media.data.HandoffRequestPayload
 import com.homecore.taskcart.media.data.MediaApiClient
 import com.homecore.taskcart.media.data.MediaConfig
 import com.homecore.taskcart.media.data.MediaConfigPatch
+import com.homecore.taskcart.media.data.MediaDeviceInfo
 import com.homecore.taskcart.media.data.MediaEpisode
 import com.homecore.taskcart.media.data.MediaRecommendationShelf
 import com.homecore.taskcart.media.data.MediaRecommendationsResponse
@@ -164,6 +165,32 @@ internal fun resolveDetailActiveSeason(seasons: List<Int>, preferredEpisode: Med
         ?: 1
 }
 
+internal fun isTvDeviceInfo(device: MediaDeviceInfo): Boolean {
+    return device.role.equals("tv", ignoreCase = true) ||
+        device.deviceId.contains("tv", ignoreCase = true)
+}
+
+internal fun hasActiveTvPlayback(playback: PlaybackStatePayload?): Boolean {
+    return !playback?.streamUrl.isNullOrBlank()
+}
+
+internal fun isTvPlaybackStale(
+    isCastRemoteMode: Boolean,
+    isPlaying: Boolean,
+    wsConnected: Boolean,
+    lastTvStateAtMs: Long,
+    lastHandoffAtMs: Long,
+    nowMs: Long,
+    staleThresholdMs: Long = 12_000L,
+    handoffGraceMs: Long = 12_000L
+): Boolean {
+    if (!isCastRemoteMode || !isPlaying) return false
+    if (lastHandoffAtMs > 0L && (nowMs - lastHandoffAtMs) < handoffGraceMs) return false
+    if (!wsConnected) return true
+    if (lastTvStateAtMs <= 0L) return false
+    return (nowMs - lastTvStateAtMs) >= staleThresholdMs
+}
+
 internal fun shouldSyncCastPlaybackMetadata(state: MediaUiState, incoming: PlaybackStatePayload): Boolean {
     if (!state.isCastRemoteMode || incoming.titleId.isBlank()) return false
     val titleDiff = incoming.titleId != state.selectedTitle?.id
@@ -228,6 +255,9 @@ class MediaViewModel(
     private var preloadedNext: PreloadedNextEpisode? = null
     private var preloadingNextKey: String? = null
     private var lastCastHandoffAtMs: Long = 0L
+    private var lastTvStateReceivedAtMs: Long = 0L
+    private var lastStaleReconcileAtMs: Long = 0L
+    private var reconcileTvJob: Job? = null
     private var castProbeJob: Job? = null
 
     private data class PreloadedNextEpisode(
@@ -319,6 +349,30 @@ class MediaViewModel(
                 val st = _uiState.value
                 val remote = st.remotePlaybackState
                 if (st.isCastRemoteMode && remote != null && remote.isPlaying) {
+                    val now = android.os.SystemClock.elapsedRealtime()
+                    val stale = isTvPlaybackStale(
+                        isCastRemoteMode = true,
+                        isPlaying = remote.isPlaying,
+                        wsConnected = st.wsConnected,
+                        lastTvStateAtMs = lastTvStateReceivedAtMs,
+                        lastHandoffAtMs = lastCastHandoffAtMs,
+                        nowMs = now
+                    )
+                    if (stale) {
+                        if (st.castStatusMessage.isNullOrBlank()) {
+                            _uiState.update { cur ->
+                                if (cur.isCastRemoteMode && cur.castStatusMessage.isNullOrBlank()) {
+                                    cur.copy(castStatusMessage = "Verificando conexão com a TV...")
+                                } else cur
+                            }
+                        }
+                        if (now - lastStaleReconcileAtMs >= 12_000L) {
+                            lastStaleReconcileAtMs = now
+                            reconcileTvState(silentIfIdle = false)
+                        }
+                        continue
+                    }
+                    if (!st.tvOnline) continue
                     val maxDur = remote.durationMs
                     val nextPos = if (maxDur > 0L) (remote.positionMs + 1_000L).coerceAtMost(maxDur) else remote.positionMs + 1_000L
                     _uiState.update { cur ->
@@ -334,13 +388,152 @@ class MediaViewModel(
         }
     }
 
-    private fun refreshTvPresence() {
-        viewModelScope.launch {
-            runCatching { api.getDevices() }.onSuccess { devices ->
-                val online = devices.any {
-                    it.role.equals("tv", ignoreCase = true) || it.deviceId.contains("tv", ignoreCase = true)
+    private fun handleTvDisconnected(reason: String) {
+        lastTvStateReceivedAtMs = 0L
+        _uiState.update { cur ->
+            val wasCasting = cur.isCastRemoteMode
+            val nextScreen = if (wasCasting && cur.screen == MediaScreen.PLAYER && cur.playerState.activeUrl.isNullOrBlank()) {
+                cur.previousScreen
+            } else {
+                cur.screen
+            }
+            cur.copy(
+                tvOnline = false,
+                remotePlaybackState = null,
+                castStreamUrl = null,
+                castStatusMessage = null,
+                castAudioTracks = emptyList(),
+                castEmbeddedSubTracks = emptyList(),
+                castSelectedAudioTrackId = null,
+                castActiveEmbeddedSubId = null,
+                isCastRemoteMode = if (wasCasting) false else cur.isCastRemoteMode,
+                screen = nextScreen,
+                infoMessage = if (wasCasting) reason else cur.infoMessage
+            )
+        }
+    }
+
+    private fun adoptTvPlayback(
+        tvPlayback: PlaybackStatePayload,
+        openPlayer: Boolean = true,
+        infoMsg: String? = null
+    ) {
+        playerEngine.stop()
+        val now = android.os.SystemClock.elapsedRealtime()
+        lastTvStateReceivedAtMs = now
+        lastStaleReconcileAtMs = now
+        val pickedTitle = if (tvPlayback.titleId.isNotBlank()) {
+            _uiState.value.selectedTitle?.takeIf { it.id == tvPlayback.titleId }
+                ?: MediaTitleDetail(
+                    id = tvPlayback.titleId,
+                    imdbId = tvPlayback.titleId,
+                    type = tvPlayback.type,
+                    title = tvPlayback.title.ifBlank { "Na TV Samsung" }
+                )
+        } else {
+            _uiState.value.selectedTitle
+        }
+        val pickedEp = if (tvPlayback.season != null && tvPlayback.episode != null) {
+            val s = tvPlayback.season
+            val e = tvPlayback.episode
+            pickedTitle?.episodes?.firstOrNull { it.season == s && it.episode == e }
+                ?: MediaEpisode(
+                    id = "${tvPlayback.titleId}:$s:$e",
+                    season = s,
+                    episode = e,
+                    title = "Episódio $e"
+                )
+        } else {
+            null
+        }
+        val syncMsg = infoMsg ?: "Sincronizado com a TV: ${tvPlayback.title.ifBlank { "Samsung" }}"
+        _uiState.update { cur ->
+            cur.copy(
+                isLoading = false,
+                isCastRemoteMode = true,
+                tvOnline = true,
+                selectedTitle = pickedTitle,
+                selectedEpisode = pickedEp,
+                remotePlaybackState = tvPlayback,
+                castStreamUrl = tvPlayback.streamUrl,
+                subtitleOffsetMs = tvPlayback.subtitleOffsetMs,
+                castStatusMessage = null,
+                isMiniPlayer = false,
+                isFullscreenLandscape = false,
+                previousScreen = if (cur.screen != MediaScreen.PLAYER) cur.screen else cur.previousScreen,
+                screen = if (openPlayer) MediaScreen.PLAYER else cur.screen,
+                infoMessage = syncMsg
+            )
+        }
+        syncCastTitleMetadata(tvPlayback)
+        tvPlayback.streamUrl?.let(::probeCastStream)
+    }
+
+    fun onAppForegrounded() {
+        if (!wsClient.connected.value) {
+            wsClient.connect()
+        }
+        reconcileTvState(silentIfIdle = true)
+    }
+
+    private fun reconcileTvState(silentIfIdle: Boolean = true) {
+        reconcileTvJob?.cancel()
+        reconcileTvJob = viewModelScope.launch {
+            val devicesRes = runCatching { api.getDevices() }
+            if (devicesRes.isFailure) {
+                if (!silentIfIdle && _uiState.value.isCastRemoteMode) {
+                    handleTvDisconnected("TV Samsung dessincronizada ou desconectada")
                 }
-                _uiState.update { it.copy(tvOnline = online) }
+                return@launch
+            }
+            val now = android.os.SystemClock.elapsedRealtime()
+            val inHandoffGrace = lastCastHandoffAtMs > 0L && (now - lastCastHandoffAtMs) < 10_000L
+            val tv = devicesRes.getOrDefault(emptyList()).firstOrNull(::isTvDeviceInfo)
+            val tvPlayback = tv?.playback?.takeIf(::hasActiveTvPlayback)
+
+            if (tv != null) {
+                lastTvStateReceivedAtMs = now
+                var shouldSyncMeta = false
+                _uiState.update { cur ->
+                    if (tvPlayback != null) {
+                        if (shouldSyncCastPlaybackMetadata(cur, tvPlayback)) {
+                            shouldSyncMeta = true
+                        }
+                        cur.copy(
+                            tvOnline = true,
+                            remotePlaybackState = tvPlayback,
+                            castStreamUrl = if (cur.isCastRemoteMode) tvPlayback.streamUrl else cur.castStreamUrl,
+                            subtitleOffsetMs = if (cur.isCastRemoteMode) tvPlayback.subtitleOffsetMs else cur.subtitleOffsetMs,
+                            castStatusMessage = if (cur.isCastRemoteMode) null else cur.castStatusMessage
+                        )
+                    } else if (cur.isCastRemoteMode && cur.castStreamUrl != null && !inHandoffGrace) {
+                        cur.copy(
+                            tvOnline = true,
+                            remotePlaybackState = null,
+                            castStreamUrl = null,
+                            castStatusMessage = null,
+                            castAudioTracks = emptyList(),
+                            castEmbeddedSubTracks = emptyList(),
+                            castSelectedAudioTrackId = null,
+                            castActiveEmbeddedSubId = null,
+                            infoMessage = "Reprodução encerrada na TV"
+                        )
+                    } else {
+                        cur.copy(
+                            tvOnline = true,
+                            castStatusMessage = if (cur.isCastRemoteMode && !inHandoffGrace && cur.castStatusMessage == "Verificando conexão com a TV...") null else cur.castStatusMessage
+                        )
+                    }
+                }
+                if (shouldSyncMeta && tvPlayback != null) {
+                    syncCastTitleMetadata(tvPlayback)
+                }
+            } else {
+                if (_uiState.value.isCastRemoteMode && !inHandoffGrace) {
+                    handleTvDisconnected("TV Samsung desconectada")
+                } else {
+                    _uiState.update { it.copy(tvOnline = false, remotePlaybackState = null) }
+                }
             }
         }
     }
@@ -511,8 +704,13 @@ class MediaViewModel(
     private fun observeWs() {
         viewModelScope.launch {
             wsClient.connected.collect { connected ->
-                _uiState.update { it.copy(wsConnected = connected) }
-                if (connected) refreshTvPresence()
+                _uiState.update { cur ->
+                    cur.copy(
+                        wsConnected = connected,
+                        castStatusMessage = if (!connected && cur.isCastRemoteMode) "Reconectando à TV..." else cur.castStatusMessage
+                    )
+                }
+                if (connected) reconcileTvState(silentIfIdle = true)
             }
         }
         viewModelScope.launch {
@@ -520,12 +718,22 @@ class MediaViewModel(
                 when (event) {
                     is MediaWsEvent.DevicePresence -> {
                         if (event.role.equals("tv", ignoreCase = true) || event.deviceId.contains("tv", ignoreCase = true)) {
-                            _uiState.update { it.copy(tvOnline = event.joined) }
+                            val now = android.os.SystemClock.elapsedRealtime()
+                            if (event.joined) {
+                                lastTvStateReceivedAtMs = now
+                                _uiState.update { it.copy(tvOnline = true) }
+                            } else {
+                                val inHandoffGrace = lastCastHandoffAtMs > 0L && (now - lastCastHandoffAtMs) < 6_000L
+                                if (!inHandoffGrace) {
+                                    handleTvDisconnected("TV Samsung desconectada")
+                                }
+                            }
                         }
                     }
                     is MediaWsEvent.PlaybackState -> {
                         if (event.fromDeviceId == wsClient.deviceId) return@collect
                         val incoming = event.state
+                        lastTvStateReceivedAtMs = android.os.SystemClock.elapsedRealtime()
                         if (incoming.streamUrl.isNullOrBlank()) {
                             if (android.os.SystemClock.elapsedRealtime() - lastCastHandoffAtMs < 4_000L) {
                                 return@collect
@@ -910,7 +1118,7 @@ class MediaViewModel(
                         ?: hRes.exceptionOrNull()?.message
                 )
             }
-            refreshTvPresence()
+            reconcileTvState(silentIfIdle = true)
         }
     }
 
@@ -1729,26 +1937,129 @@ class MediaViewModel(
     }
 
     fun activateCastMode() {
-        val current = _uiState.value
-        val activeLocalUrl = current.playerState.activeUrl?.takeIf { it.isNotBlank() }
-        if (activeLocalUrl != null) {
-            val tvTarget = current.tvDisplayResolutionTier
-            val localTier = parseStreamResolutionTier(null, current.activeStreamFilename.orEmpty(), activeLocalUrl)
-            val title = current.selectedTitle
-            val episode = current.selectedEpisode
-            val startPos = current.playerState.positionMs
-            val knownDur = current.playerState.durationMs
-            val activeSub = if (current.userSelectedSub && current.playerState.activeEmbeddedSubId == null) {
-                current.activeSubtitle
-            } else {
-                null
+        viewModelScope.launch {
+            // TV-first: always check what the TV is already playing before handing off from phone.
+            val devices = runCatching { api.getDevices() }.getOrDefault(emptyList())
+            val tv = devices.firstOrNull(::isTvDeviceInfo)
+            val tvPlayback = tv?.playback?.takeIf(::hasActiveTvPlayback)
+            if (tvPlayback != null) {
+                adoptTvPlayback(tvPlayback, openPlayer = true)
+                return@launch
             }
-            val offsetMs = if (activeSub != null) current.subtitleOffsetMs else 0L
-            val localFilename = current.activeStreamFilename
-            val localAudioTracks = current.playerState.audioTracks
 
-            val canTryUpgrade = title != null && (localTier in 0 until tvTarget)
-            if (!canTryUpgrade) {
+            val current = _uiState.value
+            val activeLocalUrl = current.playerState.activeUrl?.takeIf { it.isNotBlank() }
+            if (activeLocalUrl != null) {
+                handoffLocalPlaybackToTv(current, activeLocalUrl)
+                return@launch
+            }
+
+            _uiState.update { cur ->
+                cur.copy(
+                    isCastRemoteMode = true,
+                    tvOnline = tv != null,
+                    infoMessage = if (tv != null) {
+                        "Modo TV ativo — escolha um filme ou série para enviar à TV"
+                    } else {
+                        "Modo TV ativado — ao escolher um título, o app da TV abrirá automaticamente"
+                    }
+                )
+            }
+        }
+    }
+
+    private fun handoffLocalPlaybackToTv(current: MediaUiState, activeLocalUrl: String) {
+        val tvTarget = current.tvDisplayResolutionTier
+        val localTier = parseStreamResolutionTier(null, current.activeStreamFilename.orEmpty(), activeLocalUrl)
+        val title = current.selectedTitle
+        val episode = current.selectedEpisode
+        val startPos = current.playerState.positionMs
+        val knownDur = current.playerState.durationMs
+        val activeSub = if (current.userSelectedSub && current.playerState.activeEmbeddedSubId == null) {
+            current.activeSubtitle
+        } else {
+            null
+        }
+        val offsetMs = if (activeSub != null) current.subtitleOffsetMs else 0L
+        val localFilename = current.activeStreamFilename
+        val localAudioTracks = current.playerState.audioTracks
+
+        val canTryUpgrade = title != null && (localTier in 0 until tvTarget)
+        if (!canTryUpgrade) {
+            castResolvedToTv(
+                directUrl = activeLocalUrl,
+                title = title,
+                episode = episode,
+                startPositionMs = startPos,
+                knownDurationMs = knownDur,
+                subtitle = activeSub,
+                offsetMs = offsetMs,
+                filename = localFilename,
+                initialAudioTracks = localAudioTracks,
+                infoMsg = "Transmitindo na TV Samsung (${tvTarget}p)"
+            )
+            return
+        }
+
+        playerEngine.stop()
+        _uiState.update {
+            it.copy(
+                isLoading = true,
+                isCastRemoteMode = true,
+                infoMessage = "Buscando versão ${if (tvTarget >= 2160) "4K" else "${tvTarget}p"} para a TV..."
+            )
+        }
+        viewModelScope.launch {
+            val upgraded = runCatching {
+                val fetched = api.getStreams(
+                    titleId = title!!.id,
+                    season = episode?.season,
+                    episode = episode?.episode,
+                    mediaType = title.type
+                )
+                val ranked = rankStreamsForDevice(fetched, forCast = true)
+                _uiState.update { it.copy(streams = ranked) }
+                val best = ranked.firstOrNull()
+                if (best != null) {
+                    val bestTier = parseStreamResolutionTier(best)
+                    val bestIsBetter = bestTier > localTier ||
+                        (bestTier == localTier && isTvUnfriendlyStreamText(null, localFilename.orEmpty(), activeLocalUrl) && !isTvUnfriendlyStream(best))
+                    if (bestIsBetter) {
+                        val resolved = api.resolveStream(
+                            MediaResolveRequest(
+                                streamId = best.id.takeIf { it.isNotBlank() },
+                                infoHash = best.infoHash,
+                                fileIdx = best.fileIdx,
+                                url = best.url,
+                                title = title.title,
+                                imdbId = title.id,
+                                mediaType = title.type,
+                                season = episode?.season,
+                                episode = episode?.episode,
+                                positionSeconds = (startPos / 1000.0).takeIf { it > 0.0 }
+                            )
+                        )
+                        val direct = api.resolveDirectStreamUrl(resolved.url)
+                        Triple(direct, resolved.filename ?: best.title, bestTier)
+                    } else null
+                } else null
+            }.getOrNull()
+
+            if (upgraded != null) {
+                val (url, fname, tier) = upgraded
+                val label = if (tier >= 2160) "4K" else "${tier}p"
+                castResolvedToTv(
+                    directUrl = url,
+                    title = title,
+                    episode = episode,
+                    startPositionMs = startPos,
+                    knownDurationMs = knownDur,
+                    subtitle = activeSub,
+                    offsetMs = offsetMs,
+                    filename = fname,
+                    infoMsg = "Transmitindo na TV Samsung ($label)"
+                )
+            } else {
                 castResolvedToTv(
                     directUrl = activeLocalUrl,
                     title = title,
@@ -1759,122 +2070,8 @@ class MediaViewModel(
                     offsetMs = offsetMs,
                     filename = localFilename,
                     initialAudioTracks = localAudioTracks,
-                    infoMsg = "Transmitindo na TV Samsung (${tvTarget}p)"
+                    infoMsg = "Transmitindo na TV Samsung"
                 )
-                return
-            }
-
-            playerEngine.stop()
-            _uiState.update {
-                it.copy(
-                    isLoading = true,
-                    isCastRemoteMode = true,
-                    infoMessage = "Buscando versão ${if (tvTarget >= 2160) "4K" else "${tvTarget}p"} para a TV..."
-                )
-            }
-            viewModelScope.launch {
-                val upgraded = runCatching {
-                    val fetched = api.getStreams(
-                        titleId = title!!.id,
-                        season = episode?.season,
-                        episode = episode?.episode,
-                        mediaType = title.type
-                    )
-                    val ranked = rankStreamsForDevice(fetched, forCast = true)
-                    _uiState.update { it.copy(streams = ranked) }
-                    val best = ranked.firstOrNull()
-                    if (best != null) {
-                        val bestTier = parseStreamResolutionTier(best)
-                        val bestIsBetter = bestTier > localTier ||
-                            (bestTier == localTier && isTvUnfriendlyStreamText(null, localFilename.orEmpty(), activeLocalUrl) && !isTvUnfriendlyStream(best))
-                        if (bestIsBetter) {
-                            val resolved = api.resolveStream(
-                                MediaResolveRequest(
-                                    streamId = best.id.takeIf { it.isNotBlank() },
-                                    infoHash = best.infoHash,
-                                    fileIdx = best.fileIdx,
-                                    url = best.url,
-                                    title = title.title,
-                                    imdbId = title.id,
-                                    mediaType = title.type,
-                                    season = episode?.season,
-                                    episode = episode?.episode,
-                                    positionSeconds = (startPos / 1000.0).takeIf { it > 0.0 }
-                                )
-                            )
-                            val direct = api.resolveDirectStreamUrl(resolved.url)
-                            Triple(direct, resolved.filename ?: best.title, bestTier)
-                        } else null
-                    } else null
-                }.getOrNull()
-
-                if (upgraded != null) {
-                    val (url, fname, tier) = upgraded
-                    val label = if (tier >= 2160) "4K" else "${tier}p"
-                    castResolvedToTv(
-                        directUrl = url,
-                        title = title,
-                        episode = episode,
-                        startPositionMs = startPos,
-                        knownDurationMs = knownDur,
-                        subtitle = activeSub,
-                        offsetMs = offsetMs,
-                        filename = fname,
-                        infoMsg = "Transmitindo na TV Samsung ($label)"
-                    )
-                } else {
-                    castResolvedToTv(
-                        directUrl = activeLocalUrl,
-                        title = title,
-                        episode = episode,
-                        startPositionMs = startPos,
-                        knownDurationMs = knownDur,
-                        subtitle = activeSub,
-                        offsetMs = offsetMs,
-                        filename = localFilename,
-                        initialAudioTracks = localAudioTracks,
-                        infoMsg = "Transmitindo na TV Samsung"
-                    )
-                }
-            }
-            return
-        }
-
-        _uiState.update { it.copy(isCastRemoteMode = true) }
-        viewModelScope.launch {
-            val devices = runCatching { api.getDevices() }.getOrDefault(emptyList())
-            val tv = devices.firstOrNull {
-                it.role.equals("tv", ignoreCase = true) || it.deviceId.contains("tv", ignoreCase = true)
-            }
-            val tvPlayback = tv?.playback?.takeIf { !it.streamUrl.isNullOrBlank() }
-            if (tvPlayback != null) {
-                _uiState.update { cur ->
-                    if (!cur.isCastRemoteMode) return@update cur
-                    cur.copy(
-                        tvOnline = true,
-                        remotePlaybackState = tvPlayback,
-                        castStreamUrl = tvPlayback.streamUrl,
-                        subtitleOffsetMs = tvPlayback.subtitleOffsetMs,
-                        isMiniPlayer = false,
-                        isFullscreenLandscape = false,
-                        previousScreen = if (cur.screen != MediaScreen.PLAYER) cur.screen else cur.previousScreen,
-                        screen = MediaScreen.PLAYER,
-                        infoMessage = "Conectado à TV Samsung"
-                    )
-                }
-                syncCastTitleMetadata(tvPlayback)
-                tvPlayback.streamUrl?.let(::probeCastStream)
-            } else {
-                _uiState.update { cur ->
-                    cur.copy(
-                        tvOnline = tv != null,
-                        infoMessage = if (tv != null) {
-                            "Modo TV ativo — escolha um filme ou série para enviar à TV"
-                        } else {
-                            "Modo TV ativado — abra o HomeCore TV na TV Samsung"
-                        }
-                    )
-                }
             }
         }
     }

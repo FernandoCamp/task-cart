@@ -123,6 +123,11 @@ class MediaActivity : ComponentActivity() {
         isInSystemPip = isInPictureInPictureMode
     }
 
+    override fun onResume() {
+        super.onResume()
+        mediaViewModel.onAppForegrounded()
+    }
+
     override fun onDestroy() {
         mediaNotifier?.release()
         mediaNotifier = null
