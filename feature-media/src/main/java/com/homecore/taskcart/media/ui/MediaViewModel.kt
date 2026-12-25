@@ -134,7 +134,16 @@ internal fun parseStreamResolutionTier(quality: String?, title: String, name: St
 
 internal fun isTvUnfriendlyStreamText(quality: String?, title: String, name: String?): Boolean {
     val raw = "${quality.orEmpty()} $title ${name.orEmpty()}".lowercase()
-    return Regex("\\b(av1|opus|dts|dtshd|dts-hd|truehd|bdremux)\\b").containsMatchIn(raw)
+    return Regex(
+        "(?<![a-z0-9])(av1(?![a-z0-9])|opus(?![a-z0-9])|bdremux(?![a-z0-9])|dts(?:[-._\\s]?(?:hd|ma|x|es|hra))?(?![a-z])|truehd(?![a-z]))"
+    ).containsMatchIn(raw)
+}
+
+internal fun isTorrentioPlaceholderUrl(url: String?): Boolean {
+    val lower = url?.trim()?.lowercase().orEmpty()
+    if (lower.isBlank()) return false
+    return lower.contains("torrentio.strem.fun/videos/") ||
+        Regex("/videos/(downloading|not_cached|unavail|error)[^/]*\\.mp4").containsMatchIn(lower)
 }
 
 internal fun rankStreamsForTarget(
@@ -557,7 +566,7 @@ class MediaViewModel(
                 return@launch
             }
             val now = android.os.SystemClock.elapsedRealtime()
-            val inHandoffGrace = lastCastHandoffAtMs > 0L && (now - lastCastHandoffAtMs) < 10_000L
+            val inHandoffGrace = lastCastHandoffAtMs > 0L && (now - lastCastHandoffAtMs) < 20_000L
             val tv = devicesRes.getOrDefault(emptyList()).firstOrNull(::isTvDeviceInfo)
             val tvPlayback = tv?.playback?.takeIf(::hasActiveTvPlayback)
 
@@ -688,6 +697,32 @@ class MediaViewModel(
         }
     }
 
+    private fun sendTvControlReliable(payload: ControlCommandPayload) {
+        val targetDeviceId = _uiState.value.config.tvDeviceId
+        val sentWs = wsClient.connected.value && wsClient.sendControlCommand(payload, targetDeviceId = targetDeviceId)
+        if (!sentWs) {
+            wsClient.connect()
+            viewModelScope.launch {
+                runCatching {
+                    api.sendControlCommand(payload, wsClient.deviceId, targetDeviceId)
+                }
+            }
+        }
+    }
+
+    private fun sendTvSubtitleSwitchReliable(payload: SubtitleSwitchPayload) {
+        val targetDeviceId = _uiState.value.config.tvDeviceId
+        val sentWs = wsClient.connected.value && wsClient.sendSubtitleSwitch(payload, targetDeviceId = targetDeviceId)
+        if (!sentWs) {
+            wsClient.connect()
+            viewModelScope.launch {
+                runCatching {
+                    api.sendSubtitleSwitch(payload, wsClient.deviceId, targetDeviceId)
+                }
+            }
+        }
+    }
+
     private fun castResolvedToTv(
         directUrl: String,
         title: MediaTitleDetail?,
@@ -705,27 +740,56 @@ class MediaViewModel(
         playerEngine.stop()
         clearCastSeekGuard()
         lastCastHandoffAtMs = android.os.SystemClock.elapsedRealtime()
-        wsClient.sendHandoffRequest(
-            HandoffRequestPayload(
-                target = "tv",
-                titleId = title?.id.orEmpty(),
-                imdbId = title?.id,
-                title = title?.title.orEmpty(),
-                type = title?.type ?: "movie",
-                mediaType = title?.type ?: "movie",
-                season = episode?.season,
-                episode = episode?.episode,
-                streamUrl = directUrl,
-                url = directUrl,
-                positionMs = clampedStart,
-                subtitleId = subtitle?.id,
-                subtitleUrl = subtitle?.url,
-                subtitleLang = subtitle?.lang,
-                subtitleOffsetMs = offsetMs,
-                subtitleManual = current.userSelectedSub
-            ),
-            targetDeviceId = current.config.tvDeviceId
+        val handoffPayload = HandoffRequestPayload(
+            target = "tv",
+            titleId = title?.id.orEmpty(),
+            imdbId = title?.id,
+            title = title?.title.orEmpty(),
+            type = title?.type ?: "movie",
+            mediaType = title?.type ?: "movie",
+            season = episode?.season,
+            episode = episode?.episode,
+            streamUrl = directUrl,
+            url = directUrl,
+            positionMs = clampedStart,
+            subtitleId = subtitle?.id,
+            subtitleUrl = subtitle?.url,
+            subtitleLang = subtitle?.lang,
+            subtitleOffsetMs = offsetMs,
+            subtitleManual = current.userSelectedSub
         )
+        val targetDeviceId = current.config.tvDeviceId
+        if (!wsClient.connected.value) {
+            wsClient.connect()
+        }
+        viewModelScope.launch {
+            runCatching {
+                api.sendHandoffRequest(handoffPayload, wsClient.deviceId, targetDeviceId)
+            }.onSuccess { ack ->
+                _uiState.update { cur ->
+                    if (!cur.isCastRemoteMode || cur.castStreamUrl != directUrl) return@update cur
+                    cur.copy(
+                        tvOnline = ack.tvConnected,
+                        castStatusMessage = if (ack.tvConnected) {
+                            "Enviando para a TV Samsung..."
+                        } else {
+                            "Abrindo HomeCore TV..."
+                        }
+                    )
+                }
+            }.onFailure { err ->
+                val sentViaWs = wsClient.sendHandoffRequest(handoffPayload, targetDeviceId = targetDeviceId)
+                if (!sentViaWs) {
+                    _uiState.update { cur ->
+                        if (!cur.isCastRemoteMode) return@update cur
+                        cur.copy(
+                            castStatusMessage = null,
+                            errorMessage = "Não foi possível enviar para a TV: ${err.message ?: "sem conexão"}"
+                        )
+                    }
+                }
+            }
+        }
         val optimistic = PlaybackStatePayload(
             titleId = title?.id.orEmpty(),
             title = title?.title.orEmpty(),
@@ -1805,7 +1869,8 @@ class MediaViewModel(
         titleOverride: MediaTitleDetail? = null,
         episodeOverride: MediaEpisode? = null,
         prefetchedSubs: List<MediaSubtitle>? = null,
-        rankedStreamsOverride: List<MediaStream>? = null
+        rankedStreamsOverride: List<MediaStream>? = null,
+        fallbackCandidates: List<MediaStream> = emptyList()
     ) {
         val title = titleOverride ?: _uiState.value.selectedTitle
         val episode = episodeOverride ?: _uiState.value.selectedEpisode
@@ -1827,6 +1892,28 @@ class MediaViewModel(
                     )
                 )
             }.onSuccess { resolved ->
+                val directUrl = api.resolveDirectStreamUrl(resolved.url)
+                if (isTorrentioPlaceholderUrl(directUrl)) {
+                    if (fallbackCandidates.isNotEmpty()) {
+                        playStream(
+                            stream = fallbackCandidates.first(),
+                            startPositionMs = startPositionMs,
+                            titleOverride = title,
+                            episodeOverride = episode,
+                            prefetchedSubs = resolved.subtitles.ifEmpty { prefetchedSubs.orEmpty() },
+                            rankedStreamsOverride = rankedStreamsOverride,
+                            fallbackCandidates = fallbackCandidates.drop(1)
+                        )
+                    } else {
+                        _uiState.update {
+                            it.copy(
+                                isLoading = false,
+                                errorMessage = "Fonte ainda baixando no Real-Debrid — tente outra fonte"
+                            )
+                        }
+                    }
+                    return@onSuccess
+                }
                 val switchingTitle = title != null && _uiState.value.selectedTitle?.id != title.id
                 if (switchingTitle) {
                     clearPreloadedNext()
@@ -1853,7 +1940,6 @@ class MediaViewModel(
                 val activeSub = autoLang?.let { grouped[it]?.firstOrNull() }
                 val offset = activeSub?.offsetMs ?: 0L
 
-                val directUrl = api.resolveDirectStreamUrl(resolved.url)
                 activeStreamInfoHash = stream.infoHash
                 activeStreamFileIdx = stream.fileIdx
                 resumingFromSavedUrl = false
@@ -1983,9 +2069,8 @@ class MediaViewModel(
                 val r = cur.remotePlaybackState ?: return@update cur
                 cur.copy(remotePlaybackState = r.copy(isPlaying = nextPlaying))
             }
-            wsClient.sendControlCommand(
-                ControlCommandPayload(command = if (isRemotePlaying) "pause" else "play"),
-                targetDeviceId = current.config.tvDeviceId
+            sendTvControlReliable(
+                ControlCommandPayload(command = if (isRemotePlaying) "pause" else "play")
             )
         } else {
             if (current.playerState.isPlaying) {
@@ -2017,9 +2102,8 @@ class MediaViewModel(
                     cur.copy(remotePlaybackState = r.copy(positionMs = nextPos))
                 }
             }
-            wsClient.sendControlCommand(
-                ControlCommandPayload(command = "seek_by", deltaMs = deltaMs),
-                targetDeviceId = current.config.tvDeviceId
+            sendTvControlReliable(
+                ControlCommandPayload(command = "seek_by", deltaMs = deltaMs)
             )
         } else {
             playerEngine.seekBy(deltaMs)
@@ -2031,9 +2115,8 @@ class MediaViewModel(
         val next = _uiState.value.subtitleOffsetMs + deltaMs
         _uiState.update { it.copy(subtitleOffsetMs = next) }
         if (_uiState.value.isCastRemoteMode) {
-            wsClient.sendControlCommand(
-                ControlCommandPayload(command = "subtitle_offset", subtitleOffsetMs = next),
-                targetDeviceId = _uiState.value.config.tvDeviceId
+            sendTvControlReliable(
+                ControlCommandPayload(command = "subtitle_offset", subtitleOffsetMs = next)
             )
         } else {
             playerEngine.setSubtitleDelayMs(next)
@@ -2050,15 +2133,14 @@ class MediaViewModel(
             )
         }
         if (_uiState.value.isCastRemoteMode) {
-            wsClient.sendSubtitleSwitch(
+            sendTvSubtitleSwitchReliable(
                 SubtitleSwitchPayload(
                     target = "tv",
                     subtitleId = subtitle.id,
                     url = subtitle.url,
                     lang = subtitle.lang,
                     offsetMs = subtitle.offsetMs
-                ),
-                targetDeviceId = _uiState.value.config.tvDeviceId
+                )
             )
         } else {
             val ctx = appContext
@@ -2078,6 +2160,9 @@ class MediaViewModel(
     }
 
     fun activateCastMode() {
+        if (!wsClient.connected.value) {
+            wsClient.connect()
+        }
         viewModelScope.launch {
             // TV-first: always check what the TV is already playing before handing off from phone.
             val devices = runCatching { api.getDevices() }.getOrDefault(emptyList())
@@ -2160,18 +2245,19 @@ class MediaViewModel(
                 )
                 val ranked = rankStreamsForDevice(fetched, forCast = true)
                 _uiState.update { it.copy(streams = ranked) }
-                val best = ranked.firstOrNull()
-                if (best != null) {
-                    val bestTier = parseStreamResolutionTier(best)
+                var found: Triple<String, String, Int>? = null
+                for (cand in ranked.take(4)) {
+                    val bestTier = parseStreamResolutionTier(cand)
                     val bestIsBetter = bestTier > localTier ||
-                        (bestTier == localTier && isTvUnfriendlyStreamText(null, localFilename.orEmpty(), activeLocalUrl) && !isTvUnfriendlyStream(best))
-                    if (bestIsBetter) {
-                        val resolved = api.resolveStream(
+                        (bestTier == localTier && isTvUnfriendlyStreamText(null, localFilename.orEmpty(), activeLocalUrl) && !isTvUnfriendlyStream(cand))
+                    if (!bestIsBetter) continue
+                    val resolved = runCatching {
+                        api.resolveStream(
                             MediaResolveRequest(
-                                streamId = best.id.takeIf { it.isNotBlank() },
-                                infoHash = best.infoHash,
-                                fileIdx = best.fileIdx,
-                                url = best.url,
+                                streamId = cand.id.takeIf { it.isNotBlank() },
+                                infoHash = cand.infoHash,
+                                fileIdx = cand.fileIdx,
+                                url = cand.url,
                                 title = title.title,
                                 imdbId = title.id,
                                 mediaType = title.type,
@@ -2180,10 +2266,13 @@ class MediaViewModel(
                                 positionSeconds = (startPos / 1000.0).takeIf { it > 0.0 }
                             )
                         )
-                        val direct = api.resolveDirectStreamUrl(resolved.url)
-                        Triple(direct, resolved.filename ?: best.title, bestTier)
-                    } else null
-                } else null
+                    }.getOrNull() ?: continue
+                    val direct = api.resolveDirectStreamUrl(resolved.url)
+                    if (isTorrentioPlaceholderUrl(direct)) continue
+                    found = Triple(direct, resolved.filename ?: cand.title, bestTier)
+                    break
+                }
+                found
             }.getOrNull()
 
             if (upgraded != null) {
@@ -2200,6 +2289,13 @@ class MediaViewModel(
                     filename = fname,
                     infoMsg = "Transmitindo na TV Samsung ($label)"
                 )
+            } else if (isTorrentioPlaceholderUrl(activeLocalUrl)) {
+                _uiState.update {
+                    it.copy(
+                        isLoading = false,
+                        errorMessage = "Fonte ainda baixando no Real-Debrid — tente outra fonte"
+                    )
+                }
             } else {
                 castResolvedToTv(
                     directUrl = activeLocalUrl,
@@ -2240,10 +2336,7 @@ class MediaViewModel(
         val offset = current.subtitleOffsetMs
         castProbeJob?.cancel()
         clearCastSeekGuard()
-        wsClient.sendControlCommand(
-            ControlCommandPayload(command = "stop"),
-            targetDeviceId = current.config.tvDeviceId
-        )
+        sendTvControlReliable(ControlCommandPayload(command = "stop"))
         _uiState.update {
             it.copy(
                 isCastRemoteMode = false,
@@ -2280,10 +2373,7 @@ class MediaViewModel(
         val current = _uiState.value
         castProbeJob?.cancel()
         clearCastSeekGuard()
-        wsClient.sendControlCommand(
-            ControlCommandPayload(command = "stop"),
-            targetDeviceId = current.config.tvDeviceId
-        )
+        sendTvControlReliable(ControlCommandPayload(command = "stop"))
         val safeScreen = if (current.screen == MediaScreen.PLAYER) {
             when {
                 hasEpisodeList(current) -> MediaScreen.DETAIL
@@ -2386,6 +2476,7 @@ class MediaViewModel(
             pre != null &&
             targetKey != null &&
             pre.key == targetKey &&
+            !isTorrentioPlaceholderUrl(pre.directUrl) &&
             (android.os.SystemClock.elapsedRealtime() - pre.preloadedAtMs) < 20 * 60_000L
         ) {
             preloadedNext = null
@@ -2521,7 +2612,8 @@ class MediaViewModel(
                             titleOverride = title,
                             episodeOverride = targetEpisode,
                             prefetchedSubs = subs,
-                            rankedStreamsOverride = ranked
+                            rankedStreamsOverride = ranked,
+                            fallbackCandidates = ranked.drop(1).take(3)
                         )
                     } else {
                         _uiState.update {
@@ -2918,9 +3010,8 @@ class MediaViewModel(
                     cur.copy(remotePlaybackState = r.copy(positionMs = nextPos))
                 }
             }
-            wsClient.sendControlCommand(
-                ControlCommandPayload(command = "seek", positionMs = positionMs),
-                targetDeviceId = current.config.tvDeviceId
+            sendTvControlReliable(
+                ControlCommandPayload(command = "seek", positionMs = positionMs)
             )
         } else {
             playerEngine.seekTo(positionMs)
@@ -2944,15 +3035,14 @@ class MediaViewModel(
                     infoMessage = "Áudio alterado na TV"
                 )
             }
-            wsClient.sendControlCommand(
+            sendTvControlReliable(
                 ControlCommandPayload(
                     command = "set_audio",
                     track = trackId,
                     index = trackId,
                     value = trackId,
                     lang = chosen?.lang
-                ),
-                targetDeviceId = current.config.tvDeviceId
+                )
             )
         } else {
             playerEngine.setAudioTrack(trackId)
@@ -3133,14 +3223,13 @@ class MediaViewModel(
                     infoMessage = "Legenda embutida ativada na TV"
                 )
             }
-            wsClient.sendControlCommand(
+            sendTvControlReliable(
                 ControlCommandPayload(
                     command = "set_subtitle",
                     track = trackId,
                     index = trackId,
                     value = trackId
-                ),
-                targetDeviceId = current.config.tvDeviceId
+                )
             )
             return
         }
@@ -3187,14 +3276,13 @@ class MediaViewModel(
             )
         }
         if (current.isCastRemoteMode) {
-            wsClient.sendControlCommand(
+            sendTvControlReliable(
                 ControlCommandPayload(
                     command = "set_subtitle",
                     track = -1,
                     index = -1,
                     value = -1
-                ),
-                targetDeviceId = current.config.tvDeviceId
+                )
             )
         } else {
             playerEngine.setSubtitleUrl(null)

@@ -133,12 +133,33 @@ class MediaWsClient(
     private var reconnectJob: Job? = null
     private var reconnectAttempt = 0
 
+    @Volatile
+    private var waitingForBackoff = false
+
     internal fun isCurrentSocketGeneration(callbackGen: Long): Boolean =
         connectionGeneration.get() == callbackGen
 
+    internal fun isWaitingForBackoff(): Boolean = waitingForBackoff
+
+    internal fun markWaitingForBackoffForTest(active: Boolean, attempt: Int = 5) {
+        waitingForBackoff = active
+        reconnectAttempt = attempt
+        shouldReconnect = true
+        reconnectJob?.cancel()
+        reconnectJob = scope.launch {
+            delay(60_000L)
+        }
+    }
+
+    internal fun currentReconnectAttempt(): Int = reconnectAttempt
+
     fun connect(force: Boolean = false) {
         shouldReconnect = true
-        if (!force && (webSocket != null || reconnectJob?.isActive == true)) return
+        if (!force && (webSocket != null || (reconnectJob?.isActive == true && !waitingForBackoff))) return
+        if (force || waitingForBackoff) {
+            reconnectAttempt = 0
+        }
+        waitingForBackoff = false
         reconnectJob?.cancel()
         reconnectJob = scope.launch {
             openSocket()
@@ -147,6 +168,8 @@ class MediaWsClient(
 
     fun disconnect() {
         shouldReconnect = false
+        waitingForBackoff = false
+        reconnectAttempt = 0
         connectionGeneration.incrementAndGet()
         reconnectJob?.cancel()
         reconnectJob = null
@@ -412,8 +435,13 @@ class MediaWsClient(
         val delayMs = (1000L * (1L shl reconnectAttempt.coerceAtMost(5))).coerceAtMost(30_000L)
         reconnectAttempt++
         reconnectJob?.cancel()
+        waitingForBackoff = true
         reconnectJob = scope.launch {
-            delay(delayMs)
+            try {
+                delay(delayMs)
+            } finally {
+                waitingForBackoff = false
+            }
             if (shouldReconnect) {
                 openSocket()
             }

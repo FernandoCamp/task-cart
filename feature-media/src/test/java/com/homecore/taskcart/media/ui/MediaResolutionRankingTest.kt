@@ -3,6 +3,7 @@ package com.homecore.taskcart.media.ui
 import com.homecore.taskcart.media.data.MediaStream
 import com.homecore.taskcart.media.data.MediaSubtitle
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -54,5 +55,30 @@ class MediaResolutionRankingTest {
         val videoName = "[GbR] Shingeki no Kyojin - The Final Season Part 3 - 02 [2160p H.265].mkv"
 
         assertTrue(scoreSubtitleCompat(releaseNamed, videoName) > scoreSubtitleCompat(generic, videoName))
+    }
+
+    @Test
+    fun isTvUnfriendlyStreamTextDetectsDts51AndAvoidsFalsePositives() {
+        assertTrue(isTvUnfriendlyStreamText("2160p · HEVC", "Breaking Bad S05E01 2160p H265 DTS5.1_Marjenbo", null))
+        assertTrue(isTvUnfriendlyStreamText("1080p", "The.Godfather.1080p.BluRay.DTS-HD.MA.TrueHD.5.1.mkv", null))
+        assertTrue(isTvUnfriendlyStreamText("2160p", "Movie 2160p AV1", null))
+        assertTrue(isTvUnfriendlyStreamText("1080p", "Show 1080p Opus", null))
+        assertFalse(isTvUnfriendlyStreamText("2160p · HEVC", "Breaking Bad S05 (2160p WEBRip x265 HEVC 10bit AAC 5.1)", null))
+        assertFalse(isTvUnfriendlyStreamText("1080p", "Credits Scene 1080p AAC 5.1", null))
+
+        val streams = listOf(
+            MediaStream(id = "dts", title = "Breaking Bad S05E01 2160p H265 DTS5.1_Marjenbo", quality = "2160p · HEVC", cached = true, seeders = 62),
+            MediaStream(id = "aac", title = "Breaking Bad S05E01 2160p WEBRip x265 HEVC 10bit AAC 5.1", quality = "2160p · HEVC", cached = true, seeders = 19)
+        )
+        val ranked = rankStreamsForTarget(streams, targetTier = 2160, preferTvCompatibleCodecs = true)
+        assertEquals(listOf("aac", "dts"), ranked.map { it.id })
+    }
+
+    @Test
+    fun isTorrentioPlaceholderUrlDetectsDownloadingVideoOnly() {
+        assertTrue(isTorrentioPlaceholderUrl("https://torrentio.strem.fun/videos/downloading_v3.mp4"))
+        assertTrue(isTorrentioPlaceholderUrl("https://example.com/videos/not_cached.mp4"))
+        assertFalse(isTorrentioPlaceholderUrl("https://43-4.download.real-debrid.com/d/3VADLXM4CFNZY/Breaking.Bad.S05E01.mkv"))
+        assertFalse(isTorrentioPlaceholderUrl(null))
     }
 }

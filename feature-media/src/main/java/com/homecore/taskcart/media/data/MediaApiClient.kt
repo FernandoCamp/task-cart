@@ -172,6 +172,22 @@ private data class BackendProbeResponse(
     @SerialName("default_subtitle") val defaultSubtitle: ResolvedSubtitleBinding? = null
 )
 
+@Serializable
+private data class BackendDispatchEnvelope<T>(
+    val type: String,
+    @SerialName("device_id") val deviceId: String,
+    @SerialName("target_device_id") val targetDeviceId: String? = null,
+    val role: String = "mobile",
+    val payload: T
+)
+
+@Serializable
+private data class BackendHandoffAck(
+    val ok: Boolean = true,
+    @SerialName("tv_connected") val tvConnected: Boolean = false,
+    val dispatched: String = ""
+)
+
 class MediaApiClient(
     private val authProvider: MediaAuthProvider,
     val httpClient: OkHttpClient = OkHttpClient.Builder()
@@ -539,6 +555,66 @@ class MediaApiClient(
     suspend fun triggerSubtitleSync(request: MediaSubtitleSyncRequest) = withContext(Dispatchers.IO) {
         val payload = json.encodeToString(request)
         execute(path = "/api/media/subtitles/sync", method = "POST", bodyJson = payload)
+    }
+
+    suspend fun sendHandoffRequest(
+        payload: HandoffRequestPayload,
+        deviceId: String,
+        targetDeviceId: String? = null
+    ): MediaHandoffAck = withContext(Dispatchers.IO) {
+        val body = execute(
+            path = "/api/media/handoff",
+            method = "POST",
+            bodyJson = json.encodeToString(
+                BackendDispatchEnvelope(
+                    type = "handoff.request",
+                    deviceId = deviceId,
+                    targetDeviceId = targetDeviceId,
+                    payload = payload
+                )
+            )
+        )
+        val parsed = runCatching { json.decodeFromString<BackendHandoffAck>(body) }
+            .getOrDefault(BackendHandoffAck())
+        MediaHandoffAck(ok = parsed.ok, tvConnected = parsed.tvConnected, dispatched = parsed.dispatched)
+    }
+
+    suspend fun sendControlCommand(
+        payload: ControlCommandPayload,
+        deviceId: String,
+        targetDeviceId: String? = null
+    ) = withContext(Dispatchers.IO) {
+        execute(
+            path = "/api/media/control",
+            method = "POST",
+            bodyJson = json.encodeToString(
+                BackendDispatchEnvelope(
+                    type = "control.cmd",
+                    deviceId = deviceId,
+                    targetDeviceId = targetDeviceId,
+                    payload = payload
+                )
+            )
+        )
+    }
+
+    suspend fun sendSubtitleSwitch(
+        payload: SubtitleSwitchPayload,
+        deviceId: String,
+        targetDeviceId: String? = null
+    ) = withContext(Dispatchers.IO) {
+        execute(
+            path = "/api/media/subtitles/switch",
+            method = "POST",
+            bodyJson = json.encodeToString(
+                BackendDispatchEnvelope(
+                    type = "subtitle.switch",
+                    deviceId = deviceId,
+                    targetDeviceId = targetDeviceId,
+                    payload = payload
+                )
+            )
+        )
     }
 
     suspend fun getDevices(): List<MediaDeviceInfo> = withContext(Dispatchers.IO) {

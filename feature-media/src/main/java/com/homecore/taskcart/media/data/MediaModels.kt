@@ -294,6 +294,12 @@ data class SubtitleSwitchPayload(
     @SerialName("offset_ms") val offsetMs: Long = 0L
 )
 
+data class MediaHandoffAck(
+    val ok: Boolean = true,
+    val tvConnected: Boolean = false,
+    val dispatched: String = ""
+)
+
 data class MediaDeviceInfo(
     val deviceId: String,
     val role: String,

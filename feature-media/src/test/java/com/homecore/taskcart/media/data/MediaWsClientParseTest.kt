@@ -203,4 +203,25 @@ class MediaWsClientParseTest {
         assertFalse(ws.isCurrentSocketGeneration(1L))
         assertTrue(ws.isCurrentSocketGeneration(2L))
     }
+
+    @Test
+    fun connectCancelsPendingBackoffAndResetsAttempt() {
+        val ws = MediaWsClient(
+            authProvider = object : MediaAuthProvider {
+                override suspend fun getCredentials() = MediaAuthCredentials(
+                    serverUrl = "not-a-valid-url",
+                    token = "test-token"
+                )
+            },
+            deviceId = "mobile-backoff-test"
+        )
+        ws.markWaitingForBackoffForTest(active = true, attempt = 5)
+        assertTrue(ws.isWaitingForBackoff())
+        assertEquals(5, ws.currentReconnectAttempt())
+
+        ws.connect(force = false)
+        assertFalse(ws.isWaitingForBackoff())
+        assertEquals(0, ws.currentReconnectAttempt())
+        ws.disconnect()
+    }
 }
