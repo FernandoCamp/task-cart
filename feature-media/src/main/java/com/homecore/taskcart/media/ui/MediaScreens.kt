@@ -575,10 +575,14 @@ fun MediaRootApp(
                     val stageH by animateDpAsState(targetStageH, stageAnimSpec, label = "stage_h")
                     val stageCorner by animateDpAsState(targetStageCorner, stageAnimSpec, label = "stage_corner")
 
+                    val safeStageW = stageW.coerceAtLeast(1.dp)
+                    val safeStageH = stageH.coerceAtLeast(1.dp)
+                    val safeStageCorner = stageCorner.coerceAtLeast(0.dp)
+
                     val stageShape = if (isFullscreenWatch || isWatchOpen) {
-                        RoundedCornerShape(stageCorner)
+                        RoundedCornerShape(safeStageCorner)
                     } else {
-                        RoundedCornerShape(topStart = stageCorner, bottomStart = stageCorner)
+                        RoundedCornerShape(topStart = safeStageCorner, bottomStart = safeStageCorner)
                     }
 
                     val stageModifier = Modifier
@@ -587,8 +591,8 @@ fun MediaRootApp(
                             val extraY = if (showMiniPlayerBar) displayMiniDragY.roundToInt() else 0
                             IntOffset(stageX.roundToPx() + extraX, stageY.roundToPx() + extraY)
                         }
-                        .width(stageW)
-                        .height(stageH)
+                        .width(safeStageW)
+                        .height(safeStageH)
                         .graphicsLayer {
                             if (showMiniPlayerBar) {
                                 alpha = miniAlpha

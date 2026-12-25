@@ -12,11 +12,13 @@ import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -78,6 +80,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
@@ -200,10 +203,18 @@ private fun MediaBottomNavItem(
         label = "media_bnav_label_color"
     )
 
+    val interactionSource = remember { MutableInteractionSource() }
+
     Column(
         modifier = modifier
             .clip(RoundedCornerShape(12.dp))
-            .bounceClickable(pressedScale = 0.92f, role = Role.Tab, onClick = onClick)
+            .clickable(
+                interactionSource = interactionSource,
+                indication = LocalIndication.current,
+                role = Role.Tab,
+                onClick = onClick
+            )
+            .pressScale(interactionSource, pressedScale = 0.92f)
             .semantics { selected = isSelected }
             .padding(vertical = 3.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
@@ -217,7 +228,7 @@ private fun MediaBottomNavItem(
         ) {
             Box(
                 modifier = Modifier
-                    .width(pillWidth)
+                    .width(pillWidth.coerceAtLeast(0.dp))
                     .height(28.dp)
                     .clip(CircleShape)
                     .background(pillColor)
@@ -274,13 +285,14 @@ fun MediaCategoryChipRow(
                 animationSpec = tween(MediaTokens.ANIM_MS),
                 label = "chip_text"
             )
+            val interactionSource = remember { MutableInteractionSource() }
             Surface(
+                onClick = { onSelect(id) },
+                interactionSource = interactionSource,
                 color = bg,
                 shape = CircleShape,
                 border = BorderStroke(1.dp, borderColor),
-                modifier = Modifier
-                    .clip(CircleShape)
-                    .bounceClickable(pressedScale = 0.94f) { onSelect(id) }
+                modifier = Modifier.pressScale(interactionSource, pressedScale = 0.94f)
             ) {
                 Text(
                     text = label,
@@ -362,12 +374,14 @@ fun HeroSpotlightCard(
     progressFraction: Float?,
     overview: String?,
     onPlayClick: () -> Unit,
-    onDetailClick: () -> Unit
+    onDetailClick: () -> Unit,
+    backdropParallaxPx: () -> Float = { 0f }
 ) {
     Box(
         modifier = Modifier
             .fillMaxWidth()
             .height(440.dp)
+            .clipToBounds()
             .background(MediaTokens.BgCanvas)
     ) {
         AsyncImage(
@@ -376,6 +390,7 @@ fun HeroSpotlightCard(
             contentScale = ContentScale.Crop,
             modifier = Modifier
                 .fillMaxSize()
+                .graphicsLayer { translationY = backdropParallaxPx() }
                 .then(if (!hasLandscapeBackdrop) Modifier.blur(26.dp) else Modifier)
         )
         Box(
@@ -519,14 +534,21 @@ fun ContinueWatchingCard(
         label = "cw_progress"
     )
     val remaining = formatRemainingLabel(entry.positionMs, entry.durationMs)
+    val interactionSource = remember { MutableInteractionSource() }
 
     Column(
         modifier = Modifier
             .width(236.dp)
             .clip(RoundedCornerShape(14.dp))
+            .clickable(
+                interactionSource = interactionSource,
+                indication = LocalIndication.current,
+                onClick = onPlayClick
+            )
+            .pressScale(interactionSource, pressedScale = 0.97f)
+            .clip(RoundedCornerShape(14.dp))
             .background(MediaTokens.SurfaceLow)
             .border(1.dp, MediaTokens.BorderSubtle, RoundedCornerShape(14.dp))
-            .bounceClickable(pressedScale = 0.97f, onClick = onPlayClick)
     ) {
         Box(
             modifier = Modifier
@@ -648,10 +670,16 @@ fun PosterCard(
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val interactionSource = remember { MutableInteractionSource() }
     Column(
         modifier = modifier
             .clip(RoundedCornerShape(12.dp))
-            .bounceClickable(pressedScale = 0.96f, onClick = onClick)
+            .clickable(
+                interactionSource = interactionSource,
+                indication = LocalIndication.current,
+                onClick = onClick
+            )
+            .pressScale(interactionSource, pressedScale = 0.96f)
     ) {
         Box(
             modifier = Modifier
@@ -749,13 +777,20 @@ fun EpisodeCard(
         animationSpec = tween(180),
         label = "ep_border"
     )
+    val interactionSource = remember { MutableInteractionSource() }
     Row(
         modifier = modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(14.dp))
+            .clickable(
+                interactionSource = interactionSource,
+                indication = LocalIndication.current,
+                onClick = onClick
+            )
+            .pressScale(interactionSource, pressedScale = 0.97f)
+            .clip(RoundedCornerShape(14.dp))
             .background(bgColor)
             .border(1.dp, borderColor, RoundedCornerShape(14.dp))
-            .bounceClickable(pressedScale = 0.97f, onClick = onClick)
             .padding(10.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp)

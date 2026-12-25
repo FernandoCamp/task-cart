@@ -161,6 +161,7 @@ class MediaActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        isInSystemPip = isInPictureInPictureMode
         mediaViewModel.onAppForegrounded()
         syncPipParams(mediaViewModel.uiState.value)
     }

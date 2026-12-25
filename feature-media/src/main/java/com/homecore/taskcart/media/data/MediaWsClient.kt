@@ -3,6 +3,7 @@ package com.homecore.taskcart.media.data
 import com.homecore.taskcart.media.MediaAuthProvider
 import java.util.UUID
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -128,11 +129,16 @@ class MediaWsClient(
     @Volatile
     private var shouldReconnect = false
 
+    private val connectionGeneration = AtomicLong(0L)
     private var reconnectJob: Job? = null
     private var reconnectAttempt = 0
 
-    fun connect() {
+    internal fun isCurrentSocketGeneration(callbackGen: Long): Boolean =
+        connectionGeneration.get() == callbackGen
+
+    fun connect(force: Boolean = false) {
         shouldReconnect = true
+        if (!force && (webSocket != null || reconnectJob?.isActive == true)) return
         reconnectJob?.cancel()
         reconnectJob = scope.launch {
             openSocket()
@@ -141,10 +147,12 @@ class MediaWsClient(
 
     fun disconnect() {
         shouldReconnect = false
+        connectionGeneration.incrementAndGet()
         reconnectJob?.cancel()
         reconnectJob = null
-        webSocket?.close(1000, "Client closing")
+        val previous = webSocket
         webSocket = null
+        previous?.close(1000, "Client closing")
         _connected.value = false
     }
 
@@ -230,28 +238,42 @@ class MediaWsClient(
             requestBuilder.header("Authorization", "Bearer $token")
         }
 
-        webSocket?.cancel()
+        val gen = connectionGeneration.incrementAndGet()
+        val previous = webSocket
+        webSocket = null
+        previous?.cancel()
         webSocket = httpClient.newWebSocket(requestBuilder.build(), object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
+                if (!isCurrentSocketGeneration(gen)) return
                 reconnectAttempt = 0
                 _connected.value = true
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
+                if (!isCurrentSocketGeneration(gen)) return
                 handleIncoming(text)
             }
 
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                if (!isCurrentSocketGeneration(gen)) return
                 _connected.value = false
                 webSocket.close(code, reason)
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                if (!isCurrentSocketGeneration(gen)) return
+                if (this@MediaWsClient.webSocket === webSocket) {
+                    this@MediaWsClient.webSocket = null
+                }
                 _connected.value = false
                 scheduleReconnect()
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                if (!isCurrentSocketGeneration(gen)) return
+                if (this@MediaWsClient.webSocket === webSocket) {
+                    this@MediaWsClient.webSocket = null
+                }
                 _connected.value = false
                 scheduleReconnect()
             }

@@ -9,6 +9,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -57,6 +58,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
@@ -146,6 +148,7 @@ fun MediaDetailScreen(
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(310.dp)
+                        .clipToBounds()
                 ) {
                     AsyncImage(
                         model = detail.backdropUrl ?: detail.posterUrl,
@@ -413,13 +416,14 @@ fun MediaDetailScreen(
                                     animationSpec = tween(160),
                                     label = "season_text_$s"
                                 )
+                                val seasonInteraction = remember { MutableInteractionSource() }
                                 androidx.compose.material3.Surface(
+                                    onClick = { activeSeason = s },
+                                    interactionSource = seasonInteraction,
                                     color = seasonBg,
                                     shape = CircleShape,
                                     border = BorderStroke(1.dp, seasonBorder),
-                                    modifier = Modifier
-                                        .clip(CircleShape)
-                                        .bounceClickable(pressedScale = 0.94f) { activeSeason = s }
+                                    modifier = Modifier.pressScale(seasonInteraction, pressedScale = 0.94f)
                                 ) {
                                     Text(
                                         text = "Temporada $s",
@@ -440,15 +444,15 @@ fun MediaDetailScreen(
                     val isCurrent = playingSameTitle &&
                         state.selectedEpisode?.season == ep.season &&
                         state.selectedEpisode?.episode == ep.episode
-                    EpisodeCard(
-                        episode = ep,
-                        fallbackImageUrl = detail.backdropUrl ?: detail.posterUrl,
-                        isCurrent = isCurrent,
-                        onClick = { onPlayBest(ep) },
-                        modifier = Modifier
-                            .padding(horizontal = 18.dp, vertical = 5.dp)
-                            .animateItem()
-                    )
+                    Box(modifier = Modifier.animateItem()) {
+                        EpisodeCard(
+                            episode = ep,
+                            fallbackImageUrl = detail.backdropUrl ?: detail.posterUrl,
+                            isCurrent = isCurrent,
+                            onClick = { onPlayBest(ep) },
+                            modifier = Modifier.padding(horizontal = 18.dp, vertical = 5.dp)
+                        )
+                    }
                 }
             }
         }

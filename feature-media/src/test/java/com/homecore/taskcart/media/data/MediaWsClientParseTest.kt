@@ -182,4 +182,25 @@ class MediaWsClientParseTest {
         assertEquals("samsung-tv-lan", left.deviceId)
         assertFalse(left.joined)
     }
+
+    @Test
+    fun disconnectInvalidatesPriorSocketGeneration() {
+        val ws = MediaWsClient(
+            authProvider = object : MediaAuthProvider {
+                override suspend fun getCredentials() = MediaAuthCredentials(
+                    serverUrl = "http://192.168.0.56:8090",
+                    token = "test-token"
+                )
+            },
+            deviceId = "mobile-gen-test"
+        )
+        assertTrue(ws.isCurrentSocketGeneration(0L))
+        assertFalse(ws.isCurrentSocketGeneration(1L))
+        ws.disconnect()
+        assertFalse(ws.isCurrentSocketGeneration(0L))
+        assertTrue(ws.isCurrentSocketGeneration(1L))
+        ws.disconnect()
+        assertFalse(ws.isCurrentSocketGeneration(1L))
+        assertTrue(ws.isCurrentSocketGeneration(2L))
+    }
 }
