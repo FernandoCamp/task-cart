@@ -1,6 +1,5 @@
 package com.homecore.taskcart.media.ui
 
-import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.Spring
@@ -9,33 +8,21 @@ import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
-import androidx.compose.foundation.interaction.InteractionSource
-import androidx.compose.foundation.interaction.PressInteraction
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Shapes
 import androidx.compose.material3.Typography
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
-import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.layout.Measurable
-import androidx.compose.ui.layout.MeasureResult
-import androidx.compose.ui.layout.MeasureScope
-import androidx.compose.ui.node.LayoutModifierNode
-import androidx.compose.ui.node.ModifierNodeElement
-import androidx.compose.ui.platform.InspectorInfo
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.launch
 
 /**
  * Google Stitch "Obsidian Cinema" + Material 3 Expressive tokens for HomeCore Media.
@@ -72,111 +59,6 @@ object MediaMotion {
     val SpringSmooth = spring<Float>(dampingRatio = 0.85f, stiffness = Spring.StiffnessMediumLow)
     val SpringDpSmooth = spring<Dp>(dampingRatio = 0.84f, stiffness = Spring.StiffnessMediumLow)
     val SpringDpSnappy = spring<Dp>(dampingRatio = 0.78f, stiffness = Spring.StiffnessMedium)
-}
-
-fun Modifier.pressScale(
-    interactionSource: InteractionSource,
-    pressedScale: Float = 0.96f
-): Modifier = this then PressScaleElement(interactionSource, pressedScale)
-
-private class PressScaleElement(
-    private val interactionSource: InteractionSource,
-    private val pressedScale: Float
-) : ModifierNodeElement<PressScaleNode>() {
-    override fun create(): PressScaleNode = PressScaleNode(interactionSource, pressedScale)
-
-    override fun update(node: PressScaleNode) {
-        node.updateParams(interactionSource, pressedScale)
-    }
-
-    override fun InspectorInfo.inspectableProperties() {
-        name = "pressScale"
-        properties["interactionSource"] = interactionSource
-        properties["pressedScale"] = pressedScale
-    }
-
-    override fun equals(other: Any?): Boolean {
-        if (this === other) return true
-        if (other !is PressScaleElement) return false
-        return interactionSource == other.interactionSource && pressedScale == other.pressedScale
-    }
-
-    override fun hashCode(): Int {
-        var result = interactionSource.hashCode()
-        result = 31 * result + pressedScale.hashCode()
-        return result
-    }
-}
-
-private class PressScaleNode(
-    private var interactionSource: InteractionSource,
-    private var pressedScale: Float
-) : Modifier.Node(), LayoutModifierNode {
-    private val scale = Animatable(1f)
-    private var collectJob: Job? = null
-    private var animJob: Job? = null
-
-    override fun onAttach() {
-        startCollecting()
-    }
-
-    override fun onDetach() {
-        animJob?.cancel()
-        animJob = null
-        collectJob?.cancel()
-        collectJob = null
-    }
-
-    fun updateParams(newSource: InteractionSource, newPressedScale: Float) {
-        pressedScale = newPressedScale
-        if (interactionSource != newSource) {
-            interactionSource = newSource
-            if (isAttached) {
-                startCollecting()
-            }
-        }
-    }
-
-    private fun startCollecting() {
-        collectJob?.cancel()
-        animJob?.cancel()
-        val source = interactionSource
-        collectJob = coroutineScope.launch {
-            if (scale.value != 1f) {
-                scale.snapTo(1f)
-            }
-            var pressCount = 0
-            source.interactions.collect { interaction ->
-                when (interaction) {
-                    is PressInteraction.Press -> pressCount++
-                    is PressInteraction.Release, is PressInteraction.Cancel -> {
-                        pressCount = (pressCount - 1).coerceAtLeast(0)
-                    }
-                }
-                animJob?.cancel()
-                animJob = launch {
-                    scale.animateTo(
-                        targetValue = if (pressCount > 0) pressedScale else 1f,
-                        animationSpec = MediaMotion.SpringSnappy
-                    )
-                }
-            }
-        }
-    }
-
-    override fun MeasureScope.measure(
-        measurable: Measurable,
-        constraints: Constraints
-    ): MeasureResult {
-        val placeable = measurable.measure(constraints)
-        return layout(placeable.width, placeable.height) {
-            placeable.placeWithLayer(0, 0) {
-                val s = scale.value
-                scaleX = s
-                scaleY = s
-            }
-        }
-    }
 }
 
 private val MediaDarkColorScheme = darkColorScheme(

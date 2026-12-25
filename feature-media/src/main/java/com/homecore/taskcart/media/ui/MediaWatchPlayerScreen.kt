@@ -23,13 +23,11 @@ import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
-import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -790,30 +788,21 @@ fun PersistentVideoStage(
                 }
 
                 // Refined Translucent Center Controls
-                val rewInteraction = remember { MutableInteractionSource() }
-                val playInteraction = remember { MutableInteractionSource() }
-                val fwdInteraction = remember { MutableInteractionSource() }
                 Row(
                     modifier = Modifier.align(Alignment.Center),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(if (activeFullscreen) 36.dp else 20.dp)
                 ) {
-                    Box(
+                    IconButton(
+                        onClick = {
+                            rewKick++
+                            onSeekBy(-10_000L)
+                            interactionTick++
+                        },
                         modifier = Modifier
                             .size(if (activeFullscreen) 52.dp else 44.dp)
                             .clip(CircleShape)
-                            .clickable(
-                                interactionSource = rewInteraction,
-                                indication = LocalIndication.current
-                            ) {
-                                rewKick++
-                                onSeekBy(-10_000L)
-                                interactionTick++
-                            }
-                            .pressScale(rewInteraction, pressedScale = 0.88f)
-                            .clip(CircleShape)
-                            .background(Color(0x6608090D)),
-                        contentAlignment = Alignment.Center
+                            .background(Color(0x6608090D))
                     ) {
                         Icon(
                             Icons.Default.Replay10,
@@ -824,26 +813,20 @@ fun PersistentVideoStage(
                                 .graphicsLayer { rotationZ = rewRotation }
                         )
                     }
-                    Box(
+                    IconButton(
+                        onClick = {
+                            onTogglePlayPause()
+                            interactionTick++
+                        },
                         modifier = Modifier
                             .size(if (activeFullscreen) 66.dp else if (state.isCastRemoteMode) 62.dp else 56.dp)
-                            .clip(CircleShape)
-                            .clickable(
-                                interactionSource = playInteraction,
-                                indication = LocalIndication.current
-                            ) {
-                                onTogglePlayPause()
-                                interactionTick++
-                            }
-                            .pressScale(playInteraction, pressedScale = 0.90f)
                             .clip(CircleShape)
                             .background(if (state.isCastRemoteMode) Color(0xCC11131A) else Color(0xB808090D))
                             .border(
                                 if (state.isCastRemoteMode) 2.dp else 1.5.dp,
                                 if (state.isCastRemoteMode) MediaTokens.AccentIndigoBright else Color(0x55FFFFFF),
                                 CircleShape
-                            ),
-                        contentAlignment = Alignment.Center
+                            )
                     ) {
                         if (state.isCastRemoteMode && state.isLoading) {
                             CircularProgressIndicator(
@@ -869,22 +852,16 @@ fun PersistentVideoStage(
                             }
                         }
                     }
-                    Box(
+                    IconButton(
+                        onClick = {
+                            fwdKick++
+                            onSeekBy(10_000L)
+                            interactionTick++
+                        },
                         modifier = Modifier
                             .size(if (activeFullscreen) 52.dp else 44.dp)
                             .clip(CircleShape)
-                            .clickable(
-                                interactionSource = fwdInteraction,
-                                indication = LocalIndication.current
-                            ) {
-                                fwdKick++
-                                onSeekBy(10_000L)
-                                interactionTick++
-                            }
-                            .pressScale(fwdInteraction, pressedScale = 0.88f)
-                            .clip(CircleShape)
-                            .background(Color(0x6608090D)),
-                        contentAlignment = Alignment.Center
+                            .background(Color(0x6608090D))
                     ) {
                         Icon(
                             Icons.Default.Forward10,
@@ -1602,14 +1579,13 @@ private fun WatchActionPill(
         animationSpec = tween(160),
         label = "watch_pill_border"
     )
-    val interactionSource = remember { MutableInteractionSource() }
     Surface(
-        onClick = onClick,
-        interactionSource = interactionSource,
         color = bgColor,
         shape = CircleShape,
         border = BorderStroke(1.dp, borderColor),
-        modifier = Modifier.pressScale(interactionSource, pressedScale = 0.94f)
+        modifier = Modifier
+            .clip(CircleShape)
+            .clickable(onClick = onClick)
     ) {
         Row(
             modifier = Modifier.padding(horizontal = 13.dp, vertical = 8.dp),

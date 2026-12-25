@@ -186,13 +186,11 @@ fun MediaDownloadsScreen(
                 }
                 items(activeItems, key = { "act-${it.id}" }) { item ->
                     val queuePos = activeItems.indexOfFirst { it.id == item.id } + 1
-                    Box(modifier = Modifier.animateItem()) {
-                        ActiveDownloadCard(
-                            item = item,
-                            queuePosition = queuePos,
-                            onCancel = { onCancelDownload(item.id) }
-                        )
-                    }
+                    ActiveDownloadCard(
+                        item = item,
+                        queuePosition = queuePos,
+                        onCancel = { onCancelDownload(item.id) }
+                    )
                 }
             }
 
@@ -207,14 +205,12 @@ fun MediaDownloadsScreen(
                     )
                 }
                 items(completedItems, key = { "done-${it.id}" }) { item ->
-                    Box(modifier = Modifier.animateItem()) {
-                        CompletedDownloadCard(
-                            item = item,
-                            onPlay = { onPlayOffline(item) },
-                            onOpenDetail = { onOpenTitleDetail(item.titleId, item.season, item.episode) },
-                            onDelete = { pendingDelete = item }
-                        )
-                    }
+                    CompletedDownloadCard(
+                        item = item,
+                        onPlay = { onPlayOffline(item) },
+                        onOpenDetail = { onOpenTitleDetail(item.titleId, item.season, item.episode) },
+                        onDelete = { pendingDelete = item }
+                    )
                 }
             }
 
@@ -229,13 +225,11 @@ fun MediaDownloadsScreen(
                     )
                 }
                 items(failedItems, key = { "fail-${it.id}" }) { item ->
-                    Box(modifier = Modifier.animateItem()) {
-                        FailedDownloadCard(
-                            item = item,
-                            onRetry = { onRetryDownload(item.id) },
-                            onDelete = { pendingDelete = item }
-                        )
-                    }
+                    FailedDownloadCard(
+                        item = item,
+                        onRetry = { onRetryDownload(item.id) },
+                        onDelete = { pendingDelete = item }
+                    )
                 }
             }
 

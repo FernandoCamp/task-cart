@@ -12,13 +12,11 @@ import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -203,18 +201,10 @@ private fun MediaBottomNavItem(
         label = "media_bnav_label_color"
     )
 
-    val interactionSource = remember { MutableInteractionSource() }
-
     Column(
         modifier = modifier
             .clip(RoundedCornerShape(12.dp))
-            .clickable(
-                interactionSource = interactionSource,
-                indication = LocalIndication.current,
-                role = Role.Tab,
-                onClick = onClick
-            )
-            .pressScale(interactionSource, pressedScale = 0.92f)
+            .clickable(role = Role.Tab, onClick = onClick)
             .semantics { selected = isSelected }
             .padding(vertical = 3.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
@@ -285,14 +275,13 @@ fun MediaCategoryChipRow(
                 animationSpec = tween(MediaTokens.ANIM_MS),
                 label = "chip_text"
             )
-            val interactionSource = remember { MutableInteractionSource() }
             Surface(
-                onClick = { onSelect(id) },
-                interactionSource = interactionSource,
                 color = bg,
                 shape = CircleShape,
                 border = BorderStroke(1.dp, borderColor),
-                modifier = Modifier.pressScale(interactionSource, pressedScale = 0.94f)
+                modifier = Modifier
+                    .clip(CircleShape)
+                    .clickable { onSelect(id) }
             ) {
                 Text(
                     text = label,
@@ -534,21 +523,14 @@ fun ContinueWatchingCard(
         label = "cw_progress"
     )
     val remaining = formatRemainingLabel(entry.positionMs, entry.durationMs)
-    val interactionSource = remember { MutableInteractionSource() }
 
     Column(
         modifier = Modifier
             .width(236.dp)
             .clip(RoundedCornerShape(14.dp))
-            .clickable(
-                interactionSource = interactionSource,
-                indication = LocalIndication.current,
-                onClick = onPlayClick
-            )
-            .pressScale(interactionSource, pressedScale = 0.97f)
-            .clip(RoundedCornerShape(14.dp))
             .background(MediaTokens.SurfaceLow)
             .border(1.dp, MediaTokens.BorderSubtle, RoundedCornerShape(14.dp))
+            .clickable(onClick = onPlayClick)
     ) {
         Box(
             modifier = Modifier
@@ -670,16 +652,10 @@ fun PosterCard(
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val interactionSource = remember { MutableInteractionSource() }
     Column(
         modifier = modifier
             .clip(RoundedCornerShape(12.dp))
-            .clickable(
-                interactionSource = interactionSource,
-                indication = LocalIndication.current,
-                onClick = onClick
-            )
-            .pressScale(interactionSource, pressedScale = 0.96f)
+            .clickable(onClick = onClick)
     ) {
         Box(
             modifier = Modifier
@@ -777,20 +753,13 @@ fun EpisodeCard(
         animationSpec = tween(180),
         label = "ep_border"
     )
-    val interactionSource = remember { MutableInteractionSource() }
     Row(
         modifier = modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(14.dp))
-            .clickable(
-                interactionSource = interactionSource,
-                indication = LocalIndication.current,
-                onClick = onClick
-            )
-            .pressScale(interactionSource, pressedScale = 0.97f)
-            .clip(RoundedCornerShape(14.dp))
             .background(bgColor)
             .border(1.dp, borderColor, RoundedCornerShape(14.dp))
+            .clickable(onClick = onClick)
             .padding(10.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp)

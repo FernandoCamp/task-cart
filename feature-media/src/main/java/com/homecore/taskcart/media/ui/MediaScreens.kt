@@ -14,9 +14,7 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
-import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideInVertically
-import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
@@ -238,24 +236,8 @@ fun MediaRootApp(
                     AnimatedContent(
                         targetState = if (state.screen == MediaScreen.PLAYER) state.previousScreen else state.screen,
                         transitionSpec = {
-                            val enteringDetail = targetState == MediaScreen.DETAIL || targetState == MediaScreen.STREAMS
-                            val leavingDetail = initialState == MediaScreen.DETAIL || initialState == MediaScreen.STREAMS
-                            when {
-                                enteringDetail && !leavingDetail -> {
-                                    (slideInHorizontally(tween(220)) { it / 10 } +
-                                        fadeIn(tween(200)) +
-                                        scaleIn(tween(220), initialScale = 0.97f)) togetherWith
-                                        (fadeOut(tween(150)) + scaleOut(tween(180), targetScale = 0.985f))
-                                }
-                                leavingDetail && !enteringDetail -> {
-                                    (fadeIn(tween(180)) + scaleIn(tween(200), initialScale = 0.985f)) togetherWith
-                                        (slideOutHorizontally(tween(200)) { it / 8 } + fadeOut(tween(150)))
-                                }
-                                else -> {
-                                    (fadeIn(tween(180)) + scaleIn(tween(180), initialScale = 0.985f)) togetherWith
-                                        fadeOut(tween(140))
-                                }
-                            }
+                            fadeIn(animationSpec = tween(MediaTokens.ANIM_MS)) togetherWith
+                                fadeOut(animationSpec = tween(MediaTokens.ANIM_MS))
                         },
                         label = "media_browse_transition"
                     ) { screen ->
@@ -329,13 +311,7 @@ fun MediaRootApp(
                 }
 
                 // LAYER 2: Portrait Watch Below-Video Details & Episodes
-                AnimatedVisibility(
-                    visible = isWatchOpen && !isFullscreenWatch,
-                    enter = fadeIn(tween(200)) + slideInVertically(
-                        animationSpec = spring(dampingRatio = 0.86f, stiffness = Spring.StiffnessMediumLow)
-                    ) { it / 5 },
-                    exit = fadeOut(tween(150)) + slideOutVertically(tween(180)) { it / 5 }
-                ) {
+                if (isWatchOpen && !isFullscreenWatch) {
                     Box(
                         modifier = Modifier
                             .fillMaxSize()

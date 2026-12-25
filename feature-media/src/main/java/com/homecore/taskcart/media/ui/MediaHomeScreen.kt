@@ -222,14 +222,12 @@ fun MediaHomeScreen(
                                 horizontalArrangement = Arrangement.spacedBy(12.dp)
                             ) {
                                 items(dedupedContinue, key = { "cw-${it.id.ifBlank { it.titleId }}" }) { entry ->
-                                    Box(modifier = Modifier.animateItem()) {
-                                        ContinueWatchingCard(
-                                            entry = entry,
-                                            onPlayClick = { onOpenHistory(entry) },
-                                            onDetailClick = { onOpenTitleDetail(entry.titleId, entry.season, entry.episode) },
-                                            onRemoveClick = { pendingRemoveEntry = entry }
-                                        )
-                                    }
+                                    ContinueWatchingCard(
+                                        entry = entry,
+                                        onPlayClick = { onOpenHistory(entry) },
+                                        onDetailClick = { onOpenTitleDetail(entry.titleId, entry.season, entry.episode) },
+                                        onRemoveClick = { pendingRemoveEntry = entry }
+                                    )
                                 }
                             }
                             Spacer(Modifier.height(14.dp))
@@ -246,21 +244,19 @@ fun MediaHomeScreen(
                             ) {
                                 items(dedupedWatched, key = { "wt-${it.id.ifBlank { it.titleId }}" }) { entry ->
                                     val userStars = state.userRatings[entry.titleId] ?: entry.userRating
-                                    Box(modifier = Modifier.animateItem()) {
-                                        PosterCard(
-                                            item = MediaTitleSummary(
-                                                id = entry.titleId,
-                                                imdbId = entry.titleId,
-                                                type = entry.type,
-                                                title = entry.title,
-                                                posterUrl = entry.posterUrl,
-                                                backdropUrl = entry.backdropUrl,
-                                                rating = userStars?.toDouble()
-                                            ),
-                                            onClick = { onOpenTitleDetail(entry.titleId, entry.season, entry.episode) },
-                                            modifier = Modifier.width(122.dp)
-                                        )
-                                    }
+                                    PosterCard(
+                                        item = MediaTitleSummary(
+                                            id = entry.titleId,
+                                            imdbId = entry.titleId,
+                                            type = entry.type,
+                                            title = entry.title,
+                                            posterUrl = entry.posterUrl,
+                                            backdropUrl = entry.backdropUrl,
+                                            rating = userStars?.toDouble()
+                                        ),
+                                        onClick = { onOpenTitleDetail(entry.titleId, entry.season, entry.episode) },
+                                        modifier = Modifier.width(122.dp)
+                                    )
                                 }
                             }
                             Spacer(Modifier.height(14.dp))
@@ -485,13 +481,11 @@ private fun HorizontalPosterShelf(
         horizontalArrangement = Arrangement.spacedBy(10.dp)
     ) {
         items(items, key = { it.id }) { item ->
-            Box(modifier = Modifier.animateItem()) {
-                PosterCard(
-                    item = item,
-                    onClick = { onOpenTitle(item.id) },
-                    modifier = Modifier.width(122.dp)
-                )
-            }
+            PosterCard(
+                item = item,
+                onClick = { onOpenTitle(item.id) },
+                modifier = Modifier.width(122.dp)
+            )
         }
     }
 }

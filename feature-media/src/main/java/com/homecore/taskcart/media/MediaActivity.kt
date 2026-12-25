@@ -232,6 +232,10 @@ class MediaActivity : ComponentActivity() {
         val aspect = clampPipAspectRatio(snap.videoWidth, snap.videoHeight)
         val title = st.selectedTitle?.title ?: "HomeCore Media"
         val subtitle = st.selectedEpisode?.let { "T${it.season}:E${it.episode} · ${it.title}" }.orEmpty()
+        val playerOpen = st.screen == MediaScreen.PLAYER || st.isMiniPlayer || isInSystemPip
+        if (!playerOpen) {
+            videoSourceRect = null
+        }
         val rect = videoSourceRect
         val sig = PipSignature(
             autoEnter = autoEnter,
