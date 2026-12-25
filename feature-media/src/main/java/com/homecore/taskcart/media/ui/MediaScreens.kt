@@ -4,18 +4,25 @@ import android.content.res.Configuration
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.snap
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectHorizontalDragGestures
-import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -73,10 +80,13 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
@@ -101,7 +111,8 @@ import kotlin.math.roundToInt
 fun MediaRootApp(
     viewModel: MediaViewModel,
     isInSystemPip: Boolean = false,
-    onEnterPip: () -> Unit = {}
+    onEnterPip: () -> Unit = {},
+    onVideoStageBoundsChanged: (android.graphics.Rect) -> Unit = {}
 ) {
     val state by viewModel.uiState.collectAsState()
     val snackbarHostState = remember { SnackbarHostState() }
@@ -219,15 +230,32 @@ fun MediaRootApp(
                     .nestedScroll(bottomBarScrollConnection)
             ) {
                 val screenWidthDp = maxWidth
+                val screenHeightDp = maxHeight
                 val portraitVideoHeightDp = (screenWidthDp * 9f / 16f).coerceAtMost(320.dp)
 
-                // LAYER 1: Browsing Screens
+                // LAYER 1: Browsing Screens with directional transitions
                 if (!isFullscreenWatch) {
                     AnimatedContent(
                         targetState = if (state.screen == MediaScreen.PLAYER) state.previousScreen else state.screen,
                         transitionSpec = {
-                            fadeIn(animationSpec = tween(MediaTokens.ANIM_MS)) togetherWith
-                                fadeOut(animationSpec = tween(MediaTokens.ANIM_MS))
+                            val enteringDetail = targetState == MediaScreen.DETAIL || targetState == MediaScreen.STREAMS
+                            val leavingDetail = initialState == MediaScreen.DETAIL || initialState == MediaScreen.STREAMS
+                            when {
+                                enteringDetail && !leavingDetail -> {
+                                    (slideInHorizontally(tween(220)) { it / 10 } +
+                                        fadeIn(tween(200)) +
+                                        scaleIn(tween(220), initialScale = 0.97f)) togetherWith
+                                        (fadeOut(tween(150)) + scaleOut(tween(180), targetScale = 0.985f))
+                                }
+                                leavingDetail && !enteringDetail -> {
+                                    (fadeIn(tween(180)) + scaleIn(tween(200), initialScale = 0.985f)) togetherWith
+                                        (slideOutHorizontally(tween(200)) { it / 8 } + fadeOut(tween(150)))
+                                }
+                                else -> {
+                                    (fadeIn(tween(180)) + scaleIn(tween(180), initialScale = 0.985f)) togetherWith
+                                        fadeOut(tween(140))
+                                }
+                            }
                         },
                         label = "media_browse_transition"
                     ) { screen ->
@@ -301,7 +329,13 @@ fun MediaRootApp(
                 }
 
                 // LAYER 2: Portrait Watch Below-Video Details & Episodes
-                if (isWatchOpen && !isFullscreenWatch) {
+                AnimatedVisibility(
+                    visible = isWatchOpen && !isFullscreenWatch,
+                    enter = fadeIn(tween(200)) + slideInVertically(
+                        animationSpec = spring(dampingRatio = 0.86f, stiffness = Spring.StiffnessMediumLow)
+                    ) { it / 5 },
+                    exit = fadeOut(tween(150)) + slideOutVertically(tween(180)) { it / 5 }
+                ) {
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
@@ -338,12 +372,47 @@ fun MediaRootApp(
                 val miniBottomMarginDp = animatedBottomInset + 8.dp
                 val miniHorizontalMarginDp = 10.dp
                 var miniDragX by remember { mutableFloatStateOf(0f) }
+                var miniDragY by remember { mutableFloatStateOf(0f) }
+                var isDraggingMini by remember { mutableStateOf(false) }
 
-                if (showMiniPlayerBar) {
+                LaunchedEffect(showMiniPlayerBar) {
+                    if (!showMiniPlayerBar) {
+                        miniDragX = 0f
+                        miniDragY = 0f
+                        isDraggingMini = false
+                    }
+                }
+
+                val displayMiniDragX by animateFloatAsState(
+                    targetValue = miniDragX,
+                    animationSpec = if (isDraggingMini) snap() else MediaMotion.SpringSnappy,
+                    label = "mini_drag_x"
+                )
+                val displayMiniDragY by animateFloatAsState(
+                    targetValue = miniDragY,
+                    animationSpec = if (isDraggingMini) snap() else MediaMotion.SpringSnappy,
+                    label = "mini_drag_y"
+                )
+                val miniAlpha = (1f - (abs(displayMiniDragX) / 360f)).coerceIn(0.25f, 1f)
+                val miniScale = (1f - (abs(displayMiniDragX) / 2400f)).coerceIn(0.95f, 1f)
+
+                AnimatedVisibility(
+                    visible = showMiniPlayerBar,
+                    enter = slideInVertically(
+                        animationSpec = spring(dampingRatio = 0.82f, stiffness = Spring.StiffnessMediumLow)
+                    ) { it } + fadeIn(tween(180)),
+                    exit = slideOutVertically(tween(180)) { it } + fadeOut(tween(140)),
+                    modifier = Modifier.align(Alignment.BottomCenter)
+                ) {
                     val isPlaying = if (state.isCastRemoteMode) state.remotePlaybackState?.isPlaying == true else state.playerState.isPlaying
                     val posMs = if (state.isCastRemoteMode) state.remotePlaybackState?.positionMs ?: 0L else state.playerState.positionMs
                     val durMs = if (state.isCastRemoteMode) state.remotePlaybackState?.durationMs ?: 0L else state.playerState.durationMs
-                    val progress = if (durMs > 0L) (posMs.toFloat() / durMs.toFloat()).coerceIn(0f, 1f) else 0f
+                    val rawProgress = if (durMs > 0L) (posMs.toFloat() / durMs.toFloat()).coerceIn(0f, 1f) else 0f
+                    val animatedProgress by animateFloatAsState(
+                        targetValue = rawProgress,
+                        animationSpec = tween(250),
+                        label = "mini_progress"
+                    )
 
                     Surface(
                         color = MediaTokens.SurfaceLow,
@@ -353,28 +422,50 @@ fun MediaRootApp(
                             if (state.isCastRemoteMode) Color(0x776366F1) else MediaTokens.BorderStrong
                         ),
                         modifier = Modifier
-                            .align(Alignment.BottomCenter)
                             .padding(horizontal = miniHorizontalMarginDp)
                             .padding(bottom = miniBottomMarginDp)
-                            .offset { IntOffset(miniDragX.roundToInt(), 0) }
+                            .offset { IntOffset(displayMiniDragX.roundToInt(), displayMiniDragY.roundToInt()) }
+                            .graphicsLayer {
+                                alpha = miniAlpha
+                                scaleX = miniScale
+                                scaleY = miniScale
+                            }
                             .fillMaxWidth()
                             .height(miniHeightDp)
                             .shadow(16.dp, RoundedCornerShape(14.dp))
                             .pointerInput(Unit) {
-                                detectVerticalDragGestures { _, dragAmount ->
-                                    if (dragAmount < -24f) viewModel.expandMiniPlayer()
-                                }
-                            }
-                            .pointerInput(Unit) {
-                                detectHorizontalDragGestures(
-                                    onDragEnd = {
-                                        if (abs(miniDragX) > 220f) viewModel.closeMiniPlayer()
-                                        miniDragX = 0f
+                                var axis = 0 // 0 = undecided, 1 = horizontal, 2 = vertical
+                                detectDragGestures(
+                                    onDragStart = {
+                                        axis = 0
+                                        isDraggingMini = true
                                     },
-                                    onDragCancel = { miniDragX = 0f },
-                                    onHorizontalDrag = { change, dragAmount ->
+                                    onDragEnd = {
+                                        isDraggingMini = false
+                                        when {
+                                            axis == 1 && abs(miniDragX) > 220f -> viewModel.closeMiniPlayer()
+                                            axis == 2 && miniDragY < -90f -> viewModel.expandMiniPlayer()
+                                        }
+                                        miniDragX = 0f
+                                        miniDragY = 0f
+                                        axis = 0
+                                    },
+                                    onDragCancel = {
+                                        isDraggingMini = false
+                                        miniDragX = 0f
+                                        miniDragY = 0f
+                                        axis = 0
+                                    },
+                                    onDrag = { change, dragAmount ->
                                         change.consume()
-                                        miniDragX += dragAmount
+                                        if (axis == 0) {
+                                            axis = if (abs(dragAmount.x) >= abs(dragAmount.y)) 1 else 2
+                                        }
+                                        if (axis == 1) {
+                                            miniDragX += dragAmount.x
+                                        } else {
+                                            miniDragY = (miniDragY + dragAmount.y).coerceIn(-180f, 18f)
+                                        }
                                     }
                                 )
                             }
@@ -391,7 +482,7 @@ fun MediaRootApp(
                             ) {
                                 Box(
                                     modifier = Modifier
-                                        .fillMaxWidth(progress)
+                                        .fillMaxWidth(animatedProgress)
                                         .fillMaxHeight()
                                         .background(MediaTokens.AccentIndigoBright)
                                 )
@@ -427,11 +518,20 @@ fun MediaRootApp(
                                     )
                                 }
                                 IconButton(onClick = viewModel::togglePlayPause) {
-                                    Icon(
-                                        imageVector = if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
-                                        contentDescription = if (isPlaying) "Pausar" else "Play",
-                                        tint = Color.White
-                                    )
+                                    AnimatedContent(
+                                        targetState = isPlaying,
+                                        transitionSpec = {
+                                            (scaleIn(initialScale = 0.7f, animationSpec = tween(130)) + fadeIn(tween(130))) togetherWith
+                                                (scaleOut(targetScale = 0.7f, animationSpec = tween(100)) + fadeOut(tween(100)))
+                                        },
+                                        label = "mini_play_icon"
+                                    ) { playing ->
+                                        Icon(
+                                            imageVector = if (playing) Icons.Default.Pause else Icons.Default.PlayArrow,
+                                            contentDescription = if (playing) "Pausar" else "Play",
+                                            tint = Color.White
+                                        )
+                                    }
                                 }
                                 IconButton(onClick = viewModel::closeMiniPlayer) {
                                     Icon(
@@ -445,23 +545,72 @@ fun MediaRootApp(
                     }
                 }
 
-                // LAYER 4: ONE Persistent Video Surface container (Fullscreen <-> Portrait Watch <-> Mini Thumbnail <-> PiP)
+                // LAYER 4: ONE Persistent Video Surface container with spring morph (Fullscreen <-> Portrait Watch <-> Mini Thumbnail <-> PiP)
                 if (isWatchOpen || showMiniPlayerBar) {
-                    val stageModifier = when {
-                        isFullscreenWatch -> Modifier.fillMaxSize()
-                        isWatchOpen -> Modifier
-                            .align(Alignment.TopCenter)
-                            .padding(top = statusBarTopDp)
-                            .fillMaxWidth()
-                            .height(portraitVideoHeightDp)
-                        else -> Modifier
-                            .align(Alignment.BottomStart)
-                            .padding(start = miniHorizontalMarginDp, bottom = miniBottomMarginDp)
-                            .offset { IntOffset(miniDragX.roundToInt(), 0) }
-                            .width(114.dp)
-                            .height(miniHeightDp)
-                            .clip(RoundedCornerShape(topStart = 14.dp, bottomStart = 14.dp))
+                    val snapStage = isInSystemPip || isPhysicalLandscape
+                    val targetStageX = when {
+                        isFullscreenWatch || isWatchOpen -> 0.dp
+                        else -> miniHorizontalMarginDp
                     }
+                    val targetStageY = when {
+                        isFullscreenWatch -> 0.dp
+                        isWatchOpen -> statusBarTopDp
+                        else -> (screenHeightDp - miniBottomMarginDp - miniHeightDp).coerceAtLeast(0.dp)
+                    }
+                    val targetStageW = when {
+                        isFullscreenWatch || isWatchOpen -> screenWidthDp
+                        else -> 114.dp
+                    }
+                    val targetStageH = when {
+                        isFullscreenWatch -> screenHeightDp
+                        isWatchOpen -> portraitVideoHeightDp
+                        else -> miniHeightDp
+                    }
+                    val targetStageCorner = if (isFullscreenWatch || isWatchOpen) 0.dp else 14.dp
+                    val stageAnimSpec = if (snapStage) snap() else MediaMotion.SpringDpSmooth
+
+                    val stageX by animateDpAsState(targetStageX, stageAnimSpec, label = "stage_x")
+                    val stageY by animateDpAsState(targetStageY, stageAnimSpec, label = "stage_y")
+                    val stageW by animateDpAsState(targetStageW, stageAnimSpec, label = "stage_w")
+                    val stageH by animateDpAsState(targetStageH, stageAnimSpec, label = "stage_h")
+                    val stageCorner by animateDpAsState(targetStageCorner, stageAnimSpec, label = "stage_corner")
+
+                    val stageShape = if (isFullscreenWatch || isWatchOpen) {
+                        RoundedCornerShape(stageCorner)
+                    } else {
+                        RoundedCornerShape(topStart = stageCorner, bottomStart = stageCorner)
+                    }
+
+                    val stageModifier = Modifier
+                        .offset {
+                            val extraX = if (showMiniPlayerBar) displayMiniDragX.roundToInt() else 0
+                            val extraY = if (showMiniPlayerBar) displayMiniDragY.roundToInt() else 0
+                            IntOffset(stageX.roundToPx() + extraX, stageY.roundToPx() + extraY)
+                        }
+                        .width(stageW)
+                        .height(stageH)
+                        .graphicsLayer {
+                            if (showMiniPlayerBar) {
+                                alpha = miniAlpha
+                                scaleX = miniScale
+                                scaleY = miniScale
+                            }
+                        }
+                        .clip(stageShape)
+                        .onGloballyPositioned { coords ->
+                            if (!isInSystemPip && coords.isAttached) {
+                                val bounds = coords.boundsInWindow()
+                                val rect = android.graphics.Rect(
+                                    bounds.left.roundToInt(),
+                                    bounds.top.roundToInt(),
+                                    bounds.right.roundToInt(),
+                                    bounds.bottom.roundToInt()
+                                )
+                                if (!rect.isEmpty) {
+                                    onVideoStageBoundsChanged(rect)
+                                }
+                            }
+                        }
 
                     Box(modifier = stageModifier.background(Color.Black)) {
                         PersistentVideoStage(
@@ -524,14 +673,24 @@ fun MediaRootApp(
                     )
                 }
 
-                state.castStatusMessage?.takeIf { it.isNotBlank() }?.let { castMsg ->
+                var lastCastStatus by remember { mutableStateOf("") }
+                LaunchedEffect(state.castStatusMessage) {
+                    state.castStatusMessage?.takeIf { it.isNotBlank() }?.let { lastCastStatus = it }
+                }
+                AnimatedVisibility(
+                    visible = !state.castStatusMessage.isNullOrBlank(),
+                    enter = slideInVertically(
+                        animationSpec = spring(dampingRatio = 0.8f, stiffness = Spring.StiffnessMedium)
+                    ) { -it } + fadeIn(tween(160)),
+                    exit = slideOutVertically(tween(150)) { -it } + fadeOut(tween(130)),
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .padding(top = statusBarTopDp + 12.dp, start = 16.dp, end = 16.dp)
+                ) {
                     Surface(
                         color = Color(0xEE181A24),
                         shape = RoundedCornerShape(999.dp),
-                        border = BorderStroke(1.dp, MediaTokens.AccentIndigoBright),
-                        modifier = Modifier
-                            .align(Alignment.TopCenter)
-                            .padding(top = statusBarTopDp + 12.dp, start = 16.dp, end = 16.dp)
+                        border = BorderStroke(1.dp, MediaTokens.AccentIndigoBright)
                     ) {
                         Row(
                             modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
@@ -544,7 +703,7 @@ fun MediaRootApp(
                                 color = MediaTokens.AccentIndigoBright
                             )
                             Text(
-                                text = castMsg,
+                                text = state.castStatusMessage?.takeIf { it.isNotBlank() } ?: lastCastStatus,
                                 color = Color.White,
                                 fontSize = 13.sp,
                                 fontWeight = FontWeight.SemiBold,

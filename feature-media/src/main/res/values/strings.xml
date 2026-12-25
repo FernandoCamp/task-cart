@@ -2,5 +2,6 @@
 <resources>
     <string name="media_app_label">HomeCore Media</string>
     <string name="media_widget_label">HomeCore Media</string>
+    <string name="media_widget_short_label">Media</string>
     <string name="media_widget_description">Atalho 1×1 para abrir o HomeCore Media e continuar assistindo.</string>
 </resources>

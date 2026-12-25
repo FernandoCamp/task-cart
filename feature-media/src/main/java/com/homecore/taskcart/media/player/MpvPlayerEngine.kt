@@ -744,6 +744,7 @@ class MpvPlayerEngine(
         }
     }
 
+    @android.annotation.SuppressLint("SwitchIntDef")
     override fun event(eventId: Int) {
         when (eventId) {
             MPVLib.MPV_EVENT_START_FILE -> {
@@ -838,6 +839,7 @@ class MpvPlayerEngine(
                     }
                 )
             }
+            else -> Unit
         }
     }
 

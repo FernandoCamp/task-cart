@@ -1,14 +1,27 @@
 package com.homecore.taskcart.media.ui
 
+import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.pm.ActivityInfo
 import android.content.res.Configuration
 import android.view.SurfaceHolder
 import android.view.SurfaceView
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.snap
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -81,6 +94,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -91,6 +105,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
@@ -123,6 +138,7 @@ import kotlin.math.abs
  *
  * The AndroidView(SurfaceView) lives in ONE composition slot so libmpv never reloads.
  */
+@SuppressLint("SourceLockedOrientationActivity")
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun PersistentVideoStage(
@@ -195,7 +211,7 @@ fun PersistentVideoStage(
     LaunchedEffect(state.screen, isMiniPlayer, isInSystemPip, isFullscreen) {
         val activity = context as? Activity ?: return@LaunchedEffect
         val controller = WindowCompat.getInsetsController(activity.window, view)
-        if (state.screen != MediaScreen.PLAYER || isMiniPlayer) {
+        if (state.screen != MediaScreen.PLAYER || isMiniPlayer || isInSystemPip) {
             controller.show(WindowInsetsCompat.Type.systemBars())
             activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
             return@LaunchedEffect
@@ -272,7 +288,36 @@ fun PersistentVideoStage(
 
     // Hold-to-2x speed boost state
     var speedBoostActive by remember { mutableStateOf(false) }
-    var speedBeforeBoost by remember { mutableStateOf(1.0f) }
+    var speedBeforeBoost by remember { mutableFloatStateOf(1.0f) }
+
+    // Live vertical drag follow for swipe-to-minimize / swipe-to-fullscreen
+    var verticalDragOffset by remember { mutableFloatStateOf(0f) }
+    var isVerticalDragging by remember { mutableStateOf(false) }
+    val displayVerticalDrag by animateFloatAsState(
+        targetValue = verticalDragOffset,
+        animationSpec = if (isVerticalDragging) snap() else MediaMotion.SpringSnappy,
+        label = "video_v_drag"
+    )
+
+    // Spring rotation kicks for -10s / +10s buttons
+    var rewKick by remember { mutableIntStateOf(0) }
+    var fwdKick by remember { mutableIntStateOf(0) }
+    var rewAngleTarget by remember { mutableFloatStateOf(0f) }
+    var fwdAngleTarget by remember { mutableFloatStateOf(0f) }
+    val rewRotation by animateFloatAsState(rewAngleTarget, MediaMotion.SpringSnappy, label = "rew_rot")
+    val fwdRotation by animateFloatAsState(fwdAngleTarget, MediaMotion.SpringSnappy, label = "fwd_rot")
+    LaunchedEffect(rewKick) {
+        if (rewKick == 0) return@LaunchedEffect
+        rewAngleTarget = -28f
+        delay(120L)
+        rewAngleTarget = 0f
+    }
+    LaunchedEffect(fwdKick) {
+        if (fwdKick == 0) return@LaunchedEffect
+        fwdAngleTarget = 28f
+        delay(120L)
+        fwdAngleTarget = 0f
+    }
 
     // Sheets
     var showAudioSheet by remember { mutableStateOf(false) }
@@ -373,6 +418,14 @@ fun PersistentVideoStage(
                     }
                 )
             }
+            .graphicsLayer {
+                if (!isInPip && !isLocked && abs(displayVerticalDrag) > 0.5f) {
+                    translationY = (displayVerticalDrag * 0.45f).coerceIn(-60f, 110f)
+                    val s = (1f - (abs(displayVerticalDrag) / 2200f)).coerceIn(0.93f, 1f)
+                    scaleX = s
+                    scaleY = s
+                }
+            }
             .pointerInput(isLocked, isInPip, isMiniPlayer, activeFullscreen, state.isCastRemoteMode) {
                 if (isLocked || isInPip || isMiniPlayer) return@pointerInput
                 var accumY = 0f
@@ -381,15 +434,29 @@ fun PersistentVideoStage(
                     onDragStart = {
                         accumY = 0f
                         triggered = false
+                        isVerticalDragging = true
+                    },
+                    onDragEnd = {
+                        isVerticalDragging = false
+                        verticalDragOffset = 0f
+                    },
+                    onDragCancel = {
+                        isVerticalDragging = false
+                        verticalDragOffset = 0f
                     },
                     onVerticalDrag = { _, dragAmount ->
                         accumY += dragAmount
+                        verticalDragOffset = accumY.coerceIn(-140f, 180f)
                         if (!triggered) {
                             if (accumY < -95f && !activeFullscreen && !state.isCastRemoteMode) {
                                 triggered = true
+                                isVerticalDragging = false
+                                verticalDragOffset = 0f
                                 onSetFullscreen(true)
                             } else if (accumY > 95f) {
                                 triggered = true
+                                isVerticalDragging = false
+                                verticalDragOffset = 0f
                                 if (activeFullscreen) {
                                     handleExitFullscreen()
                                 } else {
@@ -500,8 +567,10 @@ fun PersistentVideoStage(
         // Hold-to-2x Speed Pill
         AnimatedVisibility(
             visible = speedBoostActive && !isInPip,
-            enter = fadeIn(tween(100)),
-            exit = fadeOut(tween(100)),
+            enter = slideInVertically(
+                animationSpec = spring(dampingRatio = 0.78f, stiffness = Spring.StiffnessMedium)
+            ) { -it } + fadeIn(tween(110)),
+            exit = slideOutVertically(tween(110)) { -it } + fadeOut(tween(100)),
             modifier = Modifier.align(Alignment.TopCenter).padding(top = 18.dp)
         ) {
             Surface(
@@ -523,8 +592,8 @@ fun PersistentVideoStage(
         // Double-Tap Accumulating Ripple Overlay
         AnimatedVisibility(
             visible = seekRippleSide != 0 && !isInPip,
-            enter = fadeIn(tween(100)),
-            exit = fadeOut(tween(150)),
+            enter = fadeIn(tween(100)) + scaleIn(initialScale = 0.85f, animationSpec = tween(140)),
+            exit = fadeOut(tween(150)) + scaleOut(targetScale = 1.06f, animationSpec = tween(150)),
             modifier = Modifier
                 .align(if (seekRippleSide < 0) Alignment.CenterStart else Alignment.CenterEnd)
                 .fillMaxWidth(0.38f)
@@ -547,12 +616,21 @@ fun PersistentVideoStage(
                         tint = Color.White,
                         modifier = Modifier.size(28.dp)
                     )
-                    Text(
-                        text = if (seekRippleSide < 0) "-${seekRippleAccumSec}s" else "+${seekRippleAccumSec}s",
-                        color = Color.White,
-                        fontWeight = FontWeight.Bold,
-                        fontSize = 13.sp
-                    )
+                    AnimatedContent(
+                        targetState = seekRippleAccumSec,
+                        transitionSpec = {
+                            (scaleIn(initialScale = 0.75f, animationSpec = tween(110)) + fadeIn(tween(100))) togetherWith
+                                (scaleOut(targetScale = 1.15f, animationSpec = tween(90)) + fadeOut(tween(80)))
+                        },
+                        label = "seek_accum_pop"
+                    ) { sec ->
+                        Text(
+                            text = if (seekRippleSide < 0) "-${sec}s" else "+${sec}s",
+                            color = Color.White,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 13.sp
+                        )
+                    }
                 }
             }
         }
@@ -560,8 +638,10 @@ fun PersistentVideoStage(
         // Auto-Play Next Episode Pill
         AnimatedVisibility(
             visible = showNextEpCountdown,
-            enter = fadeIn(tween(150)),
-            exit = fadeOut(tween(150)),
+            enter = slideInVertically(
+                animationSpec = spring(dampingRatio = 0.82f, stiffness = Spring.StiffnessMediumLow)
+            ) { it / 2 } + fadeIn(tween(180)),
+            exit = slideOutVertically(tween(150)) { it / 2 } + fadeOut(tween(150)),
             modifier = Modifier
                 .align(Alignment.BottomEnd)
                 .padding(end = 14.dp, bottom = if (controlsVisible) 86.dp else 20.dp)
@@ -713,14 +793,26 @@ fun PersistentVideoStage(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(if (activeFullscreen) 36.dp else 20.dp)
                 ) {
-                    IconButton(
-                        onClick = { onSeekBy(-10_000L); interactionTick++ },
+                    Box(
                         modifier = Modifier
                             .size(if (activeFullscreen) 52.dp else 44.dp)
                             .clip(CircleShape)
                             .background(Color(0x6608090D))
+                            .bounceClickable(pressedScale = 0.88f) {
+                                rewKick++
+                                onSeekBy(-10_000L)
+                                interactionTick++
+                            },
+                        contentAlignment = Alignment.Center
                     ) {
-                        Icon(Icons.Default.Replay10, contentDescription = "-10s", tint = Color.White, modifier = Modifier.size(if (activeFullscreen) 28.dp else 24.dp))
+                        Icon(
+                            Icons.Default.Replay10,
+                            contentDescription = "-10s",
+                            tint = Color.White,
+                            modifier = Modifier
+                                .size(if (activeFullscreen) 28.dp else 24.dp)
+                                .graphicsLayer { rotationZ = rewRotation }
+                        )
                     }
                     Box(
                         modifier = Modifier
@@ -732,7 +824,10 @@ fun PersistentVideoStage(
                                 if (state.isCastRemoteMode) MediaTokens.AccentIndigoBright else Color(0x55FFFFFF),
                                 CircleShape
                             )
-                            .clickable { onTogglePlayPause(); interactionTick++ },
+                            .bounceClickable(pressedScale = 0.90f) {
+                                onTogglePlayPause()
+                                interactionTick++
+                            },
                         contentAlignment = Alignment.Center
                     ) {
                         if (state.isCastRemoteMode && state.isLoading) {
@@ -742,22 +837,43 @@ fun PersistentVideoStage(
                                 modifier = Modifier.size(26.dp)
                             )
                         } else {
-                            Icon(
-                                imageVector = if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
-                                contentDescription = if (isPlaying) "Pausar" else "Play",
-                                tint = Color.White,
-                                modifier = Modifier.size(if (activeFullscreen) 34.dp else 32.dp)
-                            )
+                            AnimatedContent(
+                                targetState = isPlaying,
+                                transitionSpec = {
+                                    (scaleIn(initialScale = 0.65f, animationSpec = tween(140)) + fadeIn(tween(130))) togetherWith
+                                        (scaleOut(targetScale = 0.65f, animationSpec = tween(110)) + fadeOut(tween(100)))
+                                },
+                                label = "center_play_morph"
+                            ) { playing ->
+                                Icon(
+                                    imageVector = if (playing) Icons.Default.Pause else Icons.Default.PlayArrow,
+                                    contentDescription = if (playing) "Pausar" else "Play",
+                                    tint = Color.White,
+                                    modifier = Modifier.size(if (activeFullscreen) 34.dp else 32.dp)
+                                )
+                            }
                         }
                     }
-                    IconButton(
-                        onClick = { onSeekBy(10_000L); interactionTick++ },
+                    Box(
                         modifier = Modifier
                             .size(if (activeFullscreen) 52.dp else 44.dp)
                             .clip(CircleShape)
                             .background(Color(0x6608090D))
+                            .bounceClickable(pressedScale = 0.88f) {
+                                fwdKick++
+                                onSeekBy(10_000L)
+                                interactionTick++
+                            },
+                        contentAlignment = Alignment.Center
                     ) {
-                        Icon(Icons.Default.Forward10, contentDescription = "+10s", tint = Color.White, modifier = Modifier.size(if (activeFullscreen) 28.dp else 24.dp))
+                        Icon(
+                            Icons.Default.Forward10,
+                            contentDescription = "+10s",
+                            tint = Color.White,
+                            modifier = Modifier
+                                .size(if (activeFullscreen) 28.dp else 24.dp)
+                                .graphicsLayer { rotationZ = fwdRotation }
+                        )
                     }
                     if (state.isCastRemoteMode && nextEpisode != null) {
                         IconButton(
@@ -1350,6 +1466,9 @@ fun WatchPortraitDetailsColumn(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 16.dp)
+                    .animateContentSize(
+                        animationSpec = spring(dampingRatio = 0.85f, stiffness = Spring.StiffnessMediumLow)
+                    )
                     .clip(RoundedCornerShape(16.dp))
                     .clickable { descExpanded = !descExpanded }
             ) {
@@ -1453,13 +1572,23 @@ private fun WatchActionPill(
     highlighted: Boolean = false,
     onClick: () -> Unit
 ) {
+    val bgColor by animateColorAsState(
+        targetValue = if (highlighted) MediaTokens.AccentIndigo else MediaTokens.SurfaceCard,
+        animationSpec = tween(160),
+        label = "watch_pill_bg"
+    )
+    val borderColor by animateColorAsState(
+        targetValue = if (highlighted) MediaTokens.AccentIndigoBright else MediaTokens.BorderSubtle,
+        animationSpec = tween(160),
+        label = "watch_pill_border"
+    )
     Surface(
-        color = if (highlighted) MediaTokens.AccentIndigo else MediaTokens.SurfaceCard,
+        color = bgColor,
         shape = CircleShape,
-        border = BorderStroke(1.dp, if (highlighted) MediaTokens.AccentIndigoBright else MediaTokens.BorderSubtle),
+        border = BorderStroke(1.dp, borderColor),
         modifier = Modifier
             .clip(CircleShape)
-            .clickable(onClick = onClick)
+            .bounceClickable(pressedScale = 0.94f, onClick = onClick)
     ) {
         Row(
             modifier = Modifier.padding(horizontal = 13.dp, vertical = 8.dp),

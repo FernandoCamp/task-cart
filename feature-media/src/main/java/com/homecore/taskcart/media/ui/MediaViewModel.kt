@@ -826,25 +826,28 @@ class MediaViewModel(
                         var shouldSyncMeta = false
                         _uiState.update { cur ->
                             val prev = cur.remotePlaybackState
-                            val sameStream = prev?.streamUrl == incoming.streamUrl ||
-                                (incoming.titleId.isNotBlank() && prev?.titleId == incoming.titleId)
-                            var merged = if (incoming.durationMs <= 0L && sameStream && (prev?.durationMs ?: 0L) > 0L) {
-                                incoming.copy(durationMs = prev!!.durationMs)
-                            } else {
-                                incoming
-                            }
-                            if (cur.isCastRemoteMode && sameStream && prev != null && lastCastSeekAtMs > 0L) {
-                                val elapsed = android.os.SystemClock.elapsedRealtime() - lastCastSeekAtMs
-                                if (shouldIgnoreStaleCastSeekPosition(
-                                        incomingPosMs = merged.positionMs,
-                                        lastSeekTargetMs = lastCastSeekTargetMs,
-                                        lastSeekDirection = lastCastSeekDirection,
-                                        elapsedSinceSeekMs = elapsed
+                            var merged = incoming
+                            if (prev != null && (
+                                    prev.streamUrl == incoming.streamUrl ||
+                                        (incoming.titleId.isNotBlank() && prev.titleId == incoming.titleId)
                                     )
-                                ) {
-                                    merged = merged.copy(positionMs = prev.positionMs)
-                                } else {
-                                    clearCastSeekGuard()
+                            ) {
+                                if (incoming.durationMs <= 0L && prev.durationMs > 0L) {
+                                    merged = merged.copy(durationMs = prev.durationMs)
+                                }
+                                if (cur.isCastRemoteMode && lastCastSeekAtMs > 0L) {
+                                    val elapsed = android.os.SystemClock.elapsedRealtime() - lastCastSeekAtMs
+                                    if (shouldIgnoreStaleCastSeekPosition(
+                                            incomingPosMs = merged.positionMs,
+                                            lastSeekTargetMs = lastCastSeekTargetMs,
+                                            lastSeekDirection = lastCastSeekDirection,
+                                            elapsedSinceSeekMs = elapsed
+                                        )
+                                    ) {
+                                        merged = merged.copy(positionMs = prev.positionMs)
+                                    } else {
+                                        clearCastSeekGuard()
+                                    }
                                 }
                             }
                             if (shouldSyncCastPlaybackMetadata(cur, incoming)) {
@@ -2565,6 +2568,12 @@ class MediaViewModel(
 
     fun expandMiniPlayer() {
         _uiState.update { it.copy(isMiniPlayer = false, isFullscreenLandscape = false, screen = MediaScreen.PLAYER, errorMessage = null) }
+    }
+
+    fun onSystemPipDismissed() {
+        persistWatchProgress()
+        playerEngine.pause()
+        broadcastPlaybackState()
     }
 
     fun closeMiniPlayer() {

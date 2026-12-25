@@ -49,6 +49,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -138,47 +139,57 @@ fun MediaHomeScreen(
                     // Hero Spotlight (only on "all" overview)
                     if (isAll) {
                         item(key = "hero") {
-                            if (heroHistory != null) {
-                                val pct = if (heroHistory.durationMs > 0L) {
-                                    (heroHistory.positionMs.toFloat() / heroHistory.durationMs.toFloat()).coerceIn(0f, 1f)
-                                } else null
-                                val seLabel = if (heroHistory.season != null && heroHistory.episode != null) {
-                                    "T${heroHistory.season}E${heroHistory.episode}"
-                                } else null
-                                HeroSpotlightCard(
-                                    badge = "CONTINUAR ASSISTINDO",
-                                    title = heroHistory.title,
-                                    imageUrl = heroHistory.backdropUrl ?: heroHistory.posterUrl,
-                                    hasLandscapeBackdrop = !heroHistory.backdropUrl.isNullOrBlank(),
-                                    year = null,
-                                    mediaType = heroHistory.type,
-                                    rating = null,
-                                    seasonEpisodeLabel = seLabel,
-                                    progressFraction = pct,
-                                    overview = heroHistory.episodeTitle?.takeIf { it.isNotBlank() }
-                                        ?: "Retome exatamente de onde você parou.",
-                                    onPlayClick = { onOpenHistory(heroHistory) },
-                                    onDetailClick = {
-                                        onOpenTitleDetail(heroHistory.titleId, heroHistory.season, heroHistory.episode)
+                            Box(
+                                modifier = Modifier.graphicsLayer {
+                                    translationY = if (listState.firstVisibleItemIndex == 0) {
+                                        (listState.firstVisibleItemScrollOffset * 0.28f).coerceIn(0f, 180f)
+                                    } else {
+                                        0f
                                     }
-                                )
-                            } else if (heroCatalog != null) {
-                                HeroSpotlightCard(
-                                    badge = if (heroCatalog.type.equals("series", ignoreCase = true)) "SÉRIE EM DESTAQUE" else "FILME EM DESTAQUE",
-                                    title = heroCatalog.title,
-                                    imageUrl = heroCatalog.backdropUrl ?: heroCatalog.posterUrl,
-                                    hasLandscapeBackdrop = !heroCatalog.backdropUrl.isNullOrBlank(),
-                                    year = heroCatalog.year,
-                                    mediaType = heroCatalog.type,
-                                    rating = heroCatalog.rating,
-                                    seasonEpisodeLabel = null,
-                                    progressFraction = null,
-                                    overview = heroCatalog.overview,
-                                    onPlayClick = { onQuickPlayTitle(heroCatalog.id) },
-                                    onDetailClick = { onOpenTitleDetail(heroCatalog.id, null, null) }
-                                )
-                            } else {
-                                Spacer(Modifier.statusBarsPadding().height(64.dp))
+                                }
+                            ) {
+                                if (heroHistory != null) {
+                                    val pct = if (heroHistory.durationMs > 0L) {
+                                        (heroHistory.positionMs.toFloat() / heroHistory.durationMs.toFloat()).coerceIn(0f, 1f)
+                                    } else null
+                                    val seLabel = if (heroHistory.season != null && heroHistory.episode != null) {
+                                        "T${heroHistory.season}E${heroHistory.episode}"
+                                    } else null
+                                    HeroSpotlightCard(
+                                        badge = "CONTINUAR ASSISTINDO",
+                                        title = heroHistory.title,
+                                        imageUrl = heroHistory.backdropUrl ?: heroHistory.posterUrl,
+                                        hasLandscapeBackdrop = !heroHistory.backdropUrl.isNullOrBlank(),
+                                        year = null,
+                                        mediaType = heroHistory.type,
+                                        rating = null,
+                                        seasonEpisodeLabel = seLabel,
+                                        progressFraction = pct,
+                                        overview = heroHistory.episodeTitle?.takeIf { it.isNotBlank() }
+                                            ?: "Retome exatamente de onde você parou.",
+                                        onPlayClick = { onOpenHistory(heroHistory) },
+                                        onDetailClick = {
+                                            onOpenTitleDetail(heroHistory.titleId, heroHistory.season, heroHistory.episode)
+                                        }
+                                    )
+                                } else if (heroCatalog != null) {
+                                    HeroSpotlightCard(
+                                        badge = if (heroCatalog.type.equals("series", ignoreCase = true)) "SÉRIE EM DESTAQUE" else "FILME EM DESTAQUE",
+                                        title = heroCatalog.title,
+                                        imageUrl = heroCatalog.backdropUrl ?: heroCatalog.posterUrl,
+                                        hasLandscapeBackdrop = !heroCatalog.backdropUrl.isNullOrBlank(),
+                                        year = heroCatalog.year,
+                                        mediaType = heroCatalog.type,
+                                        rating = heroCatalog.rating,
+                                        seasonEpisodeLabel = null,
+                                        progressFraction = null,
+                                        overview = heroCatalog.overview,
+                                        onPlayClick = { onQuickPlayTitle(heroCatalog.id) },
+                                        onDetailClick = { onOpenTitleDetail(heroCatalog.id, null, null) }
+                                    )
+                                } else {
+                                    Spacer(Modifier.statusBarsPadding().height(64.dp))
+                                }
                             }
                         }
                     } else {
@@ -205,12 +216,14 @@ fun MediaHomeScreen(
                                 horizontalArrangement = Arrangement.spacedBy(12.dp)
                             ) {
                                 items(dedupedContinue, key = { "cw-${it.id.ifBlank { it.titleId }}" }) { entry ->
-                                    ContinueWatchingCard(
-                                        entry = entry,
-                                        onPlayClick = { onOpenHistory(entry) },
-                                        onDetailClick = { onOpenTitleDetail(entry.titleId, entry.season, entry.episode) },
-                                        onRemoveClick = { pendingRemoveEntry = entry }
-                                    )
+                                    Box(modifier = Modifier.animateItem()) {
+                                        ContinueWatchingCard(
+                                            entry = entry,
+                                            onPlayClick = { onOpenHistory(entry) },
+                                            onDetailClick = { onOpenTitleDetail(entry.titleId, entry.season, entry.episode) },
+                                            onRemoveClick = { pendingRemoveEntry = entry }
+                                        )
+                                    }
                                 }
                             }
                             Spacer(Modifier.height(14.dp))
@@ -238,7 +251,7 @@ fun MediaHomeScreen(
                                             rating = userStars?.toDouble()
                                         ),
                                         onClick = { onOpenTitleDetail(entry.titleId, entry.season, entry.episode) },
-                                        modifier = Modifier.width(122.dp)
+                                        modifier = Modifier.width(122.dp).animateItem()
                                     )
                                 }
                             }
@@ -467,7 +480,7 @@ private fun HorizontalPosterShelf(
             PosterCard(
                 item = item,
                 onClick = { onOpenTitle(item.id) },
-                modifier = Modifier.width(122.dp)
+                modifier = Modifier.width(122.dp).animateItem()
             )
         }
     }

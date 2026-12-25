@@ -4,6 +4,7 @@ import com.homecore.taskcart.media.MediaAuthProvider
 import com.homecore.taskcart.media.player.AudioTrackInfo
 import com.homecore.taskcart.media.player.SubtitleTrackInfo
 import java.io.IOException
+import java.util.Locale
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -408,7 +409,7 @@ class MediaApiClient(
                 infoHash = s.infoHash,
                 fileIdx = s.fileIdx,
                 quality = qualityParts.joinToString(" · ").ifBlank { null },
-                size = s.parsed?.sizeGb?.let { String.format("%.2f GB", it) },
+                size = s.parsed?.sizeGb?.let { String.format(Locale.US, "%.2f GB", it) },
                 seeders = s.seeders,
                 cached = s.cachedRd || !s.url.isNullOrBlank(),
                 source = s.indexer

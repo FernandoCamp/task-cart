@@ -1,5 +1,10 @@
 package com.homecore.taskcart.media.ui
 
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -54,6 +59,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -145,7 +151,16 @@ fun MediaDetailScreen(
                         model = detail.backdropUrl ?: detail.posterUrl,
                         contentDescription = detail.title,
                         contentScale = ContentScale.Crop,
-                        modifier = Modifier.fillMaxSize().background(MediaTokens.SurfaceLow)
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .graphicsLayer {
+                                translationY = if (detailListState.firstVisibleItemIndex == 0) {
+                                    (detailListState.firstVisibleItemScrollOffset * 0.28f).coerceIn(0f, 160f)
+                                } else {
+                                    0f
+                                }
+                            }
+                            .background(MediaTokens.SurfaceLow)
                     )
                     Box(
                         modifier = Modifier
@@ -238,7 +253,11 @@ fun MediaDetailScreen(
                             color = MediaTokens.TextSecondary,
                             maxLines = if (overviewExpanded) Int.MAX_VALUE else 3,
                             overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.clickable { overviewExpanded = !overviewExpanded }
+                            modifier = Modifier
+                                .animateContentSize(
+                                    animationSpec = spring(dampingRatio = 0.85f, stiffness = Spring.StiffnessMediumLow)
+                                )
+                                .clickable { overviewExpanded = !overviewExpanded }
                         )
                     }
 
@@ -379,21 +398,33 @@ fun MediaDetailScreen(
                         ) {
                             items(seasons, key = { "s-$it" }) { s ->
                                 val isSel = s == activeSeason
+                                val seasonBg by animateColorAsState(
+                                    targetValue = if (isSel) MediaTokens.AccentSoft else MediaTokens.SurfaceCard,
+                                    animationSpec = tween(160),
+                                    label = "season_bg_$s"
+                                )
+                                val seasonBorder by animateColorAsState(
+                                    targetValue = if (isSel) MediaTokens.AccentIndigoBright else MediaTokens.BorderSubtle,
+                                    animationSpec = tween(160),
+                                    label = "season_border_$s"
+                                )
+                                val seasonText by animateColorAsState(
+                                    targetValue = if (isSel) MediaTokens.AccentTint else MediaTokens.TextMuted,
+                                    animationSpec = tween(160),
+                                    label = "season_text_$s"
+                                )
                                 androidx.compose.material3.Surface(
-                                    color = if (isSel) MediaTokens.AccentSoft else MediaTokens.SurfaceCard,
+                                    color = seasonBg,
                                     shape = CircleShape,
-                                    border = BorderStroke(
-                                        1.dp,
-                                        if (isSel) MediaTokens.AccentIndigoBright else MediaTokens.BorderSubtle
-                                    ),
+                                    border = BorderStroke(1.dp, seasonBorder),
                                     modifier = Modifier
                                         .clip(CircleShape)
-                                        .clickable { activeSeason = s }
+                                        .bounceClickable(pressedScale = 0.94f) { activeSeason = s }
                                 ) {
                                     Text(
                                         text = "Temporada $s",
                                         style = MaterialTheme.typography.labelMedium,
-                                        color = if (isSel) MediaTokens.AccentTint else MediaTokens.TextMuted,
+                                        color = seasonText,
                                         modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)
                                     )
                                 }
@@ -414,7 +445,9 @@ fun MediaDetailScreen(
                         fallbackImageUrl = detail.backdropUrl ?: detail.posterUrl,
                         isCurrent = isCurrent,
                         onClick = { onPlayBest(ep) },
-                        modifier = Modifier.padding(horizontal = 18.dp, vertical = 5.dp)
+                        modifier = Modifier
+                            .padding(horizontal = 18.dp, vertical = 5.dp)
+                            .animateItem()
                     )
                 }
             }

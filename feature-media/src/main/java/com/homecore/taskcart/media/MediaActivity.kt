@@ -1,9 +1,11 @@
 package com.homecore.taskcart.media
 
 import android.app.PictureInPictureParams
+import android.app.RemoteAction
 import android.content.res.Configuration
+import android.graphics.Rect
+import android.graphics.drawable.Icon
 import android.os.Bundle
-import android.util.Rational
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
@@ -13,12 +15,15 @@ import androidx.activity.viewModels
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import com.homecore.taskcart.media.data.MediaApiClient
 import com.homecore.taskcart.media.data.MediaWsClient
 import com.homecore.taskcart.media.player.MediaPlaybackNotifier
 import com.homecore.taskcart.media.player.MpvPlayerEngine
 import com.homecore.taskcart.media.ui.MediaRootApp
+import com.homecore.taskcart.media.ui.MediaScreen
+import com.homecore.taskcart.media.ui.MediaUiState
 import com.homecore.taskcart.media.ui.MediaViewModel
 import kotlinx.coroutines.launch
 
@@ -26,6 +31,21 @@ class MediaActivity : ComponentActivity() {
 
     private var isInSystemPip by mutableStateOf(false)
     private var mediaNotifier: MediaPlaybackNotifier? = null
+    private var videoSourceRect: Rect? = null
+    private var lastPipSignature: PipSignature? = null
+
+    private data class PipSignature(
+        val autoEnter: Boolean,
+        val aspectNum: Int,
+        val aspectDen: Int,
+        val isPlaying: Boolean,
+        val title: String,
+        val subtitle: String,
+        val left: Int,
+        val top: Int,
+        val right: Int,
+        val bottom: Int
+    )
 
     private val mediaViewModel: MediaViewModel by viewModels {
         val provider = MediaRuntime.authProvider ?: object : MediaAuthProvider {
@@ -74,7 +94,7 @@ class MediaActivity : ComponentActivity() {
             mediaViewModel.uiState.collect { st ->
                 val snap = st.playerState
                 val active = (!snap.activeUrl.isNullOrBlank() || st.hasActiveCastPlayback) &&
-                    (st.screen == com.homecore.taskcart.media.ui.MediaScreen.PLAYER || st.isMiniPlayer || isInSystemPip)
+                    (st.screen == MediaScreen.PLAYER || st.isMiniPlayer || isInSystemPip)
                 val isPlaying = if (st.isCastRemoteMode) st.remotePlaybackState?.isPlaying == true else snap.isPlaying
 
                 // Keep screen awake whenever video is actively playing locally on the phone
@@ -103,6 +123,8 @@ class MediaActivity : ComponentActivity() {
                     durationMs = durMs,
                     speed = if (st.isCastRemoteMode) 1.0f else snap.speed
                 )
+
+                syncPipParams(st)
             }
         }
 
@@ -110,7 +132,13 @@ class MediaActivity : ComponentActivity() {
             MediaRootApp(
                 viewModel = mediaViewModel,
                 isInSystemPip = isInSystemPip,
-                onEnterPip = { enterPipIfPlaying(force = true) }
+                onEnterPip = { enterPipManual() },
+                onVideoStageBoundsChanged = { rect ->
+                    if (!isInSystemPip && videoSourceRect != rect) {
+                        videoSourceRect = Rect(rect)
+                        syncPipParams(mediaViewModel.uiState.value)
+                    }
+                }
             )
         }
     }
@@ -121,11 +149,20 @@ class MediaActivity : ComponentActivity() {
     ) {
         super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
         isInSystemPip = isInPictureInPictureMode
+        if (!isInPictureInPictureMode) {
+            if (!lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+                mediaViewModel.onSystemPipDismissed()
+            } else if (mediaViewModel.uiState.value.isMiniPlayer) {
+                mediaViewModel.expandMiniPlayer()
+            }
+        }
+        syncPipParams(mediaViewModel.uiState.value)
     }
 
     override fun onResume() {
         super.onResume()
         mediaViewModel.onAppForegrounded()
+        syncPipParams(mediaViewModel.uiState.value)
     }
 
     override fun onDestroy() {
@@ -134,29 +171,94 @@ class MediaActivity : ComponentActivity() {
         super.onDestroy()
     }
 
-    override fun onUserLeaveHint() {
-        super.onUserLeaveHint()
-        enterPipIfPlaying()
+    private fun buildPipParams(st: MediaUiState, includeAutoEnter: Boolean): PictureInPictureParams {
+        val snap = st.playerState
+        val aspect = clampPipAspectRatio(snap.videoWidth, snap.videoHeight)
+        val title = st.selectedTitle?.title ?: "HomeCore Media"
+        val subtitle = st.selectedEpisode?.let { "T${it.season}:E${it.episode} · ${it.title}" }.orEmpty()
+
+        val builder = PictureInPictureParams.Builder()
+            .setAspectRatio(aspect)
+            .setAutoEnterEnabled(includeAutoEnter)
+            .setSeamlessResizeEnabled(true)
+            .setTitle(title)
+            .setSubtitle(subtitle)
+
+        videoSourceRect?.takeIf { !it.isEmpty }?.let { rect ->
+            builder.setSourceRectHint(rect)
+        }
+
+        val notifier = mediaNotifier
+        if (notifier != null) {
+            val actions = listOf(
+                RemoteAction(
+                    Icon.createWithResource(applicationContext, android.R.drawable.ic_media_rew),
+                    "Voltar 10s",
+                    "Voltar 10 segundos",
+                    notifier.rewindPendingIntent()
+                ),
+                RemoteAction(
+                    Icon.createWithResource(
+                        applicationContext,
+                        if (snap.isPlaying) android.R.drawable.ic_media_pause else android.R.drawable.ic_media_play
+                    ),
+                    if (snap.isPlaying) "Pausar" else "Play",
+                    if (snap.isPlaying) "Pausar reprodução" else "Retomar reprodução",
+                    notifier.playPausePendingIntent(snap.isPlaying)
+                ),
+                RemoteAction(
+                    Icon.createWithResource(applicationContext, android.R.drawable.ic_media_ff),
+                    "Avançar 10s",
+                    "Avançar 10 segundos",
+                    notifier.forwardPendingIntent()
+                )
+            )
+            builder.setActions(actions)
+        }
+
+        return builder.build()
     }
 
-    private fun enterPipIfPlaying(force: Boolean = false) {
+    private fun syncPipParams(st: MediaUiState) {
+        val snap = st.playerState
+        val autoEnter = shouldAutoEnterPip(
+            screen = st.screen,
+            isMiniPlayer = st.isMiniPlayer,
+            isCastRemoteMode = st.isCastRemoteMode,
+            isPlaying = snap.isPlaying,
+            hasActiveUrl = !snap.activeUrl.isNullOrBlank()
+        )
+        val aspect = clampPipAspectRatio(snap.videoWidth, snap.videoHeight)
+        val title = st.selectedTitle?.title ?: "HomeCore Media"
+        val subtitle = st.selectedEpisode?.let { "T${it.season}:E${it.episode} · ${it.title}" }.orEmpty()
+        val rect = videoSourceRect
+        val sig = PipSignature(
+            autoEnter = autoEnter,
+            aspectNum = aspect.numerator,
+            aspectDen = aspect.denominator,
+            isPlaying = snap.isPlaying,
+            title = title,
+            subtitle = subtitle,
+            left = rect?.left ?: 0,
+            top = rect?.top ?: 0,
+            right = rect?.right ?: 0,
+            bottom = rect?.bottom ?: 0
+        )
+        if (sig == lastPipSignature) return
+        lastPipSignature = sig
+        runCatching { setPictureInPictureParams(buildPipParams(st, includeAutoEnter = autoEnter)) }
+    }
+
+    private fun enterPipManual() {
         val st = mediaViewModel.uiState.value
         if (st.isCastRemoteMode) return
         val snap = st.playerState
-        val playerOpen = st.screen == com.homecore.taskcart.media.ui.MediaScreen.PLAYER || st.isMiniPlayer
-        if (!playerOpen) return
-        if (!force && !snap.isPlaying) return
-        if (snap.activeUrl.isNullOrBlank()) return
-        val ratio = if (snap.videoWidth > 0 && snap.videoHeight > 0) {
-            Rational(snap.videoWidth, snap.videoHeight)
-        } else {
-            Rational(16, 9)
-        }
-        val params = PictureInPictureParams.Builder()
-            .setAspectRatio(ratio)
-            .build()
-        val entered = runCatching { enterPictureInPictureMode(params) }.getOrDefault(false)
-        if (entered || force) {
+        val playerOpen = st.screen == MediaScreen.PLAYER || st.isMiniPlayer
+        if (!playerOpen || snap.activeUrl.isNullOrBlank()) return
+        val entered = runCatching {
+            enterPictureInPictureMode(buildPipParams(st, includeAutoEnter = true))
+        }.getOrDefault(false)
+        if (!entered) {
             mediaViewModel.minimizeToMiniPlayer()
         }
     }

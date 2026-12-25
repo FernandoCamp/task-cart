@@ -12,7 +12,6 @@ import android.graphics.drawable.Icon
 import android.media.MediaMetadata
 import android.media.session.MediaSession
 import android.media.session.PlaybackState
-import android.os.Build
 import com.homecore.taskcart.media.MediaActivity
 
 /**
@@ -71,12 +70,7 @@ class MediaPlaybackNotifier(
             addAction(ACTION_STOP)
         }
         runCatching {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                context.registerReceiver(actionReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
-            } else {
-                @Suppress("UnspecifiedRegisterReceiverFlag")
-                context.registerReceiver(actionReceiver, filter)
-            }
+            context.registerReceiver(actionReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
             receiverRegistered = true
         }
     }
@@ -147,6 +141,13 @@ class MediaPlaybackNotifier(
             postNotification(title, subtitle, isPlaying)
         }
     }
+
+    fun rewindPendingIntent(): PendingIntent = actionPendingIntent(ACTION_REWIND, 101)
+
+    fun playPausePendingIntent(isPlaying: Boolean): PendingIntent =
+        actionPendingIntent(if (isPlaying) ACTION_PAUSE else ACTION_PLAY, 102)
+
+    fun forwardPendingIntent(): PendingIntent = actionPendingIntent(ACTION_FORWARD, 103)
 
     private fun actionPendingIntent(action: String, reqCode: Int): PendingIntent {
         val intent = Intent(action).setPackage(context.packageName)

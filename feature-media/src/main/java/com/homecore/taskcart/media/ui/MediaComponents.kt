@@ -1,8 +1,16 @@
 package com.homecore.taskcart.media.ui
 
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -59,8 +67,10 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -70,6 +80,7 @@ import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
@@ -95,12 +106,12 @@ import kotlin.math.roundToInt
 @Composable
 fun MediaBottomBar(
     current: MediaScreen,
-    activeDownloadCount: Int = 0,
     onHome: () -> Unit,
     onSearch: () -> Unit,
-    onDownloads: () -> Unit = {},
     onSettings: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    activeDownloadCount: Int = 0,
+    onDownloads: () -> Unit = {}
 ) {
     Surface(
         color = Color(0xF20A0B0F),
@@ -165,16 +176,34 @@ private fun MediaBottomNavItem(
 ) {
     val pillColor by animateColorAsState(
         targetValue = if (isSelected) MediaTokens.AccentSoft else Color.Transparent,
-        animationSpec = tween(durationMillis = 100),
+        animationSpec = tween(durationMillis = 150),
         label = "media_bnav_pill"
     )
-    val iconTint = if (isSelected) MediaTokens.AccentTint else MediaTokens.TextMuted
-    val labelColor = if (isSelected) MediaTokens.TextPrimary else MediaTokens.TextMuted
+    val pillWidth by animateDpAsState(
+        targetValue = if (isSelected) 56.dp else 0.dp,
+        animationSpec = MediaMotion.SpringDpSnappy,
+        label = "media_bnav_pill_w"
+    )
+    val iconScale by animateFloatAsState(
+        targetValue = if (isSelected) 1.1f else 1f,
+        animationSpec = MediaMotion.SpringSnappy,
+        label = "media_bnav_icon_scale"
+    )
+    val iconTint by animateColorAsState(
+        targetValue = if (isSelected) MediaTokens.AccentTint else MediaTokens.TextMuted,
+        animationSpec = tween(durationMillis = 150),
+        label = "media_bnav_icon_tint"
+    )
+    val labelColor by animateColorAsState(
+        targetValue = if (isSelected) MediaTokens.TextPrimary else MediaTokens.TextMuted,
+        animationSpec = tween(durationMillis = 150),
+        label = "media_bnav_label_color"
+    )
 
     Column(
         modifier = modifier
             .clip(RoundedCornerShape(12.dp))
-            .clickable(role = Role.Tab, onClick = onClick)
+            .bounceClickable(pressedScale = 0.92f, role = Role.Tab, onClick = onClick)
             .semantics { selected = isSelected }
             .padding(vertical = 3.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
@@ -183,16 +212,26 @@ private fun MediaBottomNavItem(
         Box(
             modifier = Modifier
                 .width(56.dp)
-                .height(28.dp)
-                .clip(CircleShape)
-                .background(pillColor),
+                .height(28.dp),
             contentAlignment = Alignment.Center
         ) {
+            Box(
+                modifier = Modifier
+                    .width(pillWidth)
+                    .height(28.dp)
+                    .clip(CircleShape)
+                    .background(pillColor)
+            )
             Icon(
                 imageVector = if (isSelected) selectedIcon else unselectedIcon,
                 contentDescription = null,
                 tint = iconTint,
-                modifier = Modifier.size(20.dp)
+                modifier = Modifier
+                    .size(20.dp)
+                    .graphicsLayer {
+                        scaleX = iconScale
+                        scaleY = iconScale
+                    }
             )
         }
         Text(
@@ -225,15 +264,23 @@ fun MediaCategoryChipRow(
                 animationSpec = tween(MediaTokens.ANIM_MS),
                 label = "chip_bg"
             )
-            val borderColor = if (isSelected) MediaTokens.AccentIndigoBright else MediaTokens.BorderSubtle
-            val textColor = if (isSelected) Color.White else MediaTokens.TextSecondary
+            val borderColor by animateColorAsState(
+                targetValue = if (isSelected) MediaTokens.AccentIndigoBright else MediaTokens.BorderSubtle,
+                animationSpec = tween(MediaTokens.ANIM_MS),
+                label = "chip_border"
+            )
+            val textColor by animateColorAsState(
+                targetValue = if (isSelected) Color.White else MediaTokens.TextSecondary,
+                animationSpec = tween(MediaTokens.ANIM_MS),
+                label = "chip_text"
+            )
             Surface(
                 color = bg,
                 shape = CircleShape,
                 border = BorderStroke(1.dp, borderColor),
                 modifier = Modifier
                     .clip(CircleShape)
-                    .clickable { onSelect(id) }
+                    .bounceClickable(pressedScale = 0.94f) { onSelect(id) }
             ) {
                 Text(
                     text = label,
@@ -250,9 +297,9 @@ fun MediaCategoryChipRow(
 @Composable
 fun SectionHeader(
     title: String,
+    modifier: Modifier = Modifier,
     actionLabel: String? = null,
-    onActionClick: (() -> Unit)? = null,
-    modifier: Modifier = Modifier
+    onActionClick: (() -> Unit)? = null
 ) {
     Row(
         modifier = modifier
@@ -466,6 +513,11 @@ fun ContinueWatchingCard(
     val progress = if (entry.durationMs > 0L) {
         (entry.positionMs.toFloat() / entry.durationMs.toFloat()).coerceIn(0f, 1f)
     } else 0f
+    val animatedProgress by animateFloatAsState(
+        targetValue = progress,
+        animationSpec = MediaMotion.SpringSmooth,
+        label = "cw_progress"
+    )
     val remaining = formatRemainingLabel(entry.positionMs, entry.durationMs)
 
     Column(
@@ -474,7 +526,7 @@ fun ContinueWatchingCard(
             .clip(RoundedCornerShape(14.dp))
             .background(MediaTokens.SurfaceLow)
             .border(1.dp, MediaTokens.BorderSubtle, RoundedCornerShape(14.dp))
-            .clickable(onClick = onPlayClick)
+            .bounceClickable(pressedScale = 0.97f, onClick = onPlayClick)
     ) {
         Box(
             modifier = Modifier
@@ -547,7 +599,7 @@ fun ContinueWatchingCard(
             ) {
                 Box(
                     modifier = Modifier
-                        .fillMaxWidth(progress)
+                        .fillMaxWidth(animatedProgress)
                         .fillMaxHeight()
                         .background(MediaTokens.AccentIndigoBright)
                 )
@@ -599,7 +651,7 @@ fun PosterCard(
     Column(
         modifier = modifier
             .clip(RoundedCornerShape(12.dp))
-            .clickable(onClick = onClick)
+            .bounceClickable(pressedScale = 0.96f, onClick = onClick)
     ) {
         Box(
             modifier = Modifier
@@ -687,17 +739,23 @@ fun EpisodeCard(
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val bgColor by animateColorAsState(
+        targetValue = if (isCurrent) MediaTokens.AccentSoft else MediaTokens.SurfaceLow,
+        animationSpec = tween(180),
+        label = "ep_bg"
+    )
+    val borderColor by animateColorAsState(
+        targetValue = if (isCurrent) MediaTokens.AccentIndigoBright else MediaTokens.BorderSubtle,
+        animationSpec = tween(180),
+        label = "ep_border"
+    )
     Row(
         modifier = modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(14.dp))
-            .background(if (isCurrent) MediaTokens.AccentSoft else MediaTokens.SurfaceLow)
-            .border(
-                1.dp,
-                if (isCurrent) MediaTokens.AccentIndigoBright else MediaTokens.BorderSubtle,
-                RoundedCornerShape(14.dp)
-            )
-            .clickable(onClick = onClick)
+            .background(bgColor)
+            .border(1.dp, borderColor, RoundedCornerShape(14.dp))
+            .bounceClickable(pressedScale = 0.97f, onClick = onClick)
             .padding(10.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp)
@@ -764,8 +822,8 @@ fun YoutubeSeekBar(
     positionMs: Long,
     durationMs: Long,
     onSeekTo: (Long) -> Unit,
-    onScrubChange: (Boolean, Long) -> Unit = { _, _ -> },
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    onScrubChange: (Boolean, Long) -> Unit = { _, _ -> }
 ) {
     val haptic = LocalHapticFeedback.current
     val density = LocalDensity.current
@@ -780,12 +838,12 @@ fun YoutubeSeekBar(
 
     val trackHeight by animateDpAsState(
         targetValue = if (isDragging) 6.dp else 3.5.dp,
-        animationSpec = tween(100),
+        animationSpec = MediaMotion.SpringDpSnappy,
         label = "seek_track_h"
     )
     val thumbSize by animateDpAsState(
         targetValue = if (isDragging) 16.dp else 12.dp,
-        animationSpec = tween(100),
+        animationSpec = MediaMotion.SpringDpSnappy,
         label = "seek_thumb_sz"
     )
 
@@ -832,16 +890,20 @@ fun YoutubeSeekBar(
         val thumbOffsetPx = (activeFraction * widthPx - with(density) { thumbSize.toPx() } / 2f)
             .coerceIn(0f, (widthPx - with(density) { thumbSize.toPx() }).coerceAtLeast(0f))
 
-        if (isDragging && durationMs > 0L) {
-            val tipWidthPx = with(density) { 58.dp.toPx() }
-            val tipX = (activeFraction * widthPx - tipWidthPx / 2f).coerceIn(0f, (widthPx - tipWidthPx).coerceAtLeast(0f))
+        val tipWidthPx = with(density) { 58.dp.toPx() }
+        val tipX = (activeFraction * widthPx - tipWidthPx / 2f).coerceIn(0f, (widthPx - tipWidthPx).coerceAtLeast(0f))
+        AnimatedVisibility(
+            visible = isDragging && durationMs > 0L,
+            enter = fadeIn(tween(110)) + scaleIn(initialScale = 0.85f, animationSpec = tween(120)),
+            exit = fadeOut(tween(100)) + scaleOut(targetScale = 0.85f, animationSpec = tween(100)),
+            modifier = Modifier
+                .align(Alignment.TopStart)
+                .offset { IntOffset(tipX.roundToInt(), with(density) { (-28).dp.toPx() }.roundToInt()) }
+        ) {
             Surface(
                 color = MediaTokens.SurfaceHigh,
                 shape = RoundedCornerShape(8.dp),
-                border = BorderStroke(1.dp, MediaTokens.BorderStrong),
-                modifier = Modifier
-                    .align(Alignment.TopStart)
-                    .offset { IntOffset(tipX.roundToInt(), with(density) { (-28).dp.toPx() }.roundToInt()) }
+                border = BorderStroke(1.dp, MediaTokens.BorderStrong)
             ) {
                 Text(
                     text = formatMediaTime((activeFraction * durationMs).toLong()),
@@ -1074,6 +1136,16 @@ fun StarRatingBar(
     onClear: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val haptic = LocalHapticFeedback.current
+    var bouncedStar by remember { mutableIntStateOf(0) }
+    var bounceTick by remember { mutableIntStateOf(0) }
+    LaunchedEffect(bounceTick) {
+        if (bouncedStar != 0) {
+            kotlinx.coroutines.delay(140L)
+            bouncedStar = 0
+        }
+    }
+
     Surface(
         color = MediaTokens.SurfaceLow,
         shape = RoundedCornerShape(14.dp),
@@ -1094,11 +1166,19 @@ fun StarRatingBar(
                     color = Color.White,
                     fontWeight = FontWeight.SemiBold
                 )
-                Text(
-                    text = starRatingLabel(rating),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = if (rating != null) MediaTokens.Warning else MediaTokens.TextMuted
-                )
+                AnimatedContent(
+                    targetState = rating,
+                    transitionSpec = {
+                        fadeIn(tween(140)) togetherWith fadeOut(tween(100))
+                    },
+                    label = "star_label"
+                ) { r ->
+                    Text(
+                        text = starRatingLabel(r),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (r != null) MediaTokens.Warning else MediaTokens.TextMuted
+                    )
+                }
             }
             Row(
                 verticalAlignment = Alignment.CenterVertically,
@@ -1106,8 +1186,21 @@ fun StarRatingBar(
             ) {
                 for (star in 1..5) {
                     val selected = rating != null && star <= rating
+                    val tint by animateColorAsState(
+                        targetValue = if (selected) MediaTokens.Warning else Color(0x44FFFFFF),
+                        animationSpec = tween(150),
+                        label = "star_tint_$star"
+                    )
+                    val scale by animateFloatAsState(
+                        targetValue = if (bouncedStar == star) 1.28f else if (selected) 1.06f else 1f,
+                        animationSpec = MediaMotion.SpringSnappy,
+                        label = "star_scale_$star"
+                    )
                     IconButton(
                         onClick = {
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            bouncedStar = star
+                            bounceTick++
                             if (rating == star) onClear() else onRate(star)
                         },
                         modifier = Modifier.size(34.dp)
@@ -1115,8 +1208,13 @@ fun StarRatingBar(
                         Icon(
                             imageVector = Icons.Filled.Star,
                             contentDescription = "$star estrelas",
-                            tint = if (selected) MediaTokens.Warning else Color(0x44FFFFFF),
-                            modifier = Modifier.size(22.dp)
+                            tint = tint,
+                            modifier = Modifier
+                                .size(22.dp)
+                                .graphicsLayer {
+                                    scaleX = scale
+                                    scaleY = scale
+                                }
                         )
                     }
                 }

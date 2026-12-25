@@ -8,7 +8,7 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
-import android.os.Build
+import android.graphics.drawable.Icon
 import android.os.IBinder
 import com.homecore.taskcart.media.MediaActivity
 import java.util.Locale
@@ -56,15 +56,11 @@ class MediaDownloadService : Service() {
                     queuedCount = queuedCount
                 )
                 runCatching {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                        startForeground(
-                            PROGRESS_NOTIFICATION_ID,
-                            notification,
-                            ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
-                        )
-                    } else {
-                        startForeground(PROGRESS_NOTIFICATION_ID, notification)
-                    }
+                    startForeground(
+                        PROGRESS_NOTIFICATION_ID,
+                        notification,
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+                    )
                 }.onFailure {
                     // Fallback if OS denied foreground promotion from background state.
                     runCatching { notificationManager.notify(PROGRESS_NOTIFICATION_ID, notification) }
@@ -213,7 +209,7 @@ class MediaDownloadService : Service() {
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
             val cancelAction = Notification.Action.Builder(
-                android.R.drawable.ic_menu_close_clear_cancel,
+                Icon.createWithResource(context, android.R.drawable.ic_menu_close_clear_cancel),
                 "Cancelar",
                 cancelPi
             ).build()

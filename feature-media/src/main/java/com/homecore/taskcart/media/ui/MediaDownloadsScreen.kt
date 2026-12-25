@@ -1,5 +1,7 @@
 package com.homecore.taskcart.media.ui
 
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -184,11 +186,13 @@ fun MediaDownloadsScreen(
                 }
                 items(activeItems, key = { "act-${it.id}" }) { item ->
                     val queuePos = activeItems.indexOfFirst { it.id == item.id } + 1
-                    ActiveDownloadCard(
-                        item = item,
-                        queuePosition = queuePos,
-                        onCancel = { onCancelDownload(item.id) }
-                    )
+                    Box(modifier = Modifier.animateItem()) {
+                        ActiveDownloadCard(
+                            item = item,
+                            queuePosition = queuePos,
+                            onCancel = { onCancelDownload(item.id) }
+                        )
+                    }
                 }
             }
 
@@ -203,12 +207,14 @@ fun MediaDownloadsScreen(
                     )
                 }
                 items(completedItems, key = { "done-${it.id}" }) { item ->
-                    CompletedDownloadCard(
-                        item = item,
-                        onPlay = { onPlayOffline(item) },
-                        onOpenDetail = { onOpenTitleDetail(item.titleId, item.season, item.episode) },
-                        onDelete = { pendingDelete = item }
-                    )
+                    Box(modifier = Modifier.animateItem()) {
+                        CompletedDownloadCard(
+                            item = item,
+                            onPlay = { onPlayOffline(item) },
+                            onOpenDetail = { onOpenTitleDetail(item.titleId, item.season, item.episode) },
+                            onDelete = { pendingDelete = item }
+                        )
+                    }
                 }
             }
 
@@ -223,11 +229,13 @@ fun MediaDownloadsScreen(
                     )
                 }
                 items(failedItems, key = { "fail-${it.id}" }) { item ->
-                    FailedDownloadCard(
-                        item = item,
-                        onRetry = { onRetryDownload(item.id) },
-                        onDelete = { pendingDelete = item }
-                    )
+                    Box(modifier = Modifier.animateItem()) {
+                        FailedDownloadCard(
+                            item = item,
+                            onRetry = { onRetryDownload(item.id) },
+                            onDelete = { pendingDelete = item }
+                        )
+                    }
                 }
             }
 
@@ -355,8 +363,13 @@ private fun ActiveDownloadCard(
 
         if (isDownloading) {
             if (item.expectedBytes > 0L) {
+                val smoothProgress by animateFloatAsState(
+                    targetValue = item.progressFraction.coerceIn(0f, 1f),
+                    animationSpec = tween(280),
+                    label = "dl_progress_${item.id}"
+                )
                 LinearProgressIndicator(
-                    progress = { item.progressFraction },
+                    progress = { smoothProgress },
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(5.dp)
