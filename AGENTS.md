@@ -8,9 +8,10 @@ Guia de contexto, arquitetura e sincronização para agentes trabalhando no repo
 - **Nome do App**: **TaskCart** (`com.homecore.taskcart`)
 - **Plataforma**: Android Nativo (Kotlin, Jetpack Compose, Material Design 3 + Tema Hearth)
 - **SDK / Build**:
-  - `compileSdk = 36`, `targetSdk = 36`, `minSdk = 26`
+  - `compileSdk = 36`, `targetSdk = 36`, `minSdk = 35` (alvo Galaxy S26 / Android 15+)
   - Gradle `8.14.3` + AGP `8.13.1` + Kotlin `2.0.21` + Compose BOM `2024.10.01`
-  - Dependências principais: Navigation Compose, DataStore Preferences, WorkManager (`work-runtime-ktx`), AndroidX Browser (Custom Tabs PKCE SSO), OkHttp, Kotlinx Serialization, Coil Compose.
+  - Módulos Gradle: `:app` (TaskCart) e `:feature-media` (HomeCore Media — streaming)
+  - Dependências principais: Navigation Compose, DataStore Preferences, WorkManager (`work-runtime-ktx`), AndroidX Browser (Custom Tabs PKCE SSO), OkHttp, Kotlinx Serialization, Coil Compose, Jetpack Glance (`1.1.1`), `dev.jdtech.mpv:libmpv:0.5.1` (`arm64-v8a`).
 - **Arquitetura**: MVVM (`TaskCartViewModel` + `TaskCartUiState`), camada `TaskCartRepository` (`NetworkTaskCartRepository`), cliente HTTP `TaskCartApiClient`, persistência local `SessionPreferences`, agendador `WorkManagerReminderScheduler` e localização em segundo plano (`SupermarketLocationWorker`).
 
 ---
@@ -109,4 +110,20 @@ $env:ANDROID_HOME = "C:\Users\ferna\AppData\Local\Android\Sdk"
 - O app instalado no celular verifica automaticamente em foreground ao abrir e via `WorkManager` a cada 6h, baixa para `cacheDir/updates/`, valida o SHA-256, solicita permissão de fontes desconhecidas se necessário e abre o instalador (sem loop na mesma sessão).
 - **Regra Obrigatória — Sempre Publicar a Release**: ao concluir qualquer alteração de código no app (funcionalidade, correção ou ajuste visual) e após validar com `./gradlew testDebugUnitTest compileDebugKotlin`, o agente **DEVE** commitar as mudanças e publicar uma nova release automaticamente com `./scripts/release.sh --version <próxima versão>` (incrementando o patch, ex.: `1.0.5` → `1.0.6`), sem esperar o usuário pedir. Ao final, informar o link, o `versionCode` e o SHA-256 da release.
 - **Fallback CI**: `.github/workflows/release.yml` também publica automaticamente ao dar push em tags `v*` ou via `workflow_dispatch`.
+- **Atenção (`--skip-git-push`):** **NUNCA** rodar `gh release create vX.Y.Z` (via `--skip-git-push`) antes de fazer commit e push na `master`, pois a tag criada aponta para o commit antigo e o GitHub Actions sobrescreve o APK e o `version.json` da release com o `versionCode` antigo!
+- **Versão em Ajustes:** `SettingsScreen.kt` exibe `Versão do app` (`v${BuildConfig.VERSION_NAME}` / `Build ${BuildConfig.VERSION_CODE}`).
+
+---
+
+## 7. Módulo `:feature-media` (HomeCore Media)
+- **Isolamento de UI/Task:** `MediaActivity` usa `android:taskAffinity="com.homecore.taskcart.media"`, `launchMode="singleTask"`, `supportsPictureInPicture="true"`, exposta via `<activity-alias>` `com.homecore.taskcart.MediaLauncherAlias` (**HomeCore Media**) e App Widget Jetpack Glance (`MediaContinueWidgetReceiver`).
+- **Auth compartilhada:** `TaskCartApplication` injeta `MediaRuntime.authProvider` lendo `SessionPreferences` (`taskcart_prefs`).
+- **Player Nativo (`libmpv`):** usa **`dev.jdtech.mpv:libmpv:0.5.1`** (pure Java JNI, `minCompileSdk=1`, compatível com Kotlin `2.0.21` e `compileSdk 36`; a `1.1.0` exige Kotlin `2.2` + `compileSdk 37`!). Configurado com `vo=gpu-next`, `hwdec=mediacodec`, `gpu-context=android`, `ao=audiotrack,opensles`, `sub-delay` ao vivo e `SurfaceView` via `AndroidView`.
+- **Contrato REST alinhado ao `HomeCore` (`MediaApiClient.kt`):**
+  - `GET /api/media/continue`, `PUT /api/media/history`
+  - `GET /api/media/search`, `GET /api/media/titles/{imdb_id}`
+  - `GET /api/media/streams?imdb_id=...`, `POST /api/media/resolve` (aceita links `RD+` diretos em `stream.url`)
+  - `GET /api/media/subtitles?imdb_id=...`, `GET/PATCH /api/media/config`
+  - Guarda explícita contra respostas `text/html` (evita despejar `index.html` do SPA no popup em caso de rota inválida).
+
 
