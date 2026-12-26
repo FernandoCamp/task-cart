@@ -105,7 +105,7 @@ class MediaWsClient(
     private val authProvider: MediaAuthProvider,
     val deviceId: String = "mobile-${UUID.randomUUID().toString().take(8)}",
     private val httpClient: OkHttpClient = OkHttpClient.Builder()
-        .pingInterval(20, TimeUnit.SECONDS)
+        .pingInterval(15, TimeUnit.SECONDS)
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(0, TimeUnit.MILLISECONDS)
         .build(),
@@ -123,6 +123,8 @@ class MediaWsClient(
     private val _events = MutableSharedFlow<MediaWsEvent>(extraBufferCapacity = 32)
     val events: SharedFlow<MediaWsEvent> = _events.asSharedFlow()
 
+    var onTelemetry: ((level: String, category: String, event: String, message: String?, context: Map<String, Any?>) -> Unit)? = null
+
     @Volatile
     private var webSocket: WebSocket? = null
 
@@ -135,6 +137,9 @@ class MediaWsClient(
 
     @Volatile
     private var waitingForBackoff = false
+
+    @Volatile
+    private var lastIncomingAtMs: Long = 0L
 
     internal fun isCurrentSocketGeneration(callbackGen: Long): Boolean =
         connectionGeneration.get() == callbackGen
@@ -163,6 +168,29 @@ class MediaWsClient(
         reconnectJob?.cancel()
         reconnectJob = scope.launch {
             openSocket()
+        }
+    }
+
+    fun sendPing(): Boolean {
+        return send(
+            MediaWsEnvelope(
+                type = "ping",
+                deviceId = deviceId,
+                role = "mobile",
+                timestamp = System.currentTimeMillis()
+            )
+        )
+    }
+
+    fun ensureAlive(maxIdleMs: Long = 25_000L) {
+        shouldReconnect = true
+        val idleMs = if (lastIncomingAtMs > 0L) System.currentTimeMillis() - lastIncomingAtMs else 0L
+        if (!_connected.value || webSocket == null || waitingForBackoff) {
+            connect(force = true)
+            return
+        }
+        if (idleMs > maxIdleMs || !sendPing()) {
+            connect(force = true)
         }
     }
 
@@ -269,11 +297,13 @@ class MediaWsClient(
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 if (!isCurrentSocketGeneration(gen)) return
                 reconnectAttempt = 0
+                lastIncomingAtMs = System.currentTimeMillis()
                 _connected.value = true
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
                 if (!isCurrentSocketGeneration(gen)) return
+                lastIncomingAtMs = System.currentTimeMillis()
                 handleIncoming(text)
             }
 
@@ -289,6 +319,15 @@ class MediaWsClient(
                     this@MediaWsClient.webSocket = null
                 }
                 _connected.value = false
+                if (code != 1000) {
+                    onTelemetry?.invoke(
+                        "warn",
+                        "ws",
+                        "ws_closed",
+                        "WS closed ($code): $reason",
+                        mapOf("code" to code, "attempt" to reconnectAttempt)
+                    )
+                }
                 scheduleReconnect()
             }
 
@@ -298,6 +337,13 @@ class MediaWsClient(
                     this@MediaWsClient.webSocket = null
                 }
                 _connected.value = false
+                onTelemetry?.invoke(
+                    "warn",
+                    "ws",
+                    "ws_failure",
+                    t.message ?: "WebSocket failure",
+                    mapOf("code" to response?.code, "attempt" to reconnectAttempt)
+                )
                 scheduleReconnect()
             }
         })
@@ -420,6 +466,7 @@ class MediaWsClient(
                         joined = false
                     )
                 }
+                "pong" -> null
                 else -> MediaWsEvent.Raw(envelope)
             }
         }.getOrElse { MediaWsEvent.Raw(envelope) }

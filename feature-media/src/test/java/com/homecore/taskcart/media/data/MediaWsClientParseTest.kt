@@ -224,4 +224,9 @@ class MediaWsClientParseTest {
         assertEquals(0, ws.currentReconnectAttempt())
         ws.disconnect()
     }
+
+    @Test
+    fun ignoresPongControlFrame() {
+        assertEquals(null, client.parseIncomingEvent("""{"type":"pong"}"""))
+    }
 }

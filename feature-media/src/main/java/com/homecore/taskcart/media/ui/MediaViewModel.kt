@@ -18,6 +18,7 @@ import com.homecore.taskcart.media.data.MediaStream
 import com.homecore.taskcart.media.data.MediaSubtitle
 import com.homecore.taskcart.media.data.MediaSubtitleSyncRequest
 import com.homecore.taskcart.media.data.MediaTasteProfile
+import com.homecore.taskcart.media.data.MediaTelemetryClient
 import com.homecore.taskcart.media.data.MediaTitleDetail
 import com.homecore.taskcart.media.data.MediaTitleSummary
 import com.homecore.taskcart.media.data.MediaWsClient
@@ -248,8 +249,8 @@ internal fun isTvPlaybackStale(
     lastTvStateAtMs: Long,
     lastHandoffAtMs: Long,
     nowMs: Long,
-    staleThresholdMs: Long = 12_000L,
-    handoffGraceMs: Long = 12_000L
+    staleThresholdMs: Long = 25_000L,
+    handoffGraceMs: Long = 25_000L
 ): Boolean {
     if (!isCastRemoteMode || !isPlaying) return false
     if (lastHandoffAtMs > 0L && (nowMs - lastHandoffAtMs) < handoffGraceMs) return false
@@ -257,6 +258,15 @@ internal fun isTvPlaybackStale(
     if (lastTvStateAtMs <= 0L) return false
     return (nowMs - lastTvStateAtMs) >= staleThresholdMs
 }
+
+internal fun shouldTearDownCastOnFailure(consecutiveFailures: Int, threshold: Int = 3): Boolean =
+    consecutiveFailures >= threshold
+
+internal fun shouldRouteHardwareVolumeToTv(
+    isCastRemoteMode: Boolean,
+    tvOnline: Boolean,
+    hasLocalPlayback: Boolean
+): Boolean = isCastRemoteMode || (tvOnline && !hasLocalPlayback)
 
 internal fun shouldSyncCastPlaybackMetadata(state: MediaUiState, incoming: PlaybackStatePayload): Boolean {
     if (!state.isCastRemoteMode || incoming.titleId.isBlank()) return false
@@ -298,7 +308,8 @@ internal fun scoreSubtitleCompat(sub: MediaSubtitle, videoFilename: String?): In
 class MediaViewModel(
     private val api: MediaApiClient,
     private val wsClient: MediaWsClient,
-    val playerEngine: MediaPlayerEngine
+    val playerEngine: MediaPlayerEngine,
+    private val telemetry: MediaTelemetryClient? = null
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(MediaUiState())
@@ -329,6 +340,17 @@ class MediaViewModel(
     private var lastCastSeekDirection: Int = 0
     private var reconcileTvJob: Job? = null
     private var castProbeJob: Job? = null
+    private var tvDisconnectGraceJob: Job? = null
+    private var consecutiveReconcileFailures: Int = 0
+    private var consecutiveMissingTvCount: Int = 0
+    private var consecutiveIdleTvCount: Int = 0
+    private var userExplicitlyDisconnectedCast: Boolean = false
+    private var wasAutoDisconnectedFromCast: Boolean = false
+    private var lastTvVolumeSentAtMs: Long = 0L
+    private var playbackLoadAtMs: Long = 0L
+    private var playbackStartedReported: Boolean = false
+    private var bufferingStartedAtMs: Long = 0L
+    private var lastPlayerStatusReported: String? = null
 
     private fun clearCastSeekGuard() {
         lastCastSeekAtMs = 0L
@@ -354,11 +376,25 @@ class MediaViewModel(
     )
 
     init {
+        wsClient.onTelemetry = { level, category, event, message, context ->
+            telemetry?.record(
+                level = level,
+                category = category,
+                event = event,
+                imdbId = _uiState.value.selectedTitle?.id,
+                message = message,
+                context = context
+            )
+        }
         observeWs()
         observePlayer()
         observeRemoteTicker()
         wsClient.connect()
         loadHome()
+    }
+
+    fun flushTelemetry() {
+        telemetry?.flushAsync()
     }
 
     fun initPlayer(context: Context) {
@@ -435,14 +471,18 @@ class MediaViewModel(
                         nowMs = now
                     )
                     if (stale) {
+                        if (!st.wsConnected) {
+                            wsClient.connect()
+                        }
                         if (st.castStatusMessage.isNullOrBlank()) {
+                            val msg = if (!st.wsConnected) "Reconectando à TV..." else "Verificando conexão com a TV..."
                             _uiState.update { cur ->
                                 if (cur.isCastRemoteMode && cur.castStatusMessage.isNullOrBlank()) {
-                                    cur.copy(castStatusMessage = "Verificando conexão com a TV...")
+                                    cur.copy(castStatusMessage = msg)
                                 } else cur
                             }
                         }
-                        if (now - lastStaleReconcileAtMs >= 12_000L) {
+                        if (now - lastStaleReconcileAtMs >= 10_000L) {
                             lastStaleReconcileAtMs = now
                             reconcileTvState(silentIfIdle = false)
                         }
@@ -466,6 +506,13 @@ class MediaViewModel(
     }
 
     private fun handleTvDisconnected(reason: String) {
+        telemetry?.record(
+            level = "warn",
+            category = "cast",
+            event = "tv_disconnected",
+            imdbId = _uiState.value.selectedTitle?.id,
+            message = reason
+        )
         lastTvStateReceivedAtMs = 0L
         clearCastSeekGuard()
         _uiState.update { cur ->
@@ -497,6 +544,12 @@ class MediaViewModel(
         infoMsg: String? = null
     ) {
         playerEngine.stop()
+        tvDisconnectGraceJob?.cancel()
+        consecutiveReconcileFailures = 0
+        consecutiveMissingTvCount = 0
+        consecutiveIdleTvCount = 0
+        userExplicitlyDisconnectedCast = false
+        wasAutoDisconnectedFromCast = false
         val now = android.os.SystemClock.elapsedRealtime()
         lastTvStateReceivedAtMs = now
         lastStaleReconcileAtMs = now
@@ -549,9 +602,7 @@ class MediaViewModel(
     }
 
     fun onAppForegrounded() {
-        if (!wsClient.connected.value) {
-            wsClient.connect()
-        }
+        wsClient.ensureAlive()
         reconcileTvState(silentIfIdle = true)
     }
 
@@ -560,19 +611,42 @@ class MediaViewModel(
         reconcileTvJob = viewModelScope.launch {
             val devicesRes = runCatching { api.getDevices() }
             if (devicesRes.isFailure) {
+                consecutiveReconcileFailures += 1
+                wsClient.ensureAlive()
                 if (!silentIfIdle && _uiState.value.isCastRemoteMode) {
-                    handleTvDisconnected("TV Samsung dessincronizada ou desconectada")
+                    if (shouldTearDownCastOnFailure(consecutiveReconcileFailures)) {
+                        wasAutoDisconnectedFromCast = true
+                        handleTvDisconnected("TV Samsung dessincronizada ou desconectada")
+                    } else {
+                        _uiState.update { cur ->
+                            if (cur.isCastRemoteMode) cur.copy(castStatusMessage = "Reconectando à TV...") else cur
+                        }
+                    }
                 }
                 return@launch
             }
+            consecutiveReconcileFailures = 0
             val now = android.os.SystemClock.elapsedRealtime()
-            val inHandoffGrace = lastCastHandoffAtMs > 0L && (now - lastCastHandoffAtMs) < 20_000L
+            val inHandoffGrace = lastCastHandoffAtMs > 0L && (now - lastCastHandoffAtMs) < 25_000L
             val tv = devicesRes.getOrDefault(emptyList()).firstOrNull(::isTvDeviceInfo)
             val tvPlayback = tv?.playback?.takeIf(::hasActiveTvPlayback)
 
             if (tv != null) {
+                consecutiveMissingTvCount = 0
+                tvDisconnectGraceJob?.cancel()
                 lastTvStateReceivedAtMs = now
                 var shouldSyncMeta = false
+                if (tvPlayback != null) {
+                    consecutiveIdleTvCount = 0
+                    val stNow = _uiState.value
+                    if (wasAutoDisconnectedFromCast && !userExplicitlyDisconnectedCast &&
+                        !stNow.isCastRemoteMode && stNow.playerState.activeUrl.isNullOrBlank()
+                    ) {
+                        wasAutoDisconnectedFromCast = false
+                        adoptTvPlayback(tvPlayback, openPlayer = false, infoMsg = "Reconectado à TV Samsung")
+                        return@launch
+                    }
+                }
                 _uiState.update { cur ->
                     if (tvPlayback != null) {
                         if (shouldSyncCastPlaybackMetadata(cur, tvPlayback)) {
@@ -586,21 +660,34 @@ class MediaViewModel(
                             castStatusMessage = if (cur.isCastRemoteMode) null else cur.castStatusMessage
                         )
                     } else if (cur.isCastRemoteMode && cur.castStreamUrl != null && !inHandoffGrace) {
-                        cur.copy(
-                            tvOnline = true,
-                            remotePlaybackState = null,
-                            castStreamUrl = null,
-                            castStatusMessage = null,
-                            castAudioTracks = emptyList(),
-                            castEmbeddedSubTracks = emptyList(),
-                            castSelectedAudioTrackId = null,
-                            castActiveEmbeddedSubId = null,
-                            infoMessage = "Reprodução encerrada na TV"
-                        )
+                        consecutiveIdleTvCount += 1
+                        if (consecutiveIdleTvCount >= 2) {
+                            cur.copy(
+                                tvOnline = true,
+                                remotePlaybackState = null,
+                                castStreamUrl = null,
+                                castStatusMessage = null,
+                                castAudioTracks = emptyList(),
+                                castEmbeddedSubTracks = emptyList(),
+                                castSelectedAudioTrackId = null,
+                                castActiveEmbeddedSubId = null,
+                                infoMessage = "Reprodução encerrada na TV"
+                            )
+                        } else {
+                            viewModelScope.launch {
+                                delay(3_500L)
+                                if (_uiState.value.isCastRemoteMode && consecutiveIdleTvCount == 1) {
+                                    reconcileTvState(silentIfIdle = false)
+                                }
+                            }
+                            cur.copy(tvOnline = true)
+                        }
                     } else {
                         cur.copy(
                             tvOnline = true,
-                            castStatusMessage = if (cur.isCastRemoteMode && !inHandoffGrace && cur.castStatusMessage == "Verificando conexão com a TV...") null else cur.castStatusMessage
+                            castStatusMessage = if (cur.isCastRemoteMode && !inHandoffGrace &&
+                                (cur.castStatusMessage == "Verificando conexão com a TV..." || cur.castStatusMessage == "Reconectando à TV...")
+                            ) null else cur.castStatusMessage
                         )
                     }
                 }
@@ -609,7 +696,22 @@ class MediaViewModel(
                 }
             } else {
                 if (_uiState.value.isCastRemoteMode && !inHandoffGrace) {
-                    handleTvDisconnected("TV Samsung desconectada")
+                    consecutiveMissingTvCount += 1
+                    if (consecutiveMissingTvCount >= 2) {
+                        wasAutoDisconnectedFromCast = true
+                        handleTvDisconnected("TV Samsung desconectada")
+                    } else {
+                        _uiState.update { cur ->
+                            if (cur.isCastRemoteMode) cur.copy(castStatusMessage = "Reconectando à TV...") else cur
+                        }
+                        tvDisconnectGraceJob?.cancel()
+                        tvDisconnectGraceJob = viewModelScope.launch {
+                            delay(5_000L)
+                            if (_uiState.value.isCastRemoteMode && consecutiveMissingTvCount == 1) {
+                                reconcileTvState(silentIfIdle = false)
+                            }
+                        }
+                    }
                 } else {
                     _uiState.update { it.copy(tvOnline = false, remotePlaybackState = null) }
                 }
@@ -739,6 +841,12 @@ class MediaViewModel(
         val clampedStart = startPositionMs.coerceAtLeast(0L)
         playerEngine.stop()
         clearCastSeekGuard()
+        tvDisconnectGraceJob?.cancel()
+        consecutiveReconcileFailures = 0
+        consecutiveMissingTvCount = 0
+        consecutiveIdleTvCount = 0
+        userExplicitlyDisconnectedCast = false
+        wasAutoDisconnectedFromCast = false
         lastCastHandoffAtMs = android.os.SystemClock.elapsedRealtime()
         val handoffPayload = HandoffRequestPayload(
             target = "tv",
@@ -780,6 +888,14 @@ class MediaViewModel(
             }.onFailure { err ->
                 val sentViaWs = wsClient.sendHandoffRequest(handoffPayload, targetDeviceId = targetDeviceId)
                 if (!sentViaWs) {
+                    telemetry?.record(
+                        level = "error",
+                        category = "cast",
+                        event = "handoff_error",
+                        imdbId = title?.id,
+                        message = err.message ?: "sem conexão",
+                        context = mapOf("stage" to "http_and_ws_failed")
+                    )
                     _uiState.update { cur ->
                         if (!cur.isCastRemoteMode) return@update cur
                         cur.copy(
@@ -855,12 +971,33 @@ class MediaViewModel(
                         if (event.role.equals("tv", ignoreCase = true) || event.deviceId.contains("tv", ignoreCase = true)) {
                             val now = android.os.SystemClock.elapsedRealtime()
                             if (event.joined) {
+                                tvDisconnectGraceJob?.cancel()
+                                consecutiveMissingTvCount = 0
+                                consecutiveReconcileFailures = 0
                                 lastTvStateReceivedAtMs = now
-                                _uiState.update { it.copy(tvOnline = true) }
+                                _uiState.update { cur ->
+                                    cur.copy(
+                                        tvOnline = true,
+                                        castStatusMessage = if (cur.castStatusMessage == "Reconectando à TV...") null else cur.castStatusMessage
+                                    )
+                                }
                             } else {
-                                val inHandoffGrace = lastCastHandoffAtMs > 0L && (now - lastCastHandoffAtMs) < 6_000L
+                                val inHandoffGrace = lastCastHandoffAtMs > 0L && (now - lastCastHandoffAtMs) < 15_000L
                                 if (!inHandoffGrace) {
-                                    handleTvDisconnected("TV Samsung desconectada")
+                                    if (_uiState.value.isCastRemoteMode) {
+                                        _uiState.update { cur ->
+                                            if (cur.isCastRemoteMode) cur.copy(castStatusMessage = "Reconectando à TV...") else cur
+                                        }
+                                        tvDisconnectGraceJob?.cancel()
+                                        tvDisconnectGraceJob = viewModelScope.launch {
+                                            delay(10_000L)
+                                            if (_uiState.value.isCastRemoteMode) {
+                                                reconcileTvState(silentIfIdle = false)
+                                            }
+                                        }
+                                    } else {
+                                        _uiState.update { it.copy(tvOnline = false) }
+                                    }
                                 }
                             }
                         }
@@ -868,9 +1005,13 @@ class MediaViewModel(
                     is MediaWsEvent.PlaybackState -> {
                         if (event.fromDeviceId == wsClient.deviceId) return@collect
                         val incoming = event.state
+                        tvDisconnectGraceJob?.cancel()
+                        consecutiveReconcileFailures = 0
+                        consecutiveMissingTvCount = 0
+                        consecutiveIdleTvCount = 0
                         lastTvStateReceivedAtMs = android.os.SystemClock.elapsedRealtime()
                         if (incoming.streamUrl.isNullOrBlank()) {
-                            if (android.os.SystemClock.elapsedRealtime() - lastCastHandoffAtMs < 4_000L) {
+                            if (android.os.SystemClock.elapsedRealtime() - lastCastHandoffAtMs < 15_000L) {
                                 return@collect
                             }
                             _uiState.update { cur ->
@@ -885,6 +1026,13 @@ class MediaViewModel(
                                     infoMessage = if (endedOnTv) "Reprodução encerrada na TV" else cur.infoMessage
                                 )
                             }
+                            return@collect
+                        }
+                        if (wasAutoDisconnectedFromCast && !userExplicitlyDisconnectedCast &&
+                            !_uiState.value.isCastRemoteMode && _uiState.value.playerState.activeUrl.isNullOrBlank()
+                        ) {
+                            wasAutoDisconnectedFromCast = false
+                            adoptTvPlayback(incoming, openPlayer = false, infoMsg = "Reconectado à TV Samsung")
                             return@collect
                         }
                         var shouldSyncMeta = false
@@ -942,6 +1090,13 @@ class MediaViewModel(
                         }
                     }
                     is MediaWsEvent.HandoffError -> {
+                        telemetry?.record(
+                            level = "warn",
+                            category = "cast",
+                            event = "handoff_error",
+                            imdbId = _uiState.value.selectedTitle?.id,
+                            message = event.error
+                        )
                         _uiState.update { cur ->
                             cur.copy(
                                 castStatusMessage = null,
@@ -977,6 +1132,13 @@ class MediaViewModel(
                     is MediaWsEvent.SubtitleSyncResult -> {
                         val err = event.result.error
                         if (!err.isNullOrBlank()) {
+                            telemetry?.record(
+                                level = "warn",
+                                category = "subtitle",
+                                event = "subtitle_sync_error",
+                                imdbId = _uiState.value.selectedTitle?.id,
+                                message = err
+                            )
                             _uiState.update {
                                 it.copy(
                                     isSyncingSub = false,
@@ -1041,12 +1203,68 @@ class MediaViewModel(
         viewModelScope.launch {
             playerEngine.state.collect { snapshot ->
                 _uiState.update { it.copy(playerState = snapshot) }
+                val curTitleId = _uiState.value.selectedTitle?.id
+                val nowElapsed = android.os.SystemClock.elapsedRealtime()
+                if (!playbackStartedReported && playbackLoadAtMs > 0L &&
+                    snapshot.isPlaying && !snapshot.isBuffering && snapshot.positionMs > 0L
+                ) {
+                    playbackStartedReported = true
+                    telemetry?.record(
+                        level = "info",
+                        category = "playback",
+                        event = "playback_started",
+                        imdbId = curTitleId,
+                        valueMs = (nowElapsed - playbackLoadAtMs).toDouble().coerceAtLeast(0.0),
+                        context = mapOf(
+                            "width" to snapshot.videoWidth,
+                            "height" to snapshot.videoHeight
+                        )
+                    )
+                }
+                if (snapshot.isBuffering && playbackStartedReported && bufferingStartedAtMs == 0L) {
+                    bufferingStartedAtMs = nowElapsed
+                } else if (!snapshot.isBuffering && bufferingStartedAtMs > 0L) {
+                    val stallMs = nowElapsed - bufferingStartedAtMs
+                    bufferingStartedAtMs = 0L
+                    if (stallMs >= 400L) {
+                        telemetry?.record(
+                            level = "warn",
+                            category = "playback",
+                            event = "buffering_stall",
+                            imdbId = curTitleId,
+                            valueMs = stallMs.toDouble(),
+                            context = mapOf("position_ms" to snapshot.positionMs)
+                        )
+                    }
+                }
+                val statusMsg = snapshot.statusMessage
+                if (!statusMsg.isNullOrBlank() && statusMsg != lastPlayerStatusReported &&
+                    (statusMsg.startsWith("Erro") || statusMsg.startsWith("Falha"))
+                ) {
+                    lastPlayerStatusReported = statusMsg
+                    telemetry?.record(
+                        level = "error",
+                        category = "playback",
+                        event = "mpv_error",
+                        imdbId = curTitleId,
+                        message = statusMsg
+                    )
+                } else if (statusMsg.isNullOrBlank()) {
+                    lastPlayerStatusReported = null
+                }
                 // If a resumed saved direct URL failed (e.g., expired RD link), fall back once to streams_cache.
                 if (resumingFromSavedUrl && !resumeFallbackAttempted &&
                     snapshot.statusMessage?.startsWith("Falha ao abrir") == true
                 ) {
                     resumingFromSavedUrl = false
                     resumeFallbackAttempted = true
+                    telemetry?.record(
+                        level = "warn",
+                        category = "stream",
+                        event = "saved_stream_fallback",
+                        imdbId = curTitleId,
+                        message = "Saved direct URL failed; falling back to streams cache"
+                    )
                     _uiState.update { it.copy(infoMessage = "Link salvo expirou — buscando fonte em cache...") }
                     playBestStream(resumeFallbackEpisode, startPositionMs = resumeFallbackStartMs)
                 }
@@ -1894,6 +2112,14 @@ class MediaViewModel(
             }.onSuccess { resolved ->
                 val directUrl = api.resolveDirectStreamUrl(resolved.url)
                 if (isTorrentioPlaceholderUrl(directUrl)) {
+                    telemetry?.record(
+                        level = "warn",
+                        category = "stream",
+                        event = "torrentio_placeholder_skipped",
+                        imdbId = title?.id,
+                        message = "Torrentio placeholder video skipped",
+                        context = mapOf("has_fallback" to fallbackCandidates.isNotEmpty())
+                    )
                     if (fallbackCandidates.isNotEmpty()) {
                         playStream(
                             stream = fallbackCandidates.first(),
@@ -2014,6 +2240,10 @@ class MediaViewModel(
                     }
                 }
                 val audioPriority = buildAudioPriorityList(title?.originalLanguage)
+                playbackLoadAtMs = android.os.SystemClock.elapsedRealtime()
+                playbackStartedReported = false
+                bufferingStartedAtMs = 0L
+                lastPlayerStatusReported = null
                 playerEngine.setPreferredAudioLangs(audioPriority)
                 playerEngine.load(directUrl, headers = resolved.headers, startPositionMs = startPositionMs.coerceAtLeast(0L))
                 playerEngine.setSubtitleUrl(localSubPath)
@@ -2159,24 +2389,48 @@ class MediaViewModel(
         }
     }
 
+    fun adjustTvVolume(up: Boolean) {
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (now - lastTvVolumeSentAtMs < 100L) return
+        lastTvVolumeSentAtMs = now
+        val key = if (up) "KEY_VOLUP" else "KEY_VOLDOWN"
+        viewModelScope.launch {
+            runCatching { api.sendTvKey(key) }.onFailure { err ->
+                telemetry?.record(
+                    level = "warn",
+                    category = "cast",
+                    event = "tv_volume_error",
+                    imdbId = _uiState.value.selectedTitle?.id,
+                    message = err.message ?: "Failed to send $key",
+                    context = mapOf("key" to key)
+                )
+            }
+        }
+    }
+
     fun activateCastMode() {
+        tvDisconnectGraceJob?.cancel()
+        userExplicitlyDisconnectedCast = false
+        wasAutoDisconnectedFromCast = false
+        consecutiveReconcileFailures = 0
+        consecutiveMissingTvCount = 0
+        consecutiveIdleTvCount = 0
         if (!wsClient.connected.value) {
             wsClient.connect()
         }
+        val currentBefore = _uiState.value
+        val activeLocalUrl = currentBefore.playerState.activeUrl?.takeIf { it.isNotBlank() }
+        if (activeLocalUrl != null) {
+            handoffLocalPlaybackToTv(currentBefore, activeLocalUrl)
+            return
+        }
         viewModelScope.launch {
-            // TV-first: always check what the TV is already playing before handing off from phone.
+            // Not playing locally: adopt active TV playback if present.
             val devices = runCatching { api.getDevices() }.getOrDefault(emptyList())
             val tv = devices.firstOrNull(::isTvDeviceInfo)
             val tvPlayback = tv?.playback?.takeIf(::hasActiveTvPlayback)
             if (tvPlayback != null) {
                 adoptTvPlayback(tvPlayback, openPlayer = true)
-                return@launch
-            }
-
-            val current = _uiState.value
-            val activeLocalUrl = current.playerState.activeUrl?.takeIf { it.isNotBlank() }
-            if (activeLocalUrl != null) {
-                handoffLocalPlaybackToTv(current, activeLocalUrl)
                 return@launch
             }
 
@@ -2329,6 +2583,9 @@ class MediaViewModel(
     }
 
     fun resumeCastOnPhone() {
+        userExplicitlyDisconnectedCast = true
+        wasAutoDisconnectedFromCast = false
+        tvDisconnectGraceJob?.cancel()
         val current = _uiState.value
         val url = current.castStreamUrl ?: current.remotePlaybackState?.streamUrl
         val pos = current.remotePlaybackState?.positionMs ?: 0L
@@ -2370,6 +2627,9 @@ class MediaViewModel(
     }
 
     fun stopTvPlayback() {
+        userExplicitlyDisconnectedCast = true
+        wasAutoDisconnectedFromCast = false
+        tvDisconnectGraceJob?.cancel()
         val current = _uiState.value
         castProbeJob?.cancel()
         clearCastSeekGuard()
@@ -2406,6 +2666,9 @@ class MediaViewModel(
     }
 
     fun disconnectCastKeepTvPlaying() {
+        userExplicitlyDisconnectedCast = true
+        wasAutoDisconnectedFromCast = false
+        tvDisconnectGraceJob?.cancel()
         val current = _uiState.value
         castProbeJob?.cancel()
         clearCastSeekGuard()
@@ -3360,6 +3623,13 @@ class MediaViewModel(
                     )
                 )
             }.onFailure { err ->
+                telemetry?.record(
+                    level = "warn",
+                    category = "subtitle",
+                    event = "subtitle_sync_error",
+                    imdbId = _uiState.value.selectedTitle?.id,
+                    message = err.message ?: "Auto-Sync erro"
+                )
                 _uiState.update { it.copy(isSyncingSub = false, errorMessage = "Auto-Sync erro: ${err.message}") }
             }
         }
@@ -3434,6 +3704,7 @@ class MediaViewModel(
 
     override fun onCleared() {
         persistWatchProgress()
+        telemetry?.close()
         wsClient.disconnect()
         playerEngine.release()
         super.onCleared()
@@ -3442,11 +3713,12 @@ class MediaViewModel(
     class Factory(
         private val api: MediaApiClient,
         private val wsClient: MediaWsClient,
-        private val playerEngine: MediaPlayerEngine
+        private val playerEngine: MediaPlayerEngine,
+        private val telemetry: MediaTelemetryClient? = null
     ) : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>): T {
-            return MediaViewModel(api, wsClient, playerEngine) as T
+            return MediaViewModel(api, wsClient, playerEngine, telemetry) as T
         }
     }
 }

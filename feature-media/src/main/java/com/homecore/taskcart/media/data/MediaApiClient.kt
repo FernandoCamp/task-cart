@@ -188,6 +188,32 @@ private data class BackendHandoffAck(
     val dispatched: String = ""
 )
 
+@Serializable
+data class TelemetryEventPayload(
+    val source: String = "android",
+    val level: String = "info",
+    val category: String,
+    val event: String,
+    @SerialName("ts_ms") val tsMs: Long? = null,
+    @SerialName("device_id") val deviceId: String? = null,
+    @SerialName("session_id") val sessionId: String? = null,
+    @SerialName("app_version") val appVersion: String? = null,
+    @SerialName("imdb_id") val imdbId: String? = null,
+    @SerialName("value_ms") val valueMs: Double? = null,
+    val message: String? = null,
+    val context: JsonObject = JsonObject(emptyMap())
+)
+
+@Serializable
+private data class TelemetryBatchPayload(
+    val events: List<TelemetryEventPayload>
+)
+
+@Serializable
+private data class BackendTvKeyRequest(
+    val key: String
+)
+
 class MediaApiClient(
     private val authProvider: MediaAuthProvider,
     val httpClient: OkHttpClient = OkHttpClient.Builder()
@@ -292,6 +318,25 @@ class MediaApiClient(
             bodyJson = "{}"
         )
         parseRecommendations(body)
+    }
+
+    suspend fun postTelemetryEvents(events: List<TelemetryEventPayload>) = withContext(Dispatchers.IO) {
+        if (events.isEmpty()) return@withContext
+        val payload = json.encodeToString(TelemetryBatchPayload(events.take(50)))
+        execute(
+            path = "/api/media/telemetry",
+            method = "POST",
+            bodyJson = payload
+        )
+    }
+
+    suspend fun sendTvKey(key: String) = withContext(Dispatchers.IO) {
+        val payload = json.encodeToString(BackendTvKeyRequest(key = key.trim().uppercase()))
+        execute(
+            path = "/api/tv/key",
+            method = "POST",
+            bodyJson = payload
+        )
     }
 
     private fun parseRecommendations(body: String): MediaRecommendationsResponse {

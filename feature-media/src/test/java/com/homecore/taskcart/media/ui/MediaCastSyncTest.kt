@@ -58,7 +58,7 @@ class MediaCastSyncTest {
                 nowMs = 50_000L
             )
         )
-        // Stale (>= 12s without update during active playback)
+        // Stale (>= 25s without update during active playback)
         assertTrue(
             isTvPlaybackStale(
                 isCastRemoteMode = true,
@@ -66,10 +66,21 @@ class MediaCastSyncTest {
                 wsConnected = true,
                 lastTvStateAtMs = 10_000L,
                 lastHandoffAtMs = 0L,
-                nowMs = 22_000L
+                nowMs = 35_000L
             )
         )
-        // Disconnected WS outside handoff grace window
+        // Fresh enough under 25s threshold
+        assertFalse(
+            isTvPlaybackStale(
+                isCastRemoteMode = true,
+                isPlaying = true,
+                wsConnected = true,
+                lastTvStateAtMs = 10_000L,
+                lastHandoffAtMs = 0L,
+                nowMs = 28_000L
+            )
+        )
+        // Disconnected WS outside handoff grace window (25s)
         assertTrue(
             isTvPlaybackStale(
                 isCastRemoteMode = true,
@@ -77,8 +88,26 @@ class MediaCastSyncTest {
                 wsConnected = false,
                 lastTvStateAtMs = 20_000L,
                 lastHandoffAtMs = 0L,
-                nowMs = 21_000L
+                nowMs = 26_000L
             )
         )
+    }
+
+    @Test
+    fun `shouldTearDownCastOnFailure requires consecutive failures`() {
+        assertFalse(shouldTearDownCastOnFailure(0))
+        assertFalse(shouldTearDownCastOnFailure(1))
+        assertFalse(shouldTearDownCastOnFailure(2))
+        assertTrue(shouldTearDownCastOnFailure(3))
+        assertTrue(shouldTearDownCastOnFailure(5))
+    }
+
+    @Test
+    fun `shouldRouteHardwareVolumeToTv routes correctly`() {
+        assertTrue(shouldRouteHardwareVolumeToTv(isCastRemoteMode = true, tvOnline = false, hasLocalPlayback = false))
+        assertTrue(shouldRouteHardwareVolumeToTv(isCastRemoteMode = true, tvOnline = true, hasLocalPlayback = true))
+        assertTrue(shouldRouteHardwareVolumeToTv(isCastRemoteMode = false, tvOnline = true, hasLocalPlayback = false))
+        assertFalse(shouldRouteHardwareVolumeToTv(isCastRemoteMode = false, tvOnline = true, hasLocalPlayback = true))
+        assertFalse(shouldRouteHardwareVolumeToTv(isCastRemoteMode = false, tvOnline = false, hasLocalPlayback = false))
     }
 }

@@ -39,6 +39,7 @@ data class SubtitleTrackInfo(
 data class PlayerSnapshot(
     val isReady: Boolean = false,
     val isPlaying: Boolean = false,
+    val isBuffering: Boolean = false,
     val positionMs: Long = 0L,
     val durationMs: Long = 0L,
     val videoWidth: Int = 0,
@@ -271,6 +272,7 @@ class MpvPlayerEngine(
             MPVLib.observeProperty("time-pos", MPVLib.MPV_FORMAT_DOUBLE)
             MPVLib.observeProperty("duration", MPVLib.MPV_FORMAT_DOUBLE)
             MPVLib.observeProperty("pause", MPVLib.MPV_FORMAT_FLAG)
+            MPVLib.observeProperty("paused-for-cache", MPVLib.MPV_FORMAT_FLAG)
             MPVLib.observeProperty("eof-reached", MPVLib.MPV_FORMAT_FLAG)
             MPVLib.observeProperty("video-params/w", MPVLib.MPV_FORMAT_INT64)
             MPVLib.observeProperty("video-params/h", MPVLib.MPV_FORMAT_INT64)
@@ -409,6 +411,7 @@ class MpvPlayerEngine(
         }
         _state.value = _state.value.copy(
             isPlaying = false,
+            isBuffering = false,
             activeUrl = null,
             positionMs = 0L,
             durationMs = 0L,
@@ -669,6 +672,7 @@ class MpvPlayerEngine(
     override fun eventProperty(property: String, value: Boolean) {
         when (property) {
             "pause" -> _state.value = _state.value.copy(isPlaying = !value)
+            "paused-for-cache" -> _state.value = _state.value.copy(isBuffering = value)
             "eof-reached" -> {
                 if (value && fileLoaded) {
                     val cur = _state.value
@@ -751,7 +755,7 @@ class MpvPlayerEngine(
                 awaitingStartFile = false
                 fileLoaded = false
                 clearSeekTracking()
-                _state.value = _state.value.copy(statusMessage = null)
+                _state.value = _state.value.copy(isBuffering = false, statusMessage = null)
             }
             MPVLib.MPV_EVENT_FILE_LOADED -> {
                 awaitingStartFile = false
@@ -830,6 +834,7 @@ class MpvPlayerEngine(
                     cur.positionMs >= (cur.durationMs * 90L) / 100L
                 _state.value = cur.copy(
                     isPlaying = false,
+                    isBuffering = false,
                     positionMs = if (reachedEndNaturally) cur.durationMs else cur.positionMs,
                     eofReached = reachedEndNaturally || cur.eofReached,
                     statusMessage = if (!wasLoaded && cur.activeUrl != null && cur.durationMs <= 0L) {

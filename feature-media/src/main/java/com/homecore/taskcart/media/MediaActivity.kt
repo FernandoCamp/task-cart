@@ -6,6 +6,7 @@ import android.content.res.Configuration
 import android.graphics.Rect
 import android.graphics.drawable.Icon
 import android.os.Bundle
+import android.view.KeyEvent
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
@@ -56,10 +57,18 @@ class MediaActivity : ComponentActivity() {
                 )
             }
         }
+        val api = MediaApiClient(provider)
+        val ws = MediaWsClient(provider)
+        val telemetry = com.homecore.taskcart.media.data.MediaTelemetryClient.create(
+            api = api,
+            deviceId = ws.deviceId,
+            appVersion = "android-taskcart"
+        )
         MediaViewModel.Factory(
-            api = MediaApiClient(provider),
-            wsClient = MediaWsClient(provider),
-            playerEngine = MpvPlayerEngine()
+            api = api,
+            wsClient = ws,
+            playerEngine = MpvPlayerEngine(),
+            telemetry = telemetry
         )
     }
 
@@ -164,6 +173,29 @@ class MediaActivity : ComponentActivity() {
         isInSystemPip = isInPictureInPictureMode
         mediaViewModel.onAppForegrounded()
         syncPipParams(mediaViewModel.uiState.value)
+    }
+
+    override fun onStop() {
+        mediaViewModel.flushTelemetry()
+        super.onStop()
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (event.keyCode == KeyEvent.KEYCODE_VOLUME_UP || event.keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) {
+            val st = mediaViewModel.uiState.value
+            val routeToTv = com.homecore.taskcart.media.ui.shouldRouteHardwareVolumeToTv(
+                isCastRemoteMode = st.isCastRemoteMode,
+                tvOnline = st.tvOnline,
+                hasLocalPlayback = !st.playerState.activeUrl.isNullOrBlank()
+            )
+            if (routeToTv) {
+                if (event.action == KeyEvent.ACTION_DOWN) {
+                    mediaViewModel.adjustTvVolume(up = event.keyCode == KeyEvent.KEYCODE_VOLUME_UP)
+                }
+                return true
+            }
+        }
+        return super.dispatchKeyEvent(event)
     }
 
     override fun onDestroy() {
