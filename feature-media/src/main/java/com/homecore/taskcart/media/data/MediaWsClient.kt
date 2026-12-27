@@ -113,7 +113,8 @@ class MediaWsClient(
         ignoreUnknownKeys = true
         encodeDefaults = true
         explicitNulls = false
-    }
+    },
+    private val isNetworkAvailable: () -> Boolean = { true }
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -141,6 +142,9 @@ class MediaWsClient(
     @Volatile
     private var lastIncomingAtMs: Long = 0L
 
+    @Volatile
+    private var lastFailureTelemetryAtMs: Long = 0L
+
     internal fun isCurrentSocketGeneration(callbackGen: Long): Boolean =
         connectionGeneration.get() == callbackGen
 
@@ -158,10 +162,24 @@ class MediaWsClient(
 
     internal fun currentReconnectAttempt(): Int = reconnectAttempt
 
+    internal fun markFailureTelemetryEmittedForTest(tsMs: Long) {
+        lastFailureTelemetryAtMs = tsMs
+    }
+
+    internal fun shouldEmitFailureTelemetry(
+        attempt: Int,
+        nowMs: Long,
+        online: Boolean,
+        active: Boolean
+    ): Boolean {
+        if (!active || !online || attempt < 2) return false
+        return lastFailureTelemetryAtMs == 0L || (nowMs - lastFailureTelemetryAtMs) >= 60_000L
+    }
+
     fun connect(force: Boolean = false) {
         shouldReconnect = true
-        if (!force && (webSocket != null || (reconnectJob?.isActive == true && !waitingForBackoff))) return
-        if (force || waitingForBackoff) {
+        if (!force && (webSocket != null || reconnectJob?.isActive == true)) return
+        if (force) {
             reconnectAttempt = 0
         }
         waitingForBackoff = false
@@ -194,10 +212,23 @@ class MediaWsClient(
         }
     }
 
+    fun pauseForBackground() {
+        shouldReconnect = false
+        waitingForBackoff = false
+        connectionGeneration.incrementAndGet()
+        reconnectJob?.cancel()
+        reconnectJob = null
+        val previous = webSocket
+        webSocket = null
+        previous?.close(1000, "App backgrounded")
+        _connected.value = false
+    }
+
     fun disconnect() {
         shouldReconnect = false
         waitingForBackoff = false
         reconnectAttempt = 0
+        lastFailureTelemetryAtMs = 0L
         connectionGeneration.incrementAndGet()
         reconnectJob?.cancel()
         reconnectJob = null
@@ -267,6 +298,10 @@ class MediaWsClient(
     }
 
     private suspend fun openSocket() {
+        if (!isNetworkAvailable()) {
+            scheduleReconnect()
+            return
+        }
         val creds = authProvider.getCredentials()
         val httpBase = creds.serverUrl.trimEnd('/')
         val wsUrl = httpBase
@@ -297,6 +332,7 @@ class MediaWsClient(
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 if (!isCurrentSocketGeneration(gen)) return
                 reconnectAttempt = 0
+                lastFailureTelemetryAtMs = 0L
                 lastIncomingAtMs = System.currentTimeMillis()
                 _connected.value = true
             }
@@ -337,13 +373,17 @@ class MediaWsClient(
                     this@MediaWsClient.webSocket = null
                 }
                 _connected.value = false
-                onTelemetry?.invoke(
-                    "warn",
-                    "ws",
-                    "ws_failure",
-                    t.message ?: "WebSocket failure",
-                    mapOf("code" to response?.code, "attempt" to reconnectAttempt)
-                )
+                val nowMs = System.currentTimeMillis()
+                if (shouldEmitFailureTelemetry(reconnectAttempt, nowMs, isNetworkAvailable(), shouldReconnect)) {
+                    lastFailureTelemetryAtMs = nowMs
+                    onTelemetry?.invoke(
+                        "warn",
+                        "ws",
+                        "ws_failure",
+                        t.message ?: "WebSocket failure",
+                        mapOf("code" to response?.code, "attempt" to reconnectAttempt)
+                    )
+                }
                 scheduleReconnect()
             }
         })

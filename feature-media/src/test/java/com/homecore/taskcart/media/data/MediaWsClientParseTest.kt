@@ -205,7 +205,7 @@ class MediaWsClientParseTest {
     }
 
     @Test
-    fun connectCancelsPendingBackoffAndResetsAttempt() {
+    fun connectNonForcePreservesPendingBackoff() {
         val ws = MediaWsClient(
             authProvider = object : MediaAuthProvider {
                 override suspend fun getCredentials() = MediaAuthCredentials(
@@ -220,9 +220,72 @@ class MediaWsClientParseTest {
         assertEquals(5, ws.currentReconnectAttempt())
 
         ws.connect(force = false)
+        assertTrue(ws.isWaitingForBackoff())
+        assertEquals(5, ws.currentReconnectAttempt())
+        ws.disconnect()
+    }
+
+    @Test
+    fun connectForceCancelsPendingBackoffAndResetsAttempt() {
+        val ws = MediaWsClient(
+            authProvider = object : MediaAuthProvider {
+                override suspend fun getCredentials() = MediaAuthCredentials(
+                    serverUrl = "not-a-valid-url",
+                    token = "test-token"
+                )
+            },
+            deviceId = "mobile-backoff-force-test"
+        )
+        ws.markWaitingForBackoffForTest(active = true, attempt = 5)
+        assertTrue(ws.isWaitingForBackoff())
+        assertEquals(5, ws.currentReconnectAttempt())
+
+        ws.connect(force = true)
         assertFalse(ws.isWaitingForBackoff())
         assertEquals(0, ws.currentReconnectAttempt())
         ws.disconnect()
+    }
+
+    @Test
+    fun pauseForBackgroundClearsBackoffAndInvalidatesGeneration() {
+        val ws = MediaWsClient(
+            authProvider = object : MediaAuthProvider {
+                override suspend fun getCredentials() = MediaAuthCredentials(
+                    serverUrl = "http://192.168.0.56:8090",
+                    token = "test-token"
+                )
+            },
+            deviceId = "mobile-bg-test"
+        )
+        assertTrue(ws.isCurrentSocketGeneration(0L))
+        ws.markWaitingForBackoffForTest(active = true, attempt = 3)
+        ws.pauseForBackground()
+        assertFalse(ws.isWaitingForBackoff())
+        assertFalse(ws.isCurrentSocketGeneration(0L))
+        assertTrue(ws.isCurrentSocketGeneration(1L))
+        assertFalse(ws.connected.value)
+    }
+
+    @Test
+    fun shouldEmitFailureTelemetryRespectsOfflineAttemptAndThrottle() {
+        val ws = MediaWsClient(
+            authProvider = object : MediaAuthProvider {
+                override suspend fun getCredentials() = MediaAuthCredentials(
+                    serverUrl = "http://192.168.0.56:8090",
+                    token = "test-token"
+                )
+            },
+            deviceId = "mobile-telemetry-test"
+        )
+        assertFalse(ws.shouldEmitFailureTelemetry(attempt = 0, nowMs = 1_000L, online = true, active = true))
+        assertFalse(ws.shouldEmitFailureTelemetry(attempt = 1, nowMs = 1_000L, online = true, active = true))
+        assertFalse(ws.shouldEmitFailureTelemetry(attempt = 3, nowMs = 1_000L, online = false, active = true))
+        assertFalse(ws.shouldEmitFailureTelemetry(attempt = 3, nowMs = 1_000L, online = true, active = false))
+        assertTrue(ws.shouldEmitFailureTelemetry(attempt = 2, nowMs = 1_000L, online = true, active = true))
+        ws.markFailureTelemetryEmittedForTest(1_000L)
+        assertFalse(ws.shouldEmitFailureTelemetry(attempt = 3, nowMs = 30_000L, online = true, active = true))
+        assertFalse(ws.shouldEmitFailureTelemetry(attempt = 3, nowMs = 60_999L, online = true, active = true))
+        assertTrue(ws.shouldEmitFailureTelemetry(attempt = 3, nowMs = 61_000L, online = true, active = true))
     }
 
     @Test

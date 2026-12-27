@@ -351,6 +351,8 @@ class MediaViewModel(
     private var playbackStartedReported: Boolean = false
     private var bufferingStartedAtMs: Long = 0L
     private var lastPlayerStatusReported: String? = null
+    @Volatile
+    private var isAppInForeground: Boolean = true
 
     private fun clearCastSeekGuard() {
         lastCastSeekAtMs = 0L
@@ -471,6 +473,7 @@ class MediaViewModel(
                         nowMs = now
                     )
                     if (stale) {
+                        if (!isAppInForeground) continue
                         if (!st.wsConnected) {
                             wsClient.connect()
                         }
@@ -602,8 +605,24 @@ class MediaViewModel(
     }
 
     fun onAppForegrounded() {
+        isAppInForeground = true
         wsClient.ensureAlive()
         reconcileTvState(silentIfIdle = true)
+    }
+
+    fun onAppBackgrounded(inPip: Boolean) {
+        flushTelemetry()
+        if (!inPip) {
+            isAppInForeground = false
+            wsClient.pauseForBackground()
+        }
+    }
+
+    fun onNetworkAvailable() {
+        if (isAppInForeground && !wsClient.connected.value) {
+            wsClient.connect(force = true)
+            reconcileTvState(silentIfIdle = true)
+        }
     }
 
     private fun reconcileTvState(silentIfIdle: Boolean = true) {
@@ -612,7 +631,9 @@ class MediaViewModel(
             val devicesRes = runCatching { api.getDevices() }
             if (devicesRes.isFailure) {
                 consecutiveReconcileFailures += 1
-                wsClient.ensureAlive()
+                if (isAppInForeground) {
+                    wsClient.connect(force = false)
+                }
                 if (!silentIfIdle && _uiState.value.isCastRemoteMode) {
                     if (shouldTearDownCastOnFailure(consecutiveReconcileFailures)) {
                         wasAutoDisconnectedFromCast = true

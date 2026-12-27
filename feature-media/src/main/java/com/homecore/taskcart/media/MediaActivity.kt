@@ -2,9 +2,13 @@ package com.homecore.taskcart.media
 
 import android.app.PictureInPictureParams
 import android.app.RemoteAction
+import android.content.Context
 import android.content.res.Configuration
 import android.graphics.Rect
 import android.graphics.drawable.Icon
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.os.Bundle
 import android.view.KeyEvent
 import android.view.WindowManager
@@ -34,6 +38,12 @@ class MediaActivity : ComponentActivity() {
     private var mediaNotifier: MediaPlaybackNotifier? = null
     private var videoSourceRect: Rect? = null
     private var lastPipSignature: PipSignature? = null
+    private var connectivityManager: ConnectivityManager? = null
+    private val networkCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) {
+            mediaViewModel.onNetworkAvailable()
+        }
+    }
 
     private data class PipSignature(
         val autoEnter: Boolean,
@@ -58,7 +68,15 @@ class MediaActivity : ComponentActivity() {
             }
         }
         val api = MediaApiClient(provider)
-        val ws = MediaWsClient(provider)
+        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+        val ws = MediaWsClient(
+            authProvider = provider,
+            isNetworkAvailable = {
+                val active = cm?.activeNetwork ?: return@MediaWsClient false
+                val caps = cm.getNetworkCapabilities(active) ?: return@MediaWsClient false
+                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            }
+        )
         val telemetry = com.homecore.taskcart.media.data.MediaTelemetryClient.create(
             api = api,
             deviceId = ws.deviceId,
@@ -79,6 +97,7 @@ class MediaActivity : ComponentActivity() {
             navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
         )
         mediaViewModel.initPlayer(applicationContext)
+        connectivityManager = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
         val bounds = windowManager.maximumWindowMetrics.bounds
         mediaViewModel.setDeviceResolution(bounds.width(), bounds.height())
 
@@ -168,6 +187,11 @@ class MediaActivity : ComponentActivity() {
         syncPipParams(mediaViewModel.uiState.value)
     }
 
+    override fun onStart() {
+        super.onStart()
+        runCatching { connectivityManager?.registerDefaultNetworkCallback(networkCallback) }
+    }
+
     override fun onResume() {
         super.onResume()
         isInSystemPip = isInPictureInPictureMode
@@ -176,7 +200,8 @@ class MediaActivity : ComponentActivity() {
     }
 
     override fun onStop() {
-        mediaViewModel.flushTelemetry()
+        runCatching { connectivityManager?.unregisterNetworkCallback(networkCallback) }
+        mediaViewModel.onAppBackgrounded(inPip = isInPictureInPictureMode)
         super.onStop()
     }
 
