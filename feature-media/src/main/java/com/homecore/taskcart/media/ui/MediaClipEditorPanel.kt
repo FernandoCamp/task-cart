@@ -1,5 +1,9 @@
 package com.homecore.taskcart.media.ui
 
+import android.Manifest
+import android.content.pm.PackageManager
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateFloatAsState
@@ -93,6 +97,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
 import com.homecore.taskcart.media.clip.ClipEndpoint
 import com.homecore.taskcart.media.clip.ClipExportStage
 import com.homecore.taskcart.media.clip.ClipExportState
@@ -145,6 +150,23 @@ fun MediaClipEditorPanel(
     val context = LocalContext.current
     val haptic = LocalHapticFeedback.current
     var editingEndpoint by remember { mutableStateOf<ClipEndpoint?>(null) }
+
+    val notifPermLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { _ ->
+        onExport()
+    }
+    val triggerExportWithNotifPermission: () -> Unit = {
+        val hasPerm = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.POST_NOTIFICATIONS
+        ) == PackageManager.PERMISSION_GRANTED
+        if (hasPerm) {
+            onExport()
+        } else {
+            notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }
 
     val durationBadgeColor = if (selection.durationMs > 120_000L) {
         MediaTokens.Warning
@@ -463,7 +485,7 @@ fun MediaClipEditorPanel(
         ClipExportFooter(
             selection = selection,
             exportState = exportState,
-            onExport = onExport,
+            onExport = triggerExportWithNotifPermission,
             onCancelExport = onCancelExport,
             onResetExport = onResetExport,
             onShare = { uri -> ClipStorageHelper.shareSavedClip(context, uri) },
@@ -1180,6 +1202,11 @@ private fun ClipExportFooter(
                         color = MediaTokens.AccentIndigoBright,
                         trackColor = Color(0x33FFFFFF)
                     )
+                    Text(
+                        text = "Continua em segundo plano — avisaremos na notificação quando terminar.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MediaTokens.TextMuted
+                    )
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
                         TextButton(onClick = onCancelExport) {
                             Text("Cancelar", color = MediaTokens.TextMuted)
@@ -1231,6 +1258,24 @@ private fun ClipExportFooter(
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
+                            if (exportState.burnedSubtitles) {
+                                Spacer(Modifier.height(4.dp))
+                                MetaBadgePill(
+                                    text = "Com legenda",
+                                    containerColor = MediaTokens.AccentSoft,
+                                    borderColor = Color(0x666366F1),
+                                    textColor = MediaTokens.AccentTint
+                                )
+                            } else if (!exportState.subtitleWarning.isNullOrBlank()) {
+                                Spacer(Modifier.height(2.dp))
+                                Text(
+                                    text = exportState.subtitleWarning,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MediaTokens.Warning,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
                         }
                     }
                     Row(

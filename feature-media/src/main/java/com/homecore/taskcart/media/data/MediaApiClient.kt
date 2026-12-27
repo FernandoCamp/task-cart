@@ -799,7 +799,8 @@ class MediaApiClient(
                     id = idx,
                     lang = s.language.takeIf { it.isNotBlank() },
                     title = s.title.takeIf { it.isNotBlank() },
-                    codec = s.codec.takeIf { it.isNotBlank() }
+                    codec = s.codec.takeIf { it.isNotBlank() },
+                    streamIndex = s.streamIndex
                 )
             },
             defaultSubtitle = probe.defaultSubtitle

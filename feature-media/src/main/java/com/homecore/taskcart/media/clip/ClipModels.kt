@@ -21,6 +21,8 @@ data class ClipExportState(
     val savedUriString: String? = null,
     val savedFileName: String? = null,
     val savedSizeBytes: Long = 0L,
+    val burnedSubtitles: Boolean = false,
+    val subtitleWarning: String? = null,
     val errorMessage: String? = null
 ) {
     val isBusy: Boolean
@@ -34,6 +36,22 @@ data class SavedClipResult(
     val uriString: String,
     val fileName: String,
     val sizeBytes: Long
+)
+
+data class ClipExportRequestParams(
+    val sourceUrl: String,
+    val isHttp: Boolean,
+    val selection: ClipSelection,
+    val audioIndex: Int,
+    val title: String?,
+    val season: Int?,
+    val episode: Int?,
+    val burnSubtitles: Boolean,
+    val embeddedSubIndex: Int?,
+    val subtitleUrl: String?,
+    val subtitleOffsetMs: Long?,
+    val subtitleLabel: String?,
+    val fallbackFileName: String
 )
 
 @Serializable
@@ -60,5 +78,7 @@ data class ClipJobStatusResponse(
     val stage: String = "",
     val filename: String = "",
     @SerialName("size_bytes") val sizeBytes: Long = 0L,
+    @SerialName("burned_subtitles") val burnedSubtitles: Boolean = false,
+    @SerialName("subtitle_warning") val subtitleWarning: String? = null,
     val error: String? = null
 )

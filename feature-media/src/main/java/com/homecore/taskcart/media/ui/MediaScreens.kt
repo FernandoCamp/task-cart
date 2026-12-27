@@ -238,17 +238,26 @@ fun MediaRootApp(
     val activeEmbList = if (state.isCastRemoteMode) state.castEmbeddedSubTracks else state.playerState.embeddedSubTracks
     val activeEmbId = if (state.isCastRemoteMode) state.castActiveEmbeddedSubId else state.playerState.activeEmbeddedSubId
     val activeEmbTrack = activeEmbId?.let { id -> activeEmbList.firstOrNull { it.id == id } }
-    val isEmbBitmap = activeEmbTrack?.codec?.lowercase().orEmpty().let { c ->
-        c.contains("pgs") || c.contains("dvd") || c.contains("vob") || c.contains("dvb") || c.contains("xsub")
-    }
-    val hasTextEmbeddedSub = activeEmbTrack != null && !isEmbBitmap
+    val hasEmbeddedSub = activeEmbTrack != null
     val hasExternalHttpSub = activeEmbTrack == null &&
         (state.activeSubtitle?.url?.startsWith("http://") == true ||
             state.activeSubtitle?.url?.startsWith("https://") == true)
-    val hasClipSubtitleOption = isHttpClipSource && (hasTextEmbeddedSub || hasExternalHttpSub)
+    val hasClipSubtitleOption = isHttpClipSource && (hasEmbeddedSub || hasExternalHttpSub)
     val clipSubtitleLabel = when {
-        hasTextEmbeddedSub -> activeEmbTrack?.lang?.uppercase()
-        hasExternalHttpSub -> state.activeSubtitle?.lang?.uppercase()
+        hasEmbeddedSub -> {
+            val lang = activeEmbTrack?.lang?.uppercase()?.takeIf { it.isNotBlank() } ?: "EMB"
+            val codecRaw = activeEmbTrack?.codec?.lowercase().orEmpty()
+            val shortCodec = when {
+                codecRaw.contains("pgs") -> "PGS"
+                codecRaw.contains("dvd") || codecRaw.contains("vob") -> "VOB"
+                codecRaw.contains("ass") || codecRaw.contains("ssa") -> "ASS"
+                codecRaw.contains("subrip") || codecRaw.contains("srt") -> "SRT"
+                codecRaw.contains("vtt") -> "VTT"
+                else -> "embutida"
+            }
+            "$lang · $shortCodec"
+        }
+        hasExternalHttpSub -> state.activeSubtitle?.lang?.uppercase()?.takeIf { it.isNotBlank() }
         else -> null
     }
 

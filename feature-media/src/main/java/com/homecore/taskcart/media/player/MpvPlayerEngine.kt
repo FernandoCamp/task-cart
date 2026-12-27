@@ -33,7 +33,8 @@ data class SubtitleTrackInfo(
     val title: String? = null,
     val codec: String? = null,
     val selected: Boolean = false,
-    val isExternal: Boolean = false
+    val isExternal: Boolean = false,
+    val streamIndex: Int? = null
 )
 
 data class PlayerSnapshot(

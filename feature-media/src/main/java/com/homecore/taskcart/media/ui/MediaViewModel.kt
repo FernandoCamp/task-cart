@@ -4,11 +4,11 @@ import android.content.Context
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import com.homecore.taskcart.media.clip.ClipExportRequestParams
 import com.homecore.taskcart.media.clip.ClipExportStage
 import com.homecore.taskcart.media.clip.ClipExportState
 import com.homecore.taskcart.media.clip.ClipSelection
-import com.homecore.taskcart.media.clip.CreateClipApiRequest
-import com.homecore.taskcart.media.clip.LocalClipExporter
+import com.homecore.taskcart.media.clip.MediaClipManager
 import com.homecore.taskcart.media.clip.buildClipFilename
 import com.homecore.taskcart.media.data.ControlCommandPayload
 import com.homecore.taskcart.media.data.HandoffRequestPayload
@@ -337,7 +337,7 @@ class MediaViewModel(
     private var openTitleJob: Job? = null
     private var detailStreamsJob: Job? = null
     private var preloadJob: Job? = null
-    private var clipExportJob: Job? = null
+    private var clipManager: MediaClipManager? = null
     private var preloadedNext: PreloadedNextEpisode? = null
     private var preloadingNextKey: String? = null
     private var lastCastHandoffAtMs: Long = 0L
@@ -419,6 +419,24 @@ class MediaViewModel(
             viewModelScope.launch {
                 mgr.downloads.collect { list ->
                     _uiState.update { it.copy(downloads = list) }
+                }
+            }
+        }
+        if (clipManager == null) {
+            val cm = MediaClipManager.getInstance(appCtx)
+            clipManager = cm
+            _uiState.update { it.copy(clipExportState = cm.state.value) }
+            viewModelScope.launch {
+                var wasBusy = cm.state.value.isBusy
+                cm.state.collect { clipState ->
+                    val justCompleted = wasBusy && clipState.stage == ClipExportStage.COMPLETED
+                    wasBusy = clipState.isBusy
+                    _uiState.update { cur ->
+                        cur.copy(
+                            clipExportState = clipState,
+                            infoMessage = if (justCompleted) "Trecho salvo na Galeria!" else cur.infoMessage
+                        )
+                    }
                 }
             }
         }
@@ -775,10 +793,50 @@ class MediaViewModel(
                     val updatedRemote = cur.remotePlaybackState?.let { r ->
                         if (r.durationMs <= 0L && res.durationMs > 0L) r.copy(durationMs = res.durationMs) else r
                     }
+                    val binding = res.defaultSubtitle
+                    val canAutoApplySub = cur.castActiveEmbeddedSubId == null &&
+                        cur.activeSubtitle == null &&
+                        !cur.userSelectedSub &&
+                        binding != null
+                    val autoEmbId = if (canAutoApplySub && binding.source == "embedded") {
+                        binding.streamIndex?.let { sIdx ->
+                            res.subtitleTracks.firstOrNull { it.streamIndex == sIdx }?.id
+                        } ?: res.subtitleTracks.firstOrNull {
+                            binding.lang.isNotBlank() && it.lang.equals(binding.lang, ignoreCase = true)
+                        }?.id
+                    } else {
+                        cur.castActiveEmbeddedSubId
+                    }
+                    val autoExtSub = if (
+                        canAutoApplySub &&
+                        autoEmbId == null &&
+                        binding.source == "external" &&
+                        binding.url.isNotBlank()
+                    ) {
+                        MediaSubtitle(
+                            id = binding.url,
+                            lang = binding.lang.ifBlank { "pt-BR" },
+                            label = binding.label.ifBlank { binding.lang },
+                            url = binding.url,
+                            source = "server",
+                            offsetMs = if (binding.syncStatus == "ready") binding.offsetMs else 0L
+                        )
+                    } else {
+                        cur.activeSubtitle
+                    }
+                    val nextOffset = if (autoExtSub != null && autoExtSub !== cur.activeSubtitle) {
+                        autoExtSub.offsetMs
+                    } else {
+                        cur.subtitleOffsetMs
+                    }
                     cur.copy(
                         castAudioTracks = updatedAudio,
                         castSelectedAudioTrackId = keepId,
                         castEmbeddedSubTracks = res.subtitleTracks,
+                        castActiveEmbeddedSubId = autoEmbId,
+                        activeSubtitle = autoExtSub,
+                        activeSubNormLang = autoExtSub?.lang?.let(::normalizeSubLang) ?: cur.activeSubNormLang,
+                        subtitleOffsetMs = nextOffset,
                         remotePlaybackState = updatedRemote
                     )
                 }
@@ -3653,97 +3711,6 @@ class MediaViewModel(
             return
         }
 
-        clipExportJob?.cancel()
-        val fileName = buildClipFilename(
-            title = st.selectedTitle?.title,
-            season = st.selectedEpisode?.season,
-            episode = st.selectedEpisode?.episode,
-            startMs = selection.startMs
-        )
-        val isHttp = sourceUrl.startsWith("http://") || sourceUrl.startsWith("https://")
-        clipExportJob = viewModelScope.launch {
-            if (!isHttp) {
-                exportLocalClip(ctx, sourceUrl, selection, fileName)
-            } else {
-                exportRemoteClip(ctx, st, sourceUrl, selection, burnSubtitles, fileName)
-            }
-        }
-    }
-
-    private suspend fun exportLocalClip(
-        ctx: Context,
-        sourceUrl: String,
-        selection: ClipSelection,
-        fileName: String
-    ) {
-        _uiState.update {
-            it.copy(
-                clipExportState = ClipExportState(
-                    stage = ClipExportStage.ENCODING,
-                    progressFraction = 0.05f,
-                    statusText = "Recortando arquivo offline..."
-                )
-            )
-        }
-        runCatching {
-            LocalClipExporter.exportToGallery(
-                context = ctx,
-                sourcePath = sourceUrl,
-                startMs = selection.startMs,
-                endMs = selection.endMs,
-                fileName = fileName,
-                onProgress = { frac ->
-                    _uiState.update { cur ->
-                        if (!cur.clipExportState.isBusy) cur else cur.copy(
-                            clipExportState = cur.clipExportState.copy(
-                                stage = if (frac >= 0.92f) ClipExportStage.SAVING else ClipExportStage.ENCODING,
-                                progressFraction = frac.coerceIn(0f, 1f),
-                                statusText = if (frac >= 0.92f) {
-                                    "Salvando na Galeria..."
-                                } else {
-                                    "Recortando localmente (${(frac * 100f).toInt()}%)..."
-                                }
-                            )
-                        )
-                    }
-                }
-            )
-        }.onSuccess { saved ->
-            _uiState.update {
-                it.copy(
-                    clipExportState = ClipExportState(
-                        stage = ClipExportStage.COMPLETED,
-                        progressFraction = 1f,
-                        statusText = "Salvo em Movies/HomeCore Clips",
-                        savedUriString = saved.uriString,
-                        savedFileName = saved.fileName,
-                        savedSizeBytes = saved.sizeBytes
-                    ),
-                    infoMessage = "Trecho salvo na Galeria!"
-                )
-            }
-        }.onFailure { err ->
-            if (err is kotlinx.coroutines.CancellationException) throw err
-            _uiState.update {
-                it.copy(
-                    clipExportState = ClipExportState(
-                        stage = ClipExportStage.FAILED,
-                        statusText = "Falha ao recortar",
-                        errorMessage = err.message ?: "Erro ao exportar trecho offline"
-                    )
-                )
-            }
-        }
-    }
-
-    private suspend fun exportRemoteClip(
-        ctx: Context,
-        st: MediaUiState,
-        sourceUrl: String,
-        selection: ClipSelection,
-        burnSubtitles: Boolean,
-        fallbackFileName: String
-    ) {
         val audioIndex = if (st.isCastRemoteMode) {
             st.castSelectedAudioTrackId ?: 0
         } else {
@@ -3755,16 +3722,15 @@ class MediaViewModel(
         var embeddedSubIndex: Int? = null
         var subtitleUrl: String? = null
         var subtitleOffsetMs: Long? = null
+        var subtitleLabel: String? = null
         if (burnSubtitles) {
             val embeddedList = if (st.isCastRemoteMode) st.castEmbeddedSubTracks else st.playerState.embeddedSubTracks
             val activeEmbId = if (st.isCastRemoteMode) st.castActiveEmbeddedSubId else st.playerState.activeEmbeddedSubId
             if (activeEmbId != null) {
                 val idx = embeddedList.indexOfFirst { it.id == activeEmbId }
-                val codec = embeddedList.getOrNull(idx)?.codec?.lowercase().orEmpty()
-                val isBitmap = codec.contains("pgs") || codec.contains("dvd") ||
-                    codec.contains("vob") || codec.contains("dvb") || codec.contains("xsub")
-                if (idx >= 0 && !isBitmap) {
+                if (idx >= 0) {
                     embeddedSubIndex = idx
+                    subtitleLabel = embeddedList[idx].lang?.uppercase()
                 }
             } else {
                 val extUrl = st.activeSubtitle?.url?.takeIf {
@@ -3773,149 +3739,45 @@ class MediaViewModel(
                 if (extUrl != null) {
                     subtitleUrl = extUrl
                     subtitleOffsetMs = st.subtitleOffsetMs
+                    subtitleLabel = st.activeSubtitle.lang.uppercase()
                 }
             }
         }
 
-        _uiState.update {
-            it.copy(
-                clipExportState = ClipExportState(
-                    stage = ClipExportStage.PREPARING,
-                    progressFraction = 0.03f,
-                    statusText = "Enviando recorte ao servidor..."
-                )
+        val fileName = buildClipFilename(
+            title = st.selectedTitle?.title,
+            season = st.selectedEpisode?.season,
+            episode = st.selectedEpisode?.episode,
+            startMs = selection.startMs
+        )
+        val isHttp = sourceUrl.startsWith("http://") || sourceUrl.startsWith("https://")
+        val mgr = clipManager ?: MediaClipManager.getInstance(ctx).also { clipManager = it }
+        mgr.startExport(
+            api = api,
+            params = ClipExportRequestParams(
+                sourceUrl = sourceUrl,
+                isHttp = isHttp,
+                selection = selection,
+                audioIndex = audioIndex,
+                title = st.selectedTitle?.title,
+                season = st.selectedEpisode?.season,
+                episode = st.selectedEpisode?.episode,
+                burnSubtitles = burnSubtitles && isHttp,
+                embeddedSubIndex = embeddedSubIndex,
+                subtitleUrl = subtitleUrl,
+                subtitleOffsetMs = subtitleOffsetMs,
+                subtitleLabel = subtitleLabel,
+                fallbackFileName = fileName
             )
-        }
-
-        var createdJobId: String? = null
-        try {
-            val created = api.createClip(
-                CreateClipApiRequest(
-                    url = sourceUrl,
-                    startMs = selection.startMs,
-                    endMs = selection.endMs,
-                    audioIndex = audioIndex,
-                    title = st.selectedTitle?.title,
-                    season = st.selectedEpisode?.season,
-                    episode = st.selectedEpisode?.episode,
-                    burnSubtitles = burnSubtitles,
-                    subtitleUrl = subtitleUrl,
-                    subtitleOffsetMs = subtitleOffsetMs,
-                    embeddedSubIndex = embeddedSubIndex,
-                    maxHeight = 1080
-                )
-            )
-            createdJobId = created.jobId
-            var current = created
-            _uiState.update {
-                it.copy(
-                    clipExportState = it.clipExportState.copy(
-                        jobId = created.jobId,
-                        statusText = created.stage.ifBlank { "Preparando..." }
-                    )
-                )
-            }
-
-            while (current.status == "preparing" || current.status == "encoding") {
-                delay(600L)
-                current = api.getClipStatus(created.jobId)
-                val mappedStage = if (current.status == "encoding") {
-                    ClipExportStage.ENCODING
-                } else {
-                    ClipExportStage.PREPARING
-                }
-                val serverPct = current.progressPct.coerceIn(0, 100) / 100f
-                _uiState.update {
-                    it.copy(
-                        clipExportState = ClipExportState(
-                            stage = mappedStage,
-                            progressFraction = (serverPct * 0.85f).coerceIn(0.03f, 0.85f),
-                            statusText = current.stage.ifBlank { "Processando no servidor..." },
-                            jobId = created.jobId
-                        )
-                    )
-                }
-            }
-
-            if (current.status != "ready") {
-                val msg = current.error?.takeIf { it.isNotBlank() }
-                    ?: if (current.status == "cancelled") "Recorte cancelado" else "Falha ao gerar trecho"
-                throw IllegalStateException(msg)
-            }
-
-            _uiState.update {
-                it.copy(
-                    clipExportState = ClipExportState(
-                        stage = ClipExportStage.DOWNLOADING,
-                        progressFraction = 0.85f,
-                        statusText = "Salvando na Galeria...",
-                        jobId = created.jobId
-                    )
-                )
-            }
-
-            val saved = api.downloadClipToGallery(
-                context = ctx,
-                jobId = created.jobId,
-                fallbackFileName = current.filename.ifBlank { fallbackFileName },
-                onProgress = { written, total ->
-                    val dlFrac = if (total > 0L) (written.toFloat() / total.toFloat()).coerceIn(0f, 1f) else 0.5f
-                    _uiState.update { cur ->
-                        if (!cur.clipExportState.isBusy) cur else cur.copy(
-                            clipExportState = cur.clipExportState.copy(
-                                stage = ClipExportStage.DOWNLOADING,
-                                progressFraction = 0.85f + dlFrac * 0.15f,
-                                statusText = "Salvando na Galeria (${(dlFrac * 100f).toInt()}%)..."
-                            )
-                        )
-                    }
-                }
-            )
-            _uiState.update {
-                it.copy(
-                    clipExportState = ClipExportState(
-                        stage = ClipExportStage.COMPLETED,
-                        progressFraction = 1f,
-                        statusText = "Salvo em Movies/HomeCore Clips",
-                        jobId = created.jobId,
-                        savedUriString = saved.uriString,
-                        savedFileName = saved.fileName,
-                        savedSizeBytes = saved.sizeBytes
-                    ),
-                    infoMessage = "Trecho salvo na Galeria!"
-                )
-            }
-        } catch (err: kotlinx.coroutines.CancellationException) {
-            createdJobId?.let { jid ->
-                viewModelScope.launch { runCatching { api.cancelClip(jid) } }
-            }
-            throw err
-        } catch (err: Exception) {
-            _uiState.update {
-                it.copy(
-                    clipExportState = ClipExportState(
-                        stage = ClipExportStage.FAILED,
-                        statusText = "Falha ao salvar trecho",
-                        jobId = createdJobId,
-                        errorMessage = err.message ?: "Erro ao recortar trecho"
-                    )
-                )
-            }
-        }
+        )
     }
 
     fun cancelClipExport() {
-        val jobId = _uiState.value.clipExportState.jobId
-        clipExportJob?.cancel()
-        clipExportJob = null
-        if (!jobId.isNullOrBlank()) {
-            viewModelScope.launch { runCatching { api.cancelClip(jobId) } }
-        }
-        _uiState.update { it.copy(clipExportState = ClipExportState()) }
+        clipManager?.cancelExport()
     }
 
     fun resetClipExportState() {
-        _uiState.update { it.copy(clipExportState = ClipExportState()) }
+        clipManager?.resetState()
     }
 
     fun triggerAutoSync() {
