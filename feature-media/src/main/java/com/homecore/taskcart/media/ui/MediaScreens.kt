@@ -1,6 +1,7 @@
 package com.homecore.taskcart.media.ui
 
 import android.content.res.Configuration
+import android.os.SystemClock
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
@@ -68,6 +69,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -94,6 +96,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.homecore.taskcart.media.clip.ClipSelection
+import com.homecore.taskcart.media.clip.createInitialClipSelection
+import kotlinx.coroutines.delay
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -204,8 +209,133 @@ fun MediaRootApp(
         viewModel.getNextEpisode(state)
     }
 
+    // Precision clip editor state (anchored beneath live 16:9 video stage)
+    var isClipEditorOpen by remember { mutableStateOf(false) }
+    var clipSelection by remember { mutableStateOf<ClipSelection?>(null) }
+    var isClipLoopPreviewing by remember { mutableStateOf(false) }
+    var burnSubtitles by remember { mutableStateOf(false) }
+    var lastClipSeekAtMs by remember { mutableLongStateOf(0L) }
+    var lastLoopSeekAtMs by remember { mutableLongStateOf(0L) }
+    var clipPendingSeekMs by remember { mutableStateOf<Long?>(null) }
+
+    val activeClipMediaUrl = if (state.isCastRemoteMode) {
+        state.castStreamUrl ?: state.remotePlaybackState?.streamUrl
+    } else {
+        state.playerState.activeUrl
+    }
+    val activePlayheadMs = if (state.isCastRemoteMode) {
+        state.remotePlaybackState?.positionMs ?: state.playerState.positionMs
+    } else {
+        state.playerState.positionMs
+    }
+    val activeDurationMs = if (state.isCastRemoteMode) {
+        state.remotePlaybackState?.durationMs ?: state.playerState.durationMs
+    } else {
+        state.playerState.durationMs
+    }
+    val isHttpClipSource = activeClipMediaUrl?.startsWith("http://") == true ||
+        activeClipMediaUrl?.startsWith("https://") == true
+    val activeEmbList = if (state.isCastRemoteMode) state.castEmbeddedSubTracks else state.playerState.embeddedSubTracks
+    val activeEmbId = if (state.isCastRemoteMode) state.castActiveEmbeddedSubId else state.playerState.activeEmbeddedSubId
+    val activeEmbTrack = activeEmbId?.let { id -> activeEmbList.firstOrNull { it.id == id } }
+    val isEmbBitmap = activeEmbTrack?.codec?.lowercase().orEmpty().let { c ->
+        c.contains("pgs") || c.contains("dvd") || c.contains("vob") || c.contains("dvb") || c.contains("xsub")
+    }
+    val hasTextEmbeddedSub = activeEmbTrack != null && !isEmbBitmap
+    val hasExternalHttpSub = activeEmbTrack == null &&
+        (state.activeSubtitle?.url?.startsWith("http://") == true ||
+            state.activeSubtitle?.url?.startsWith("https://") == true)
+    val hasClipSubtitleOption = isHttpClipSource && (hasTextEmbeddedSub || hasExternalHttpSub)
+    val clipSubtitleLabel = when {
+        hasTextEmbeddedSub -> activeEmbTrack?.lang?.uppercase()
+        hasExternalHttpSub -> state.activeSubtitle?.lang?.uppercase()
+        else -> null
+    }
+
+    val closeClipEditor: () -> Unit = {
+        isClipLoopPreviewing = false
+        clipPendingSeekMs = null
+        isClipEditorOpen = false
+        if (!state.clipExportState.isBusy) {
+            viewModel.resetClipExportState()
+        }
+    }
+
+    val openClipEditor: () -> Unit = {
+        if (activeDurationMs > 0L) {
+            clipSelection = createInitialClipSelection(activePlayheadMs, activeDurationMs)
+            burnSubtitles = hasClipSubtitleOption
+            isClipLoopPreviewing = false
+            clipPendingSeekMs = null
+            isClipEditorOpen = true
+            if (!state.isCastRemoteMode && state.playerState.isPlaying) {
+                viewModel.playerEngine.pause()
+            }
+            if (!state.clipExportState.isBusy) {
+                viewModel.resetClipExportState()
+            }
+        }
+    }
+
+    LaunchedEffect(activeClipMediaUrl, state.selectedTitle?.id, isWatchOpen) {
+        if (!isWatchOpen || activeClipMediaUrl == null) {
+            isClipLoopPreviewing = false
+            clipPendingSeekMs = null
+            isClipEditorOpen = false
+            clipSelection = null
+        }
+    }
+    var lastClipSourceKey by remember { mutableStateOf<String?>(null) }
+    val currentClipSourceKey = "${state.selectedTitle?.id.orEmpty()}|${activeClipMediaUrl.orEmpty()}"
+    LaunchedEffect(currentClipSourceKey) {
+        if (lastClipSourceKey != null && lastClipSourceKey != currentClipSourceKey && isClipEditorOpen) {
+            isClipLoopPreviewing = false
+            clipPendingSeekMs = null
+            isClipEditorOpen = false
+            clipSelection = null
+            if (!state.clipExportState.isBusy) {
+                viewModel.resetClipExportState()
+            }
+        }
+        lastClipSourceKey = currentClipSourceKey
+    }
+
+    LaunchedEffect(clipPendingSeekMs) {
+        val target = clipPendingSeekMs ?: return@LaunchedEffect
+        if (state.isCastRemoteMode) {
+            clipPendingSeekMs = null
+            return@LaunchedEffect
+        }
+        val elapsed = SystemClock.elapsedRealtime() - lastClipSeekAtMs
+        if (elapsed < 140L) {
+            delay(140L - elapsed)
+        }
+        lastClipSeekAtMs = SystemClock.elapsedRealtime()
+        viewModel.seekTo(target)
+        clipPendingSeekMs = null
+    }
+
+    LaunchedEffect(
+        isClipLoopPreviewing,
+        state.isCastRemoteMode,
+        clipSelection?.startMs,
+        clipSelection?.endMs,
+        state.playerState.positionMs
+    ) {
+        val sel = clipSelection
+        if (!isClipLoopPreviewing || state.isCastRemoteMode || sel == null || !isClipEditorOpen) return@LaunchedEffect
+        val now = SystemClock.elapsedRealtime()
+        if (state.playerState.positionMs >= sel.endMs - 120L && now - lastLoopSeekAtMs >= 400L) {
+            lastLoopSeekAtMs = now
+            viewModel.seekTo(sel.startMs)
+        }
+    }
+
     BackHandler(enabled = state.screen != MediaScreen.HOME && !isInSystemPip) {
         viewModel.navigateBack()
+    }
+    BackHandler(enabled = isClipEditorOpen && isWatchOpen && !isInSystemPip) {
+        closeClipEditor()
     }
 
     MediaTheme {
@@ -310,36 +440,97 @@ fun MediaRootApp(
                     }
                 }
 
-                // LAYER 2: Portrait Watch Below-Video Details & Episodes
+                // LAYER 2: Portrait Watch Below-Video Details & Episodes (or Precision Clip Editor)
                 if (isWatchOpen && !isFullscreenWatch) {
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
                             .background(Color.Black)
                     ) {
-                        WatchPortraitDetailsColumn(
-                            state = state,
-                            nextEpisode = nextEpisode,
-                            onPlayEpisode = { ep -> viewModel.playBestStream(ep) },
-                            onPlayNextEpisode = viewModel::playNextEpisode,
-                            onOpenAudio = {
-                                viewModel.refreshAudioTracks()
-                                showAudioSheetExt = true
+                        val showClipPanel = isClipEditorOpen && clipSelection != null
+                        AnimatedContent(
+                            targetState = showClipPanel,
+                            transitionSpec = {
+                                fadeIn(animationSpec = tween(MediaTokens.ANIM_MS)) togetherWith
+                                    fadeOut(animationSpec = tween(MediaTokens.ANIM_MS))
                             },
-                            onOpenSubs = { showSubsSheetExt = true },
-                            onOpenSpeed = { showSpeedSheetExt = true },
-                            onOpenSources = {
-                                viewModel.loadStreamsInPlace()
-                                showSourcesSheetExt = true
-                            },
-                            onToggleCast = onCastButtonClick,
-                            onEnterPip = onEnterPip,
-                            onEnterFullscreen = { viewModel.setFullscreenLandscape(true) },
-                            onOpenTitle = { id -> viewModel.openTitleDetailOnly(id) },
+                            label = "watch_below_video_panel",
                             modifier = Modifier
                                 .fillMaxSize()
                                 .padding(top = statusBarTopDp + portraitVideoHeightDp)
-                        )
+                        ) { editingClip ->
+                            val currentSel = clipSelection
+                            if (editingClip && currentSel != null) {
+                                MediaClipEditorPanel(
+                                    selection = currentSel,
+                                    playheadMs = activePlayheadMs,
+                                    exportState = state.clipExportState,
+                                    isCastRemoteMode = state.isCastRemoteMode,
+                                    isLoopPreviewing = isClipLoopPreviewing,
+                                    hasSubtitleOption = hasClipSubtitleOption,
+                                    subtitleLabel = clipSubtitleLabel,
+                                    burnSubtitles = burnSubtitles,
+                                    onSelectionChange = { updated, seekTargetMs ->
+                                        clipSelection = updated
+                                        if (seekTargetMs != null && !state.isCastRemoteMode) {
+                                            if (isClipLoopPreviewing) {
+                                                isClipLoopPreviewing = false
+                                                viewModel.playerEngine.pause()
+                                            }
+                                            clipPendingSeekMs = seekTargetMs
+                                        }
+                                    },
+                                    onToggleLoopPreview = {
+                                        val sel = clipSelection
+                                        if (!state.isCastRemoteMode && sel != null) {
+                                            if (isClipLoopPreviewing) {
+                                                isClipLoopPreviewing = false
+                                                viewModel.playerEngine.pause()
+                                            } else {
+                                                lastLoopSeekAtMs = SystemClock.elapsedRealtime()
+                                                viewModel.seekTo(sel.startMs)
+                                                viewModel.playerEngine.play()
+                                                isClipLoopPreviewing = true
+                                            }
+                                        }
+                                    },
+                                    onToggleBurnSubtitles = { burnSubtitles = it },
+                                    onExport = {
+                                        val sel = clipSelection ?: return@MediaClipEditorPanel
+                                        if (isClipLoopPreviewing) {
+                                            isClipLoopPreviewing = false
+                                            if (!state.isCastRemoteMode) viewModel.playerEngine.pause()
+                                        }
+                                        viewModel.startClipExport(sel, burnSubtitles)
+                                    },
+                                    onCancelExport = viewModel::cancelClipExport,
+                                    onResetExport = viewModel::resetClipExportState,
+                                    onClose = closeClipEditor
+                                )
+                            } else {
+                                WatchPortraitDetailsColumn(
+                                    state = state,
+                                    nextEpisode = nextEpisode,
+                                    onPlayEpisode = { ep -> viewModel.playBestStream(ep) },
+                                    onPlayNextEpisode = viewModel::playNextEpisode,
+                                    onOpenAudio = {
+                                        viewModel.refreshAudioTracks()
+                                        showAudioSheetExt = true
+                                    },
+                                    onOpenSubs = { showSubsSheetExt = true },
+                                    onOpenSpeed = { showSpeedSheetExt = true },
+                                    onOpenSources = {
+                                        viewModel.loadStreamsInPlace()
+                                        showSourcesSheetExt = true
+                                    },
+                                    onToggleCast = onCastButtonClick,
+                                    onEnterPip = onEnterPip,
+                                    onEnterFullscreen = { viewModel.setFullscreenLandscape(true) },
+                                    onOpenClipEditor = openClipEditor,
+                                    onOpenTitle = { id -> viewModel.openTitleDetailOnly(id) }
+                                )
+                            }
+                        }
                     }
                 }
 
@@ -621,6 +812,7 @@ fun MediaRootApp(
                             onLoadStreamsInPlace = { viewModel.loadStreamsInPlace() },
                             onPlayStream = viewModel::playStream,
                             onToggleCast = onCastButtonClick,
+                            onOpenClipEditor = openClipEditor,
                             showAudioSheetExternal = showAudioSheetExt,
                             onDismissAudioSheetExternal = { showAudioSheetExt = false },
                             showSubsSheetExternal = showSubsSheetExt,

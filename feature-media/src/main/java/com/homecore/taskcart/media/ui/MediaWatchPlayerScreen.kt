@@ -58,6 +58,7 @@ import androidx.compose.material.icons.filled.Cast
 import androidx.compose.material.icons.filled.CastConnected
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.ContentCut
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.FastForward
 import androidx.compose.material.icons.filled.FastRewind
@@ -169,6 +170,7 @@ fun PersistentVideoStage(
     onLoadStreamsInPlace: () -> Unit,
     onPlayStream: (MediaStream) -> Unit,
     onToggleCast: () -> Unit,
+    onOpenClipEditor: () -> Unit = {},
     showAudioSheetExternal: Boolean,
     onDismissAudioSheetExternal: () -> Unit,
     showSubsSheetExternal: Boolean,
@@ -951,6 +953,17 @@ fun PersistentVideoStage(
                                 ) {
                                     Icon(Icons.Default.Tune, contentDescription = "Fontes", tint = Color.White, modifier = Modifier.size(19.dp))
                                 }
+                                if (durationMs > 0L) {
+                                    IconButton(
+                                        onClick = {
+                                            handleExitFullscreen()
+                                            onOpenClipEditor()
+                                        },
+                                        modifier = Modifier.size(34.dp)
+                                    ) {
+                                        Icon(Icons.Default.ContentCut, contentDescription = "Salvar trecho", tint = Color.White, modifier = Modifier.size(19.dp))
+                                    }
+                                }
                             }
                             if (!state.isCastRemoteMode) {
                                 IconButton(
@@ -1363,10 +1376,16 @@ fun WatchPortraitDetailsColumn(
     onToggleCast: () -> Unit,
     onEnterPip: () -> Unit,
     onEnterFullscreen: () -> Unit,
+    onOpenClipEditor: () -> Unit = {},
     onOpenTitle: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val detail = state.selectedTitle
+    val durationMs = if (state.isCastRemoteMode) {
+        state.remotePlaybackState?.durationMs ?: state.playerState.durationMs
+    } else {
+        state.playerState.durationMs
+    }
     val isSeries = detail?.type.equals("series", ignoreCase = true) || !detail?.episodes.isNullOrEmpty()
     val allEpisodes = detail?.episodes.orEmpty()
     val seasons = remember(allEpisodes) { allEpisodes.map { it.season }.distinct().sorted() }
@@ -1438,6 +1457,9 @@ fun WatchPortraitDetailsColumn(
                     }
                 }
                 item { WatchActionPill(Icons.Default.Tune, "Fontes", onClick = onOpenSources) }
+                if (durationMs > 0L) {
+                    item { WatchActionPill(Icons.Default.ContentCut, "Recortar", onClick = onOpenClipEditor) }
+                }
                 item {
                     WatchActionPill(
                         icon = if (state.isCastRemoteMode) Icons.Default.CastConnected else Icons.Default.Cast,

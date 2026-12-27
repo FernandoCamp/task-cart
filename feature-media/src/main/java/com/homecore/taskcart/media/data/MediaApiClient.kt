@@ -1,12 +1,18 @@
 package com.homecore.taskcart.media.data
 
+import android.content.Context
 import com.homecore.taskcart.media.MediaAuthProvider
+import com.homecore.taskcart.media.clip.ClipJobStatusResponse
+import com.homecore.taskcart.media.clip.ClipStorageHelper
+import com.homecore.taskcart.media.clip.CreateClipApiRequest
+import com.homecore.taskcart.media.clip.SavedClipResult
 import com.homecore.taskcart.media.player.AudioTrackInfo
 import com.homecore.taskcart.media.player.SubtitleTrackInfo
 import java.io.IOException
 import java.util.Locale
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
@@ -600,6 +606,77 @@ class MediaApiClient(
     suspend fun triggerSubtitleSync(request: MediaSubtitleSyncRequest) = withContext(Dispatchers.IO) {
         val payload = json.encodeToString(request)
         execute(path = "/api/media/subtitles/sync", method = "POST", bodyJson = payload)
+    }
+
+    suspend fun createClip(request: CreateClipApiRequest): ClipJobStatusResponse =
+        withContext(Dispatchers.IO) {
+            val payload = json.encodeToString(request)
+            val body = execute(path = "/api/media/clip", method = "POST", bodyJson = payload)
+            json.decodeFromString<ClipJobStatusResponse>(body)
+        }
+
+    suspend fun getClipStatus(jobId: String): ClipJobStatusResponse =
+        withContext(Dispatchers.IO) {
+            val clean = jobId.trim()
+            require(clean.isNotBlank()) { "jobId obrigatório" }
+            val body = execute(path = "/api/media/clip/$clean", method = "GET")
+            json.decodeFromString<ClipJobStatusResponse>(body)
+        }
+
+    suspend fun cancelClip(jobId: String) = withContext(Dispatchers.IO) {
+        val clean = jobId.trim()
+        if (clean.isBlank()) return@withContext
+        execute(path = "/api/media/clip/$clean", method = "DELETE")
+    }
+
+    suspend fun downloadClipToGallery(
+        context: Context,
+        jobId: String,
+        fallbackFileName: String,
+        onProgress: (bytesWritten: Long, totalBytes: Long) -> Unit = { _, _ -> }
+    ): SavedClipResult = withContext(Dispatchers.IO) {
+        val clean = jobId.trim()
+        require(clean.isNotBlank()) { "jobId obrigatório" }
+        val creds = authProvider.getCredentials()
+        val baseUrl = creds.serverUrl.trimEnd('/')
+        val url = "$baseUrl/api/media/clip/$clean/download".toHttpUrlOrNull()
+            ?: throw MediaApiException(0, "URL do servidor inválida: $baseUrl")
+
+        val requestBuilder = Request.Builder()
+            .url(url)
+            .header("Accept", "video/mp4")
+            .get()
+        creds.token?.takeIf { it.isNotBlank() }?.let { token ->
+            requestBuilder.header("Authorization", "Bearer $token")
+        }
+
+        val downloadClient = httpClient.newBuilder()
+            .readTimeout(120, TimeUnit.SECONDS)
+            .build()
+
+        downloadClient.newCall(requestBuilder.build()).execute().use { response ->
+            val contentType = response.header("Content-Type").orEmpty()
+            if (contentType.contains("text/html", ignoreCase = true)) {
+                throw MediaApiException(response.code, "Resposta HTML inesperada ao baixar trecho")
+            }
+            if (!response.isSuccessful) {
+                val errBody = response.body?.string().orEmpty().take(240)
+                throw MediaApiException(
+                    response.code,
+                    errBody.ifBlank { "HTTP ${response.code} ao baixar trecho" }
+                )
+            }
+            val body = response.body ?: throw MediaApiException(response.code, "Resposta de vídeo vazia")
+            val expectedBytes = body.contentLength().coerceAtLeast(0L)
+            ClipStorageHelper.saveStreamToGallery(
+                context = context,
+                fileName = fallbackFileName,
+                expectedBytes = expectedBytes,
+                inputStream = body.byteStream(),
+                onProgress = onProgress,
+                isCancelled = { !isActive }
+            )
+        }
     }
 
     suspend fun sendHandoffRequest(
