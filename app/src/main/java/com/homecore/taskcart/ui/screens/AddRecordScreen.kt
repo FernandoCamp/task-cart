@@ -3,6 +3,8 @@ package com.homecore.taskcart.ui.screens
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Matrix
+import android.media.ExifInterface
 import android.net.Uri
 import android.provider.OpenableColumns
 import android.util.Base64
@@ -90,7 +92,10 @@ import com.homecore.taskcart.ui.components.capitalizeFirstChar
 import com.homecore.taskcart.ui.components.isTimerMinutesInputValid
 import com.homecore.taskcart.ui.components.parseTimerMinutesInput
 import com.homecore.taskcart.ui.theme.TaskCartTheme
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
 
@@ -154,7 +159,7 @@ fun AddRecordScreen(
     }
 
     val context = LocalContext.current
-    var pendingCameraFile by remember { mutableStateOf<File?>(null) }
+    var pendingCameraFilePath by rememberSaveable { mutableStateOf<String?>(null) }
 
     val runReceiptOcr: (AttachedReceipt) -> Unit = { receipt ->
         val bmp = receipt.previewBitmap
@@ -175,13 +180,15 @@ fun AddRecordScreen(
         contract = ActivityResultContracts.GetContent()
     ) { uri: Uri? ->
         if (uri != null) {
-            val loaded = readAndCompressUri(context, uri)
-            if (loaded != null) {
-                attachedReceipt = loaded
-                photoValidationError = null
-                runReceiptOcr(loaded)
-            } else {
-                photoValidationError = "Não foi possível ler a imagem selecionada."
+            coroutineScope.launch {
+                val loaded = withContext(Dispatchers.IO) { readAndCompressUri(context, uri) }
+                if (loaded != null) {
+                    attachedReceipt = loaded
+                    photoValidationError = null
+                    runReceiptOcr(loaded)
+                } else {
+                    photoValidationError = "Não foi possível ler a imagem selecionada."
+                }
             }
         }
     }
@@ -189,14 +196,28 @@ fun AddRecordScreen(
     val cameraLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.TakePicture()
     ) { success: Boolean ->
-        val file = pendingCameraFile
-        if (success && file != null && file.exists()) {
-            val bytes = file.readBytes()
-            val loaded = compressBytesToReceipt(bytes, file.name)
-            if (loaded != null) {
-                attachedReceipt = loaded
-                photoValidationError = null
-                runReceiptOcr(loaded)
+        val path = pendingCameraFilePath
+        pendingCameraFilePath = null
+        if (path != null) {
+            coroutineScope.launch {
+                val loaded = withContext(Dispatchers.IO) {
+                    val file = File(path)
+                    try {
+                        if (success && file.exists()) {
+                            val bytes = file.readBytes()
+                            compressBytesToReceipt(bytes, file.name)
+                        } else {
+                            null
+                        }
+                    } finally {
+                        runCatching { if (file.exists()) file.delete() }
+                    }
+                }
+                if (loaded != null) {
+                    attachedReceipt = loaded
+                    photoValidationError = null
+                    runReceiptOcr(loaded)
+                }
             }
         }
     }
@@ -372,7 +393,7 @@ fun AddRecordScreen(
                                         onClick = {
                                             val dir = File(context.cacheDir, "receipts").apply { mkdirs() }
                                             val file = File(dir, "comprovante_${System.currentTimeMillis()}.jpg")
-                                            pendingCameraFile = file
+                                            pendingCameraFilePath = file.absolutePath
                                             val uri = FileProvider.getUriForFile(
                                                 context,
                                                 "${context.packageName}.fileprovider",
@@ -869,24 +890,83 @@ private fun readAndCompressUri(context: Context, uri: Uri): AttachedReceipt? {
     return compressBytesToReceipt(rawBytes, filename)
 }
 
+private fun calculateInSampleSize(width: Int, height: Int, maxDim: Int): Int {
+    var sampleSize = 1
+    val largest = maxOf(width, height)
+    while (largest / sampleSize > maxDim * 2) {
+        sampleSize *= 2
+    }
+    return sampleSize
+}
+
+private fun applyExifOrientation(bitmap: Bitmap, rawBytes: ByteArray): Bitmap {
+    val orientation = runCatching {
+        ExifInterface(ByteArrayInputStream(rawBytes)).getAttributeInt(
+            ExifInterface.TAG_ORIENTATION,
+            ExifInterface.ORIENTATION_NORMAL
+        )
+    }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
+
+    val matrix = Matrix()
+    when (orientation) {
+        ExifInterface.ORIENTATION_ROTATE_90 -> matrix.postRotate(90f)
+        ExifInterface.ORIENTATION_ROTATE_180 -> matrix.postRotate(180f)
+        ExifInterface.ORIENTATION_ROTATE_270 -> matrix.postRotate(270f)
+        ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.preScale(-1f, 1f)
+        ExifInterface.ORIENTATION_FLIP_VERTICAL -> matrix.preScale(1f, -1f)
+        ExifInterface.ORIENTATION_TRANSPOSE -> {
+            matrix.postRotate(90f)
+            matrix.preScale(-1f, 1f)
+        }
+        ExifInterface.ORIENTATION_TRANSVERSE -> {
+            matrix.postRotate(270f)
+            matrix.preScale(-1f, 1f)
+        }
+        else -> return bitmap
+    }
+    return runCatching {
+        Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
+    }.getOrDefault(bitmap)
+}
+
 private fun compressBytesToReceipt(rawBytes: ByteArray, filename: String): AttachedReceipt? {
-    val decoded = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size)
+    val maxDim = 1600
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, bounds)
+    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
+        val b64 = Base64.encodeToString(rawBytes, Base64.NO_WRAP)
+        return AttachedReceipt(filename = filename, mime = "image/jpeg", base64 = b64, previewBitmap = null)
+    }
+
+    val decodeOpts = BitmapFactory.Options().apply {
+        inSampleSize = calculateInSampleSize(bounds.outWidth, bounds.outHeight, maxDim)
+    }
+    val decoded = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, decodeOpts)
     if (decoded == null) {
         val b64 = Base64.encodeToString(rawBytes, Base64.NO_WRAP)
         return AttachedReceipt(filename = filename, mime = "image/jpeg", base64 = b64, previewBitmap = null)
     }
-    val maxDim = 1600
-    val scale = minOf(1f, maxDim.toFloat() / maxOf(decoded.width, decoded.height).coerceAtLeast(1))
+
+    val rotated = applyExifOrientation(decoded, rawBytes)
+    if (rotated !== decoded && !decoded.isRecycled) {
+        decoded.recycle()
+    }
+
+    val scale = minOf(1f, maxDim.toFloat() / maxOf(rotated.width, rotated.height).coerceAtLeast(1))
     val scaled = if (scale < 1f) {
         Bitmap.createScaledBitmap(
-            decoded,
-            (decoded.width * scale).toInt().coerceAtLeast(1),
-            (decoded.height * scale).toInt().coerceAtLeast(1),
+            rotated,
+            (rotated.width * scale).toInt().coerceAtLeast(1),
+            (rotated.height * scale).toInt().coerceAtLeast(1),
             true
         )
     } else {
-        decoded
+        rotated
     }
+    if (scaled !== rotated && !rotated.isRecycled) {
+        rotated.recycle()
+    }
+
     val out = ByteArrayOutputStream()
     scaled.compress(Bitmap.CompressFormat.JPEG, 82, out)
     val jpegBytes = out.toByteArray()

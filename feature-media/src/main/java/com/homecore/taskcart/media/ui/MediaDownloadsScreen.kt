@@ -359,7 +359,7 @@ private fun ActiveDownloadCard(
             if (item.expectedBytes > 0L) {
                 val smoothProgress by animateFloatAsState(
                     targetValue = item.progressFraction.coerceIn(0f, 1f),
-                    animationSpec = tween(280),
+                    animationSpec = tween(150),
                     label = "dl_progress_${item.id}"
                 )
                 LinearProgressIndicator(

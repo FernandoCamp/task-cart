@@ -100,6 +100,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -196,6 +197,9 @@ fun PersistentVideoStage(
         }
     }
 
+    val latestScreen by rememberUpdatedState(state.screen)
+    val latestIsFullscreen by rememberUpdatedState(isFullscreen)
+
     // Smooth YouTube unlock when user exits fullscreen while phone is held in landscape
     LaunchedEffect(forcePortraitTick) {
         if (forcePortraitTick == 0) return@LaunchedEffect
@@ -204,7 +208,7 @@ fun PersistentVideoStage(
         controller.show(WindowInsetsCompat.Type.systemBars())
         activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
         delay(2000L)
-        if (state.screen == MediaScreen.PLAYER && !isFullscreen) {
+        if (latestScreen == MediaScreen.PLAYER && !latestIsFullscreen) {
             activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
         }
     }
@@ -375,6 +379,9 @@ fun PersistentVideoStage(
     val effectivePos = if (isScrubbing) scrubPositionMs else positionMs
     val effectiveRemaining = (durationMs - effectivePos).coerceAtLeast(0L)
 
+    val latestIsPlaying by rememberUpdatedState(isPlaying)
+    val latestSpeed by rememberUpdatedState(state.playerState.speed)
+
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -405,8 +412,8 @@ fun PersistentVideoStage(
                         interactionTick++
                     },
                     onLongPress = {
-                        if (state.isCastRemoteMode || isLocked || isInPip || !isPlaying) return@detectTapGestures
-                        speedBeforeBoost = state.playerState.speed
+                        if (state.isCastRemoteMode || isLocked || isInPip || !latestIsPlaying) return@detectTapGestures
+                        speedBeforeBoost = latestSpeed
                         speedBoostActive = true
                         onSetSpeed(2.0f)
                         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
@@ -642,7 +649,7 @@ fun PersistentVideoStage(
             visible = showNextEpCountdown,
             enter = slideInVertically(
                 animationSpec = spring(dampingRatio = 0.82f, stiffness = Spring.StiffnessMediumLow)
-            ) { it / 2 } + fadeIn(tween(180)),
+            ) { it / 2 } + fadeIn(tween(150)),
             exit = slideOutVertically(tween(150)) { it / 2 } + fadeOut(tween(150)),
             modifier = Modifier
                 .align(Alignment.BottomEnd)
@@ -672,7 +679,7 @@ fun PersistentVideoStage(
                             )
                         }
                         IconButton(
-                            onClick = { nextEpDismissedForUrl = state.playerState.activeUrl },
+                            onClick = { nextEpDismissedForUrl = activeMediaUrl },
                             modifier = Modifier.size(28.dp)
                         ) {
                             Icon(Icons.Default.Close, contentDescription = "Cancelar", tint = MediaTokens.TextMuted, modifier = Modifier.size(16.dp))
@@ -1593,12 +1600,12 @@ private fun WatchActionPill(
 ) {
     val bgColor by animateColorAsState(
         targetValue = if (highlighted) MediaTokens.AccentIndigo else MediaTokens.SurfaceCard,
-        animationSpec = tween(160),
+        animationSpec = tween(150),
         label = "watch_pill_bg"
     )
     val borderColor by animateColorAsState(
         targetValue = if (highlighted) MediaTokens.AccentIndigoBright else MediaTokens.BorderSubtle,
-        animationSpec = tween(160),
+        animationSpec = tween(150),
         label = "watch_pill_border"
     )
     Surface(

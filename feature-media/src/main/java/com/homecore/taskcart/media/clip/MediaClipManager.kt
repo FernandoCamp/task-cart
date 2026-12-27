@@ -4,6 +4,7 @@ import android.content.Context
 import android.os.SystemClock
 import com.homecore.taskcart.media.data.MediaApiClient
 import com.homecore.taskcart.media.download.MediaDownloadService
+import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -14,6 +15,9 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+
+internal fun isClipExportGenerationActive(currentGeneration: Long, taskGeneration: Long): Boolean =
+    currentGeneration == taskGeneration
 
 /**
  * Process-scoped clip export orchestrator backed by [MediaClipExportService].
@@ -27,6 +31,7 @@ class MediaClipManager private constructor(context: Context) {
     private val _state = MutableStateFlow(ClipExportState())
     val state: StateFlow<ClipExportState> = _state.asStateFlow()
 
+    private val exportGeneration = AtomicLong(0L)
     private var activeJob: Job? = null
     private var activeApi: MediaApiClient? = null
     @Volatile
@@ -35,6 +40,7 @@ class MediaClipManager private constructor(context: Context) {
     private var lastNotifAtMs: Long = 0L
 
     fun startExport(api: MediaApiClient, params: ClipExportRequestParams) {
+        val myGen = exportGeneration.incrementAndGet()
         val prevJobId = activeRemoteJobId
         activeJob?.cancel()
         activeRemoteJobId = null
@@ -51,6 +57,7 @@ class MediaClipManager private constructor(context: Context) {
 
         // Start Foreground Service immediately while the app is still in the foreground (Android 15 FGS rule)
         publishProgress(
+            generation = myGen,
             title = notifTitle,
             text = if (params.isHttp) "Enviando recorte ao servidor..." else "Recortando arquivo offline...",
             subText = notifSubText,
@@ -60,14 +67,15 @@ class MediaClipManager private constructor(context: Context) {
 
         activeJob = scope.launch {
             if (!params.isHttp) {
-                runLocalExport(params, displayTitle, durationLabel, notifTitle, notifSubText)
+                runLocalExport(myGen, params, displayTitle, durationLabel, notifTitle, notifSubText)
             } else {
-                runRemoteExport(api, params, displayTitle, durationLabel, notifTitle, notifSubText)
+                runRemoteExport(myGen, api, params, displayTitle, durationLabel, notifTitle, notifSubText)
             }
         }
     }
 
     fun cancelExport() {
+        exportGeneration.incrementAndGet()
         val jobId = activeRemoteJobId
         val api = activeApi
         activeRemoteJobId = null
@@ -87,12 +95,14 @@ class MediaClipManager private constructor(context: Context) {
     }
 
     private suspend fun runLocalExport(
+        generation: Long,
         params: ClipExportRequestParams,
         displayTitle: String,
         durationLabel: String,
         notifTitle: String,
         notifSubText: String
     ) {
+        if (!isClipExportGenerationActive(exportGeneration.get(), generation)) return
         _state.value = ClipExportState(
             stage = ClipExportStage.ENCODING,
             progressFraction = 0.05f,
@@ -105,7 +115,9 @@ class MediaClipManager private constructor(context: Context) {
                 startMs = params.selection.startMs,
                 endMs = params.selection.endMs,
                 fileName = params.fallbackFileName,
+                audioIndex = params.audioIndex,
                 onProgress = { frac ->
+                    if (!isClipExportGenerationActive(exportGeneration.get(), generation)) return@exportToGallery
                     val clamped = frac.coerceIn(0f, 1f)
                     val pct = (clamped * 100f).toInt()
                     val statusText = if (clamped >= 0.92f) {
@@ -119,6 +131,7 @@ class MediaClipManager private constructor(context: Context) {
                         statusText = statusText
                     )
                     publishProgress(
+                        generation = generation,
                         title = notifTitle,
                         text = statusText,
                         subText = notifSubText,
@@ -128,15 +141,17 @@ class MediaClipManager private constructor(context: Context) {
                 }
             )
         }.onSuccess { saved ->
+            if (!isClipExportGenerationActive(exportGeneration.get(), generation)) return@onSuccess
             MediaClipExportService.stop(appContext)
             _state.value = ClipExportState(
                 stage = ClipExportStage.COMPLETED,
                 progressFraction = 1f,
-                statusText = "Salvo em Movies/HomeCore Clips",
+                statusText = saved.warning ?: "Salvo em Movies/HomeCore Clips",
                 savedUriString = saved.uriString,
                 savedFileName = saved.fileName,
                 savedSizeBytes = saved.sizeBytes,
-                burnedSubtitles = false
+                burnedSubtitles = false,
+                subtitleWarning = saved.warning
             )
             MediaClipExportService.notifyCompleted(
                 context = appContext,
@@ -144,10 +159,11 @@ class MediaClipManager private constructor(context: Context) {
                 durationLabel = durationLabel,
                 saved = saved,
                 burnedSubtitles = false,
-                subtitleWarning = null
+                subtitleWarning = saved.warning
             )
         }.onFailure { err ->
             if (err is CancellationException) throw err
+            if (!isClipExportGenerationActive(exportGeneration.get(), generation)) return@onFailure
             MediaClipExportService.stop(appContext)
             val msg = err.message ?: "Erro ao exportar trecho offline"
             _state.value = ClipExportState(
@@ -160,6 +176,7 @@ class MediaClipManager private constructor(context: Context) {
     }
 
     private suspend fun runRemoteExport(
+        generation: Long,
         api: MediaApiClient,
         params: ClipExportRequestParams,
         displayTitle: String,
@@ -167,6 +184,7 @@ class MediaClipManager private constructor(context: Context) {
         notifTitle: String,
         notifSubText: String
     ) {
+        if (!isClipExportGenerationActive(exportGeneration.get(), generation)) return
         _state.value = ClipExportState(
             stage = ClipExportStage.PREPARING,
             progressFraction = 0.03f,
@@ -191,6 +209,10 @@ class MediaClipManager private constructor(context: Context) {
                 )
             )
             createdJobId = created.jobId
+            if (!isClipExportGenerationActive(exportGeneration.get(), generation)) {
+                scope.launch { runCatching { api.cancelClip(created.jobId) } }
+                return
+            }
             activeRemoteJobId = created.jobId
 
             var current = created
@@ -206,6 +228,7 @@ class MediaClipManager private constructor(context: Context) {
 
             while (current.status == "preparing" || current.status == "encoding") {
                 delay(600L)
+                if (!isClipExportGenerationActive(exportGeneration.get(), generation)) return
                 val polled = runCatching { api.getClipStatus(created.jobId) }
                 if (polled.isFailure) {
                     val cause = polled.exceptionOrNull()
@@ -219,6 +242,7 @@ class MediaClipManager private constructor(context: Context) {
                 }
                 transientFailures = 0
                 current = polled.getOrThrow()
+                if (!isClipExportGenerationActive(exportGeneration.get(), generation)) return
 
                 val mappedStage = if (current.status == "encoding") {
                     ClipExportStage.ENCODING
@@ -242,6 +266,7 @@ class MediaClipManager private constructor(context: Context) {
                 val stageChanged = current.status != lastStage
                 lastStage = current.status
                 publishProgress(
+                    generation = generation,
                     title = notifTitle,
                     text = statusText,
                     subText = notifSubText,
@@ -256,6 +281,7 @@ class MediaClipManager private constructor(context: Context) {
                 throw IllegalStateException(msg)
             }
 
+            if (!isClipExportGenerationActive(exportGeneration.get(), generation)) return
             val dlStageText = "Baixando para a Galeria..."
             _state.value = ClipExportState(
                 stage = ClipExportStage.DOWNLOADING,
@@ -266,6 +292,7 @@ class MediaClipManager private constructor(context: Context) {
                 subtitleWarning = current.subtitleWarning
             )
             publishProgress(
+                generation = generation,
                 title = notifTitle,
                 text = dlStageText,
                 subText = notifSubText,
@@ -278,6 +305,7 @@ class MediaClipManager private constructor(context: Context) {
                 jobId = created.jobId,
                 fallbackFileName = current.filename.ifBlank { params.fallbackFileName },
                 onProgress = { written, total ->
+                    if (!isClipExportGenerationActive(exportGeneration.get(), generation)) return@downloadClipToGallery
                     val dlFrac = if (total > 0L) (written.toFloat() / total.toFloat()).coerceIn(0f, 1f) else 0.5f
                     val overallFrac = (0.85f + dlFrac * 0.15f).coerceIn(0.85f, 1f)
                     val overallPct = (overallFrac * 100f).toInt()
@@ -292,6 +320,7 @@ class MediaClipManager private constructor(context: Context) {
                         statusText = sizeProgress
                     )
                     publishProgress(
+                        generation = generation,
                         title = notifTitle,
                         text = sizeProgress,
                         subText = notifSubText,
@@ -301,6 +330,7 @@ class MediaClipManager private constructor(context: Context) {
                 }
             )
 
+            if (!isClipExportGenerationActive(exportGeneration.get(), generation)) return
             activeRemoteJobId = null
             MediaClipExportService.stop(appContext)
             _state.value = ClipExportState(
@@ -326,9 +356,12 @@ class MediaClipManager private constructor(context: Context) {
             createdJobId?.let { jid ->
                 scope.launch { runCatching { api.cancelClip(jid) } }
             }
-            MediaClipExportService.stop(appContext)
+            if (isClipExportGenerationActive(exportGeneration.get(), generation)) {
+                MediaClipExportService.stop(appContext)
+            }
             throw err
         } catch (err: Exception) {
+            if (!isClipExportGenerationActive(exportGeneration.get(), generation)) return
             activeRemoteJobId = null
             MediaClipExportService.stop(appContext)
             val msg = err.message ?: "Erro ao recortar trecho"
@@ -343,12 +376,14 @@ class MediaClipManager private constructor(context: Context) {
     }
 
     private fun publishProgress(
+        generation: Long,
         title: String,
         text: String,
         subText: String,
         progressPct: Int,
         force: Boolean
     ) {
+        if (!isClipExportGenerationActive(exportGeneration.get(), generation)) return
         val now = SystemClock.elapsedRealtime()
         if (!force && (now - lastNotifAtMs) < 650L) return
         lastNotifAtMs = now

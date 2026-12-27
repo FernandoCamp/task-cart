@@ -84,16 +84,21 @@ internal fun parsePlaybackStateObject(st: JsonObject?): PlaybackStatePayload {
     } else {
         st.bool("is_playing") ?: false
     }
+    val titleId = st.str("imdb_id") ?: st.str("title_id") ?: ""
+    val mediaType = st.str("media_type") ?: st.str("type") ?: "movie"
     return PlaybackStatePayload(
-        titleId = st.str("imdb_id") ?: st.str("title_id") ?: "",
+        titleId = titleId,
+        imdbId = titleId,
         title = st.str("title") ?: "",
-        type = st.str("media_type") ?: st.str("type") ?: "movie",
+        type = mediaType,
+        mediaType = mediaType,
         season = st.int("season")?.takeIf { it > 0 },
         episode = st.int("episode")?.takeIf { it > 0 },
         streamUrl = st.str("stream_url")?.takeIf { it.isNotBlank() },
         positionMs = st.long("position_ms") ?: 0L,
         durationMs = st.long("duration_ms") ?: 0L,
         isPlaying = isPlaying,
+        paused = !isPlaying,
         subtitleId = st.str("subtitle_id"),
         subtitleOffsetMs = st.long("subtitle_offset_ms") ?: st.long("offset_ms") ?: 0L,
         audioLang = st.str("audio_lang"),
@@ -200,11 +205,17 @@ class MediaWsClient(
         )
     }
 
-    fun ensureAlive(maxIdleMs: Long = 25_000L) {
+    fun ensureAlive(maxIdleMs: Long = 25_000L, networkRestored: Boolean = false) {
         shouldReconnect = true
+        if (waitingForBackoff) {
+            if (networkRestored) {
+                connect(force = true)
+            }
+            return
+        }
         val idleMs = if (lastIncomingAtMs > 0L) System.currentTimeMillis() - lastIncomingAtMs else 0L
-        if (!_connected.value || webSocket == null || waitingForBackoff) {
-            connect(force = true)
+        if (!_connected.value || webSocket == null) {
+            connect(force = false)
             return
         }
         if (idleMs > maxIdleMs || !sendPing()) {
@@ -238,17 +249,29 @@ class MediaWsClient(
         _connected.value = false
     }
 
-    fun sendPlaybackState(payload: PlaybackStatePayload, targetDeviceId: String? = null): Boolean {
-        return send(
+    internal fun encodePlaybackStateEnvelope(payload: PlaybackStatePayload, targetDeviceId: String? = null): String {
+        val normalized = payload.copy(
+            imdbId = payload.imdbId.ifBlank { payload.titleId },
+            mediaType = payload.mediaType.ifBlank { payload.type },
+            paused = !payload.isPlaying
+        )
+        return json.encodeToString(
             MediaWsEnvelope(
                 type = "playback.state",
                 deviceId = deviceId,
                 targetDeviceId = targetDeviceId,
                 role = "mobile",
-                payload = json.encodeToJsonElement(payload),
+                payload = json.encodeToJsonElement(normalized),
                 timestamp = System.currentTimeMillis()
             )
         )
+    }
+
+    fun sendPlaybackState(payload: PlaybackStatePayload, targetDeviceId: String? = null): Boolean {
+        val ws = webSocket ?: return false
+        return runCatching {
+            ws.send(encodePlaybackStateEnvelope(payload, targetDeviceId))
+        }.getOrDefault(false)
     }
 
     fun sendControlCommand(payload: ControlCommandPayload, targetDeviceId: String? = null): Boolean {

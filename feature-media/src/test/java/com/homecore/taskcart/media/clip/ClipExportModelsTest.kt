@@ -56,4 +56,12 @@ class ClipExportModelsTest {
         assertFalse(parsedWarn.burnedSubtitles)
         assertEquals("Nenhuma fala na legenda nesse trecho", parsedWarn.subtitleWarning)
     }
+
+    @Test
+    fun `generation ownership helper isolates cancelled and restarted exports`() {
+        assertTrue(isClipExportGenerationActive(currentGeneration = 1L, taskGeneration = 1L))
+        assertFalse(isClipExportGenerationActive(currentGeneration = 2L, taskGeneration = 1L))
+        assertTrue(isClipExportGenerationActive(currentGeneration = 2L, taskGeneration = 2L))
+        assertFalse(isClipExportGenerationActive(currentGeneration = 3L, taskGeneration = 2L))
+    }
 }

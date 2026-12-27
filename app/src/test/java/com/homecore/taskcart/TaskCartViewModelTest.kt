@@ -749,6 +749,60 @@ class TaskCartViewModelTest {
         assertTrue(scheduler.cancelledIds.contains(taskItem.id))
     }
 
+    @Test
+    fun timerMinutes_anchorsToUpdatedAtSkipsExpiredAndAvoidsReschedulingOnSync() = runTest(testDispatcher) {
+        val nowMs = java.time.Instant.parse("2026-12-27T18:00:00Z").toEpochMilli()
+        val futureUpdated = "2026-12-27T17:50:00Z"
+        val expiredUpdated = "2026-12-27T16:00:00Z"
+
+        val activeTimer = TaskCartItem(
+            id = 701L,
+            kind = ItemKind.TASK,
+            title = "Tirar o bolo do forno",
+            timerMinutes = 30,
+            createdByUserId = fernando.id,
+            createdAt = "2026-12-27T17:40:00Z",
+            updatedAt = futureUpdated
+        )
+        val expectedTrigger = java.time.Instant.parse(futureUpdated).toEpochMilli() + 30 * 60_000L
+        assertEquals(expectedTrigger, com.homecore.taskcart.ui.computeItemReminderTriggerAtMillis(activeTimer, nowMs))
+
+        val expiredTimer = activeTimer.copy(id = 702L, updatedAt = expiredUpdated)
+        assertEquals(null, com.homecore.taskcart.ui.computeItemReminderTriggerAtMillis(expiredTimer, nowMs))
+
+        val fallbackCreatedTimer = activeTimer.copy(id = 703L, updatedAt = "", createdAt = futureUpdated)
+        assertEquals(expectedTrigger, com.homecore.taskcart.ui.computeItemReminderTriggerAtMillis(fallbackCreatedTimer, nowMs))
+
+        // Repeated SSE syncs with the same updatedAt must NOT reschedule the reminder again.
+        val repo = InMemoryFakeRepository(listOf(fernando, cristhinne))
+        val scheduler = FakeScheduler()
+        val vm = TaskCartViewModel(
+            repository = repo,
+            reminderScheduler = scheduler,
+            enablePolling = true,
+            autoRestoreSession = false
+        )
+        authenticateViaSso(vm)
+        vm.setActiveCategory(TaskCartStreamCategory.TASKS)
+        runCurrent()
+
+        val liveNowIso = java.time.Instant.now().toString()
+        val liveTask = activeTimer.copy(id = 710L, updatedAt = liveNowIso, createdAt = liveNowIso)
+        repeat(2) { idx ->
+            repo.streamEvents.emit(
+                TaskCartStreamEvent(
+                    category = "tasks",
+                    serverTime = "2026-12-27T18:00:0${idx}Z",
+                    incremental = true,
+                    items = listOf(liveTask)
+                )
+            )
+            runCurrent()
+        }
+        assertEquals(1, scheduler.scheduledItems.count { it.first == 710L })
+        vm.setAppForeground(false)
+    }
+
     private class FakeScheduler : ReminderScheduler {
         val scheduledItems = mutableListOf<Pair<Long, ItemKind>>()
         val cancelledIds = mutableListOf<Long>()
@@ -977,7 +1031,8 @@ class TaskCartViewModelTest {
                 reminderTime = request.reminderTime,
                 reminderAt = request.reminderAt,
                 timerMinutes = request.timerMinutes,
-                assignedToUserId = request.assignedToUserId
+                assignedToUserId = request.assignedToUserId,
+                updatedAt = java.time.Instant.now().toString()
             )
             items[idx] = updated
             return updated

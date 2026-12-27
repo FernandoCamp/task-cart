@@ -9,9 +9,14 @@ import dev.jdtech.mpv.MPVLib
 import java.io.File
 import java.security.KeyStore
 import java.util.Locale
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
 
 data class MpvOptions(
     val vo: String = "gpu-next",
@@ -90,8 +95,17 @@ class MpvPlayerEngine(
     private val _state = MutableStateFlow(PlayerSnapshot())
     override val state: StateFlow<PlayerSnapshot> = _state.asStateFlow()
 
+    private val engineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val initLock = Any()
+
     @Volatile
     private var initialized = false
+
+    @Volatile
+    private var initializing = false
+
+    @Volatile
+    private var initGeneration = 0
 
     @Volatile
     private var currentSurface: Surface? = null
@@ -104,6 +118,9 @@ class MpvPlayerEngine(
 
     @Volatile
     private var pendingUrl: String? = null
+
+    @Volatile
+    private var pendingHeaders: Map<String, String> = emptyMap()
 
     @Volatile
     private var pendingStartMs: Long = 0L
@@ -175,6 +192,11 @@ class MpvPlayerEngine(
 
     private fun exportSystemCaBundle(context: Context): String? = runCatching {
         val outFile = File(context.filesDir, "mpv-cacert.pem")
+        val nowMs = System.currentTimeMillis()
+        val ageMs = nowMs - outFile.lastModified()
+        if (outFile.exists() && outFile.length() > 1024L && ageMs in 0L..CA_CACHE_MAX_AGE_MS) {
+            return@runCatching outFile.absolutePath
+        }
         val ks = KeyStore.getInstance("AndroidCAStore").apply { load(null) }
         val sb = StringBuilder()
         val aliases = ks.aliases()
@@ -190,7 +212,12 @@ class MpvPlayerEngine(
             count++
         }
         if (count == 0) return null
-        outFile.writeText(sb.toString())
+        val tmpFile = File(context.filesDir, "mpv-cacert.pem.tmp")
+        tmpFile.writeText(sb.toString())
+        if (!tmpFile.renameTo(outFile)) {
+            outFile.writeText(sb.toString())
+            tmpFile.delete()
+        }
         Log.i(TAG, "Exported $count system CA certs to ${outFile.absolutePath}")
         outFile.absolutePath
     }.onFailure { err ->
@@ -226,86 +253,117 @@ class MpvPlayerEngine(
     }.getOrNull()
 
     override fun initialize(context: Context) {
-        if (initialized) return
-        initialized = true
-        runCatching {
-            val caBundlePath = exportSystemCaBundle(context.applicationContext)
-            val fontsDirPath = ensureSubtitleFontDir(context.applicationContext)
-            MPVLib.create(context.applicationContext)
-            if (caBundlePath != null) {
-                MPVLib.setOptionString("tls-ca-file", caBundlePath)
-                MPVLib.setOptionString("tls-verify", "yes")
-            }
-            if (fontsDirPath != null) {
-                MPVLib.setOptionString("config", "yes")
-                MPVLib.setOptionString("config-dir", context.filesDir.absolutePath)
-                MPVLib.setOptionString("sub-font-provider", "none")
-                MPVLib.setOptionString("sub-fonts-dir", fontsDirPath)
-                MPVLib.setOptionString("sub-font", "Roboto")
-                MPVLib.setOptionString("osd-fonts-dir", fontsDirPath)
-                MPVLib.setOptionString("osd-font", "Roboto")
-                MPVLib.setOptionString("sub-font-size", "69")
-                MPVLib.setOptionString("sub-border-size", "3.0")
-                MPVLib.setOptionString("sub-shadow-offset", "1.5")
-                MPVLib.setOptionString("sub-margin-y", "38")
-            }
-            MPVLib.setOptionString("ytdl", "no")
-            MPVLib.setOptionString("user-agent", "Mozilla/5.0 (Linux; Android 15) HomeCoreMedia/1.0")
-            MPVLib.setOptionString("vo", options.vo)
-            MPVLib.setOptionString("gpu-context", "android")
-            MPVLib.setOptionString("hwdec", options.hwdec)
-            MPVLib.setOptionString("hwdec-codecs", "h264,hevc,mpeg4,mpeg2video,vp8,vp9,av1")
-            MPVLib.setOptionString("ao", "audiotrack,opensles")
-            MPVLib.setOptionString("keep-open", if (options.keepOpen) "yes" else "no")
-            MPVLib.setOptionString("cache", "yes")
-            MPVLib.setOptionString("demuxer-max-bytes", "64MiB")
-            MPVLib.setOptionString("demuxer-max-back-bytes", "64MiB")
-            MPVLib.setOptionString("demuxer-donate-buffer", "yes")
-            MPVLib.setOptionString("cache-secs", options.cacheSecs.toString())
-            MPVLib.setOptionString("keepaspect", "yes")
-            MPVLib.setOptionString("keepaspect-window", "no")
-            MPVLib.setOptionString("hr-seek", "yes")
-            MPVLib.setOptionString("hr-seek-framedrop", "yes")
-            MPVLib.setOptionString("sub-auto", "fuzzy")
-            MPVLib.init()
+        val appContext = context.applicationContext
+        val myGen: Int
+        synchronized(initLock) {
+            if (initialized || initializing) return
+            initializing = true
+            myGen = ++initGeneration
+        }
+        engineScope.launch {
+            runCatching {
+                val caBundlePath = exportSystemCaBundle(appContext)
+                val fontsDirPath = ensureSubtitleFontDir(appContext)
+                synchronized(initLock) {
+                    if (myGen != initGeneration) return@launch
+                    MPVLib.create(appContext)
+                    if (caBundlePath != null) {
+                        MPVLib.setOptionString("tls-ca-file", caBundlePath)
+                        MPVLib.setOptionString("tls-verify", "yes")
+                    }
+                    if (fontsDirPath != null) {
+                        MPVLib.setOptionString("config", "yes")
+                        MPVLib.setOptionString("config-dir", appContext.filesDir.absolutePath)
+                        MPVLib.setOptionString("sub-font-provider", "none")
+                        MPVLib.setOptionString("sub-fonts-dir", fontsDirPath)
+                        MPVLib.setOptionString("sub-font", "Roboto")
+                        MPVLib.setOptionString("osd-fonts-dir", fontsDirPath)
+                        MPVLib.setOptionString("osd-font", "Roboto")
+                        MPVLib.setOptionString("sub-font-size", "69")
+                        MPVLib.setOptionString("sub-border-size", "3.0")
+                        MPVLib.setOptionString("sub-shadow-offset", "1.5")
+                        MPVLib.setOptionString("sub-margin-y", "38")
+                    }
+                    MPVLib.setOptionString("ytdl", "no")
+                    MPVLib.setOptionString("user-agent", "Mozilla/5.0 (Linux; Android 15) HomeCoreMedia/1.0")
+                    MPVLib.setOptionString("vo", options.vo)
+                    MPVLib.setOptionString("gpu-context", "android")
+                    MPVLib.setOptionString("hwdec", options.hwdec)
+                    MPVLib.setOptionString("hwdec-codecs", "h264,hevc,mpeg4,mpeg2video,vp8,vp9,av1")
+                    MPVLib.setOptionString("ao", "audiotrack,opensles")
+                    MPVLib.setOptionString("keep-open", if (options.keepOpen) "yes" else "no")
+                    MPVLib.setOptionString("cache", "yes")
+                    MPVLib.setOptionString("demuxer-max-bytes", "64MiB")
+                    MPVLib.setOptionString("demuxer-max-back-bytes", "64MiB")
+                    MPVLib.setOptionString("demuxer-donate-buffer", "yes")
+                    MPVLib.setOptionString("cache-secs", options.cacheSecs.toString())
+                    MPVLib.setOptionString("keepaspect", "yes")
+                    MPVLib.setOptionString("keepaspect-window", "no")
+                    MPVLib.setOptionString("hr-seek", "yes")
+                    MPVLib.setOptionString("hr-seek-framedrop", "yes")
+                    MPVLib.setOptionString("sub-auto", "fuzzy")
+                    MPVLib.init()
 
-            MPVLib.addObserver(this)
-            MPVLib.observeProperty("time-pos", MPVLib.MPV_FORMAT_DOUBLE)
-            MPVLib.observeProperty("duration", MPVLib.MPV_FORMAT_DOUBLE)
-            MPVLib.observeProperty("pause", MPVLib.MPV_FORMAT_FLAG)
-            MPVLib.observeProperty("paused-for-cache", MPVLib.MPV_FORMAT_FLAG)
-            MPVLib.observeProperty("eof-reached", MPVLib.MPV_FORMAT_FLAG)
-            MPVLib.observeProperty("video-params/w", MPVLib.MPV_FORMAT_INT64)
-            MPVLib.observeProperty("video-params/h", MPVLib.MPV_FORMAT_INT64)
+                    MPVLib.addObserver(this@MpvPlayerEngine)
+                    MPVLib.observeProperty("time-pos", MPVLib.MPV_FORMAT_DOUBLE)
+                    MPVLib.observeProperty("duration", MPVLib.MPV_FORMAT_DOUBLE)
+                    MPVLib.observeProperty("pause", MPVLib.MPV_FORMAT_FLAG)
+                    MPVLib.observeProperty("paused-for-cache", MPVLib.MPV_FORMAT_FLAG)
+                    MPVLib.observeProperty("eof-reached", MPVLib.MPV_FORMAT_FLAG)
+                    MPVLib.observeProperty("video-params/w", MPVLib.MPV_FORMAT_INT64)
+                    MPVLib.observeProperty("video-params/h", MPVLib.MPV_FORMAT_INT64)
 
-            currentSurface?.let { surface ->
-                if (surface.isValid) {
-                    MPVLib.attachSurface(surface)
-                    MPVLib.setOptionString("force-window", "yes")
-                    if (lastSurfaceWidth > 0 && lastSurfaceHeight > 0) {
-                        MPVLib.setPropertyString("android-surface-size", "${lastSurfaceWidth}x${lastSurfaceHeight}")
+                    currentSurface?.let { surface ->
+                        if (surface.isValid) {
+                            MPVLib.attachSurface(surface)
+                            MPVLib.setOptionString("force-window", "yes")
+                            if (lastSurfaceWidth > 0 && lastSurfaceHeight > 0) {
+                                MPVLib.setPropertyString("android-surface-size", "${lastSurfaceWidth}x${lastSurfaceHeight}")
+                            }
+                        }
+                    }
+
+                    initialized = true
+                    initializing = false
+                }
+
+                _state.update {
+                    it.copy(
+                        isReady = true,
+                        nativeAvailable = true,
+                        statusMessage = null
+                    )
+                }
+
+                val urlToLoad: String?
+                val headersToLoad: Map<String, String>
+                val startMsToLoad: Long
+                synchronized(initLock) {
+                    urlToLoad = pendingUrl
+                    headersToLoad = pendingHeaders
+                    startMsToLoad = pendingStartMs
+                    pendingUrl = null
+                    pendingHeaders = emptyMap()
+                }
+                if (urlToLoad != null) {
+                    load(urlToLoad, headers = headersToLoad, startPositionMs = startMsToLoad)
+                }
+            }.onFailure { err ->
+                Log.e(TAG, "Falha ao inicializar libmpv", err)
+                synchronized(initLock) {
+                    if (myGen == initGeneration) {
+                        initialized = false
+                        initializing = false
                     }
                 }
+                _state.update {
+                    it.copy(
+                        isReady = false,
+                        nativeAvailable = false,
+                        statusMessage = "Erro libmpv: ${err.message}"
+                    )
+                }
             }
-
-            _state.value = _state.value.copy(
-                isReady = true,
-                nativeAvailable = true,
-                statusMessage = null
-            )
-
-            pendingUrl?.let { url ->
-                pendingUrl = null
-                load(url, startPositionMs = pendingStartMs)
-            }
-        }.onFailure { err ->
-            Log.e(TAG, "Falha ao inicializar libmpv", err)
-            initialized = false
-            _state.value = _state.value.copy(
-                isReady = false,
-                nativeAvailable = false,
-                statusMessage = "Erro libmpv: ${err.message}"
-            )
         }
     }
 
@@ -345,10 +403,15 @@ class MpvPlayerEngine(
     }
 
     override fun load(url: String, headers: Map<String, String>, startPositionMs: Long) {
+        pendingSubtitlePath = null
+        pendingSubtitleDelayMs = 0L
         if (!initialized) {
-            pendingUrl = url
-            pendingStartMs = startPositionMs
-            _state.value = _state.value.copy(activeUrl = url, statusMessage = "Carregando vídeo...")
+            synchronized(initLock) {
+                pendingUrl = url
+                pendingHeaders = headers
+                pendingStartMs = startPositionMs
+            }
+            _state.update { it.copy(activeUrl = url, activeSubtitleUrl = null, subtitleDelayMs = 0L, statusMessage = "Carregando vídeo...") }
             return
         }
         runCatching {
@@ -368,37 +431,46 @@ class MpvPlayerEngine(
             }
             MPVLib.setPropertyBoolean("pause", false)
             MPVLib.setPropertyDouble("speed", _state.value.speed.toDouble())
-            _state.value = _state.value.copy(
-                activeUrl = url,
-                positionMs = startPositionMs.coerceAtLeast(0L),
-                durationMs = 0L,
-                isPlaying = true,
-                audioTracks = emptyList(),
-                selectedAudioTrackId = null,
-                embeddedSubTracks = emptyList(),
-                activeEmbeddedSubId = null,
-                eofReached = false,
-                statusMessage = null
-            )
+            _state.update {
+                it.copy(
+                    activeUrl = url,
+                    activeSubtitleUrl = null,
+                    subtitleDelayMs = 0L,
+                    positionMs = startPositionMs.coerceAtLeast(0L),
+                    durationMs = 0L,
+                    isPlaying = true,
+                    audioTracks = emptyList(),
+                    selectedAudioTrackId = null,
+                    embeddedSubTracks = emptyList(),
+                    activeEmbeddedSubId = null,
+                    eofReached = false,
+                    statusMessage = null
+                )
+            }
         }.onFailure { err ->
             Log.e(TAG, "Falha ao carregar stream: $url", err)
-            _state.value = _state.value.copy(statusMessage = "Erro ao abrir stream: ${err.message}")
+            _state.update { it.copy(statusMessage = "Erro ao abrir stream: ${err.message}") }
         }
     }
 
     override fun play() {
         if (initialized) runCatching { MPVLib.setPropertyBoolean("pause", false) }
-        _state.value = _state.value.copy(isPlaying = true)
+        _state.update { it.copy(isPlaying = true) }
     }
 
     override fun pause() {
         if (initialized) runCatching { MPVLib.setPropertyBoolean("pause", true) }
-        _state.value = _state.value.copy(isPlaying = false)
+        _state.update { it.copy(isPlaying = false) }
     }
 
     override fun stop() {
-        pendingUrl = null
-        pendingStartMs = 0L
+        synchronized(initLock) {
+            pendingUrl = null
+            pendingHeaders = emptyMap()
+            pendingStartMs = 0L
+        }
+        pendingSubtitlePath = null
+        pendingSubtitleDelayMs = 0L
         fileLoaded = false
         awaitingStartFile = false
         clearSeekTracking()
@@ -410,19 +482,23 @@ class MpvPlayerEngine(
                 Log.w(TAG, "stop erro: ${err.message}")
             }
         }
-        _state.value = _state.value.copy(
-            isPlaying = false,
-            isBuffering = false,
-            activeUrl = null,
-            positionMs = 0L,
-            durationMs = 0L,
-            audioTracks = emptyList(),
-            selectedAudioTrackId = null,
-            embeddedSubTracks = emptyList(),
-            activeEmbeddedSubId = null,
-            eofReached = false,
-            statusMessage = null
-        )
+        _state.update {
+            it.copy(
+                isPlaying = false,
+                isBuffering = false,
+                activeUrl = null,
+                activeSubtitleUrl = null,
+                subtitleDelayMs = 0L,
+                positionMs = 0L,
+                durationMs = 0L,
+                audioTracks = emptyList(),
+                selectedAudioTrackId = null,
+                embeddedSubTracks = emptyList(),
+                activeEmbeddedSubId = null,
+                eofReached = false,
+                statusMessage = null
+            )
+        }
     }
 
     private fun issueSeek(
@@ -454,10 +530,12 @@ class MpvPlayerEngine(
                 runCatching { MPVLib.setPropertyDouble("time-pos", clamped / 1000.0) }
             }
         }
-        _state.value = _state.value.copy(
-            positionMs = desiredClamped,
-            eofReached = if (shouldClearEof) false else _state.value.eofReached
-        )
+        _state.update {
+            it.copy(
+                positionMs = desiredClamped,
+                eofReached = if (shouldClearEof) false else it.eofReached
+            )
+        }
     }
 
     override fun seekTo(positionMs: Long) {
@@ -508,7 +586,7 @@ class MpvPlayerEngine(
     override fun setSpeed(speed: Float) {
         val clamped = speed.coerceIn(0.5f, 2.5f)
         if (initialized) runCatching { MPVLib.setPropertyDouble("speed", clamped.toDouble()) }
-        _state.value = _state.value.copy(speed = clamped)
+        _state.update { it.copy(speed = clamped) }
     }
 
     override fun setPreferredAudioLangs(langs: List<String>) {
@@ -523,11 +601,12 @@ class MpvPlayerEngine(
             runCatching { MPVLib.setPropertyInt("aid", trackId) }
                 .onFailure { Log.w(TAG, "aid erro: ${it.message}") }
         }
-        val updated = _state.value.audioTracks.map { it.copy(selected = it.id == trackId) }
-        _state.value = _state.value.copy(
-            selectedAudioTrackId = trackId,
-            audioTracks = updated
-        )
+        _state.update { cur ->
+            cur.copy(
+                selectedAudioTrackId = trackId,
+                audioTracks = cur.audioTracks.map { it.copy(selected = it.id == trackId) }
+            )
+        }
     }
 
     override fun refreshAudioTracks() {
@@ -567,30 +646,34 @@ class MpvPlayerEngine(
                     }
                 }
             }
-            _state.value = _state.value.copy(
-                audioTracks = found,
-                selectedAudioTrackId = found.firstOrNull { it.selected }?.id ?: activeAid,
-                embeddedSubTracks = foundSubs,
-                activeEmbeddedSubId = foundSubs.firstOrNull { it.selected }?.id
-            )
+            _state.update {
+                it.copy(
+                    audioTracks = found,
+                    selectedAudioTrackId = found.firstOrNull { a -> a.selected }?.id ?: activeAid,
+                    embeddedSubTracks = foundSubs,
+                    activeEmbeddedSubId = foundSubs.firstOrNull { s -> s.selected }?.id
+                )
+            }
         }.onFailure { Log.w(TAG, "refreshAudioTracks erro: ${it.message}") }
     }
 
     override fun setEmbeddedSubTrack(trackId: Int) {
         pendingSubtitlePath = null
+        pendingSubtitleDelayMs = 0L
         if (initialized) {
             runCatching {
                 MPVLib.setPropertyInt("sid", trackId)
                 MPVLib.setPropertyDouble("sub-delay", 0.0)
             }.onFailure { Log.w(TAG, "sid=$trackId erro: ${it.message}") }
         }
-        val updated = _state.value.embeddedSubTracks.map { it.copy(selected = it.id == trackId) }
-        _state.value = _state.value.copy(
-            embeddedSubTracks = updated,
-            activeEmbeddedSubId = trackId,
-            activeSubtitleUrl = null,
-            subtitleDelayMs = 0L
-        )
+        _state.update { cur ->
+            cur.copy(
+                embeddedSubTracks = cur.embeddedSubTracks.map { it.copy(selected = it.id == trackId) },
+                activeEmbeddedSubId = trackId,
+                activeSubtitleUrl = null,
+                subtitleDelayMs = 0L
+            )
+        }
     }
 
     private fun normalizeTrackSubLang(raw: String?): String {
@@ -621,7 +704,12 @@ class MpvPlayerEngine(
     }
 
     override fun setSubtitleUrl(url: String?) {
-        _state.value = _state.value.copy(activeSubtitleUrl = url, activeEmbeddedSubId = if (url != null) null else _state.value.activeEmbeddedSubId)
+        _state.update {
+            it.copy(
+                activeSubtitleUrl = url,
+                activeEmbeddedSubId = if (url != null) null else it.activeEmbeddedSubId
+            )
+        }
         pendingSubtitlePath = url
         if (!initialized) return
         if (!url.isNullOrBlank()) {
@@ -633,21 +721,29 @@ class MpvPlayerEngine(
         } else {
             runCatching { MPVLib.setPropertyString("sid", "no") }
                 .onFailure { Log.w(TAG, "sid=no erro: ${it.message}") }
-            _state.value = _state.value.copy(activeEmbeddedSubId = null)
+            _state.update { it.copy(activeEmbeddedSubId = null) }
         }
     }
 
     override fun setSubtitleDelayMs(offsetMs: Long) {
         pendingSubtitleDelayMs = offsetMs
         if (initialized) runCatching { MPVLib.setPropertyDouble("sub-delay", -offsetMs / 1000.0) }
-        _state.value = _state.value.copy(subtitleDelayMs = offsetMs)
+        _state.update { it.copy(subtitleDelayMs = offsetMs) }
     }
 
     override fun release() {
-        val wasInit = initialized
-        currentSurface = null
-        initialized = false
-        pendingUrl = null
+        val wasInit: Boolean
+        synchronized(initLock) {
+            initGeneration++
+            wasInit = initialized
+            currentSurface = null
+            initialized = false
+            initializing = false
+            pendingUrl = null
+            pendingHeaders = emptyMap()
+        }
+        pendingSubtitlePath = null
+        pendingSubtitleDelayMs = 0L
         clearSeekTracking()
         if (wasInit) {
             runCatching {
@@ -663,8 +759,8 @@ class MpvPlayerEngine(
 
     override fun eventProperty(property: String, value: Long) {
         when (property) {
-            "video-params/w" -> _state.value = _state.value.copy(videoWidth = value.toInt().coerceAtLeast(0))
-            "video-params/h" -> _state.value = _state.value.copy(videoHeight = value.toInt().coerceAtLeast(0))
+            "video-params/w" -> _state.update { it.copy(videoWidth = value.toInt().coerceAtLeast(0)) }
+            "video-params/h" -> _state.update { it.copy(videoHeight = value.toInt().coerceAtLeast(0)) }
         }
     }
 
@@ -672,21 +768,21 @@ class MpvPlayerEngine(
 
     override fun eventProperty(property: String, value: Boolean) {
         when (property) {
-            "pause" -> _state.value = _state.value.copy(isPlaying = !value)
-            "paused-for-cache" -> _state.value = _state.value.copy(isBuffering = value)
+            "pause" -> _state.update { it.copy(isPlaying = !value) }
+            "paused-for-cache" -> _state.update { it.copy(isBuffering = value) }
             "eof-reached" -> {
                 if (value && fileLoaded) {
-                    val cur = _state.value
-                    val finalPos = if (cur.durationMs > 0L) cur.durationMs else cur.positionMs
-                    _state.value = cur.copy(
-                        isPlaying = false,
-                        positionMs = finalPos,
-                        eofReached = true
-                    )
+                    _state.update { cur ->
+                        val finalPos = if (cur.durationMs > 0L) cur.durationMs else cur.positionMs
+                        cur.copy(
+                            isPlaying = false,
+                            positionMs = finalPos,
+                            eofReached = true
+                        )
+                    }
                 } else if (!value) {
-                    val cur = _state.value
-                    if (cur.eofReached) {
-                        _state.value = cur.copy(eofReached = false)
+                    _state.update { cur ->
+                        if (cur.eofReached) cur.copy(eofReached = false) else cur
                     }
                 }
             }
@@ -732,19 +828,21 @@ class MpvPlayerEngine(
                         pendingSeekDirection = 0
                     }
                 }
-                val cur = _state.value
-                _state.value = cur.copy(
-                    positionMs = ms,
-                    statusMessage = if (ms > 0L && cur.statusMessage != null) null else cur.statusMessage
-                )
+                _state.update { cur ->
+                    cur.copy(
+                        positionMs = ms,
+                        statusMessage = if (ms > 0L && cur.statusMessage != null) null else cur.statusMessage
+                    )
+                }
             }
             "duration" -> {
                 val ms = (value * 1000.0).toLong().coerceAtLeast(0L)
-                val cur = _state.value
-                _state.value = cur.copy(
-                    durationMs = ms,
-                    statusMessage = if (ms > 0L && cur.statusMessage != null) null else cur.statusMessage
-                )
+                _state.update { cur ->
+                    cur.copy(
+                        durationMs = ms,
+                        statusMessage = if (ms > 0L && cur.statusMessage != null) null else cur.statusMessage
+                    )
+                }
             }
         }
     }
@@ -756,16 +854,18 @@ class MpvPlayerEngine(
                 awaitingStartFile = false
                 fileLoaded = false
                 clearSeekTracking()
-                _state.value = _state.value.copy(isBuffering = false, statusMessage = null)
+                _state.update { it.copy(isBuffering = false, statusMessage = null) }
             }
             MPVLib.MPV_EVENT_FILE_LOADED -> {
                 awaitingStartFile = false
                 fileLoaded = true
                 val paused = runCatching { MPVLib.getPropertyBoolean("pause") }.getOrNull() ?: false
-                _state.value = _state.value.copy(
-                    isPlaying = !paused,
-                    statusMessage = null
-                )
+                _state.update {
+                    it.copy(
+                        isPlaying = !paused,
+                        statusMessage = null
+                    )
+                }
                 refreshAudioTracks()
                 // Prefer muxed embedded subtitle in the user's preferred language (100% synced to this exact release!).
                 val embeddedMatch = if (autoSubEnabled) {
@@ -817,10 +917,12 @@ class MpvPlayerEngine(
                     }
                 }
                 val paused = runCatching { MPVLib.getPropertyBoolean("pause") }.getOrNull() ?: false
-                _state.value = _state.value.copy(
-                    isPlaying = !paused,
-                    statusMessage = null
-                )
+                _state.update {
+                    it.copy(
+                        isPlaying = !paused,
+                        statusMessage = null
+                    )
+                }
             }
             MPVLib.MPV_EVENT_END_FILE -> {
                 if (awaitingStartFile) {
@@ -829,21 +931,22 @@ class MpvPlayerEngine(
                 }
                 val wasLoaded = fileLoaded
                 fileLoaded = false
-                val cur = _state.value
-                val reachedEndNaturally = wasLoaded &&
-                    cur.durationMs > 0L &&
-                    cur.positionMs >= (cur.durationMs * 90L) / 100L
-                _state.value = cur.copy(
-                    isPlaying = false,
-                    isBuffering = false,
-                    positionMs = if (reachedEndNaturally) cur.durationMs else cur.positionMs,
-                    eofReached = reachedEndNaturally || cur.eofReached,
-                    statusMessage = if (!wasLoaded && cur.activeUrl != null && cur.durationMs <= 0L) {
-                        "Falha ao abrir vídeo — tente outra fonte"
-                    } else {
-                        cur.statusMessage
-                    }
-                )
+                _state.update { cur ->
+                    val reachedEndNaturally = wasLoaded &&
+                        cur.durationMs > 0L &&
+                        cur.positionMs >= (cur.durationMs * 90L) / 100L
+                    cur.copy(
+                        isPlaying = false,
+                        isBuffering = false,
+                        positionMs = if (reachedEndNaturally) cur.durationMs else cur.positionMs,
+                        eofReached = reachedEndNaturally || cur.eofReached,
+                        statusMessage = if (!wasLoaded && cur.activeUrl != null && cur.durationMs <= 0L) {
+                            "Falha ao abrir vídeo — tente outra fonte"
+                        } else {
+                            cur.statusMessage
+                        }
+                    )
+                }
             }
             else -> Unit
         }
@@ -851,5 +954,6 @@ class MpvPlayerEngine(
 
     companion object {
         private const val TAG = "MpvPlayerEngine"
+        private const val CA_CACHE_MAX_AGE_MS = 7L * 24L * 60L * 60L * 1000L
     }
 }

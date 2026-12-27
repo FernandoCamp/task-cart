@@ -12,7 +12,38 @@ import android.graphics.drawable.Icon
 import android.media.MediaMetadata
 import android.media.session.MediaSession
 import android.media.session.PlaybackState
+import android.os.SystemClock
 import com.homecore.taskcart.media.MediaActivity
+import kotlin.math.abs
+
+internal fun didNotificationMetaChange(
+    title: String,
+    subtitle: String,
+    lastTitle: String,
+    lastSubtitle: String
+): Boolean = title != lastTitle || subtitle != lastSubtitle
+
+internal fun shouldPushPlaybackState(
+    nowElapsedMs: Long,
+    lastPushElapsedMs: Long,
+    isPlaying: Boolean,
+    lastIsPlaying: Boolean?,
+    speed: Float,
+    lastSpeed: Float?,
+    positionMs: Long,
+    lastPositionMs: Long,
+    minIntervalMs: Long = 1_000L
+): Boolean {
+    if (lastIsPlaying == null || lastIsPlaying != isPlaying || lastSpeed != speed) return true
+    val elapsedSincePush = nowElapsedMs - lastPushElapsedMs
+    if (elapsedSincePush < 0L || elapsedSincePush >= minIntervalMs) return true
+    val expectedPos = if (isPlaying) {
+        lastPositionMs + (elapsedSincePush * speed).toLong()
+    } else {
+        lastPositionMs
+    }
+    return abs(positionMs - expectedPos) > 2_500L
+}
 
 /**
  * Integrates HomeCore Media playback with Android OS Media Controls
@@ -45,6 +76,9 @@ class MediaPlaybackNotifier(
     private var lastSubtitle: String = ""
     private var lastDurationMs: Long = 0L
     private var lastIsPlaying: Boolean? = null
+    private var lastSpeed: Float? = null
+    private var lastPositionMs: Long = 0L
+    private var lastStatePushElapsedMs: Long = 0L
     private var lastShown: Boolean = false
     private var receiverRegistered: Boolean = false
 
@@ -107,7 +141,8 @@ class MediaPlaybackNotifier(
             session.isActive = true
         }
 
-        if (title != lastTitle || subtitle != lastSubtitle || durationMs != lastDurationMs) {
+        val metaChanged = didNotificationMetaChange(title, subtitle, lastTitle, lastSubtitle)
+        if (metaChanged || durationMs != lastDurationMs) {
             lastTitle = title
             lastSubtitle = subtitle
             lastDurationMs = durationMs
@@ -119,23 +154,41 @@ class MediaPlaybackNotifier(
             session.setMetadata(meta)
         }
 
-        val pbState = if (isPlaying) PlaybackState.STATE_PLAYING else PlaybackState.STATE_PAUSED
-        val actions = PlaybackState.ACTION_PLAY or
-            PlaybackState.ACTION_PAUSE or
-            PlaybackState.ACTION_PLAY_PAUSE or
-            PlaybackState.ACTION_REWIND or
-            PlaybackState.ACTION_FAST_FORWARD or
-            PlaybackState.ACTION_SEEK_TO or
-            PlaybackState.ACTION_STOP
+        val effectiveSpeed = if (isPlaying) speed else 0f
+        val nowElapsed = SystemClock.elapsedRealtime()
+        val safePos = positionMs.coerceAtLeast(0L)
+        if (shouldPushPlaybackState(
+                nowElapsedMs = nowElapsed,
+                lastPushElapsedMs = lastStatePushElapsedMs,
+                isPlaying = isPlaying,
+                lastIsPlaying = lastIsPlaying,
+                speed = effectiveSpeed,
+                lastSpeed = lastSpeed,
+                positionMs = safePos,
+                lastPositionMs = lastPositionMs
+            )
+        ) {
+            lastStatePushElapsedMs = nowElapsed
+            lastSpeed = effectiveSpeed
+            lastPositionMs = safePos
+            val pbState = if (isPlaying) PlaybackState.STATE_PLAYING else PlaybackState.STATE_PAUSED
+            val actions = PlaybackState.ACTION_PLAY or
+                PlaybackState.ACTION_PAUSE or
+                PlaybackState.ACTION_PLAY_PAUSE or
+                PlaybackState.ACTION_REWIND or
+                PlaybackState.ACTION_FAST_FORWARD or
+                PlaybackState.ACTION_SEEK_TO or
+                PlaybackState.ACTION_STOP
 
-        session.setPlaybackState(
-            PlaybackState.Builder()
-                .setActions(actions)
-                .setState(pbState, positionMs.coerceAtLeast(0L), if (isPlaying) speed else 0f)
-                .build()
-        )
+            session.setPlaybackState(
+                PlaybackState.Builder()
+                    .setActions(actions)
+                    .setState(pbState, safePos, effectiveSpeed)
+                    .build()
+            )
+        }
 
-        if (!lastShown || lastIsPlaying != isPlaying || title != lastTitle || subtitle != lastSubtitle) {
+        if (!lastShown || lastIsPlaying != isPlaying || metaChanged) {
             lastShown = true
             lastIsPlaying = isPlaying
             postNotification(title, subtitle, isPlaying)
@@ -227,6 +280,9 @@ class MediaPlaybackNotifier(
     fun dismiss() {
         lastShown = false
         lastIsPlaying = null
+        lastSpeed = null
+        lastPositionMs = 0L
+        lastStatePushElapsedMs = 0L
         session.isActive = false
         runCatching { notificationManager.cancel(NOTIFICATION_ID) }
     }

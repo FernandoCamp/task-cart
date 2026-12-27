@@ -223,14 +223,17 @@ data class MediaWsEnvelope(
 @Serializable
 data class PlaybackStatePayload(
     @SerialName("title_id") val titleId: String = "",
+    @SerialName("imdb_id") val imdbId: String = titleId,
     val title: String = "",
     val type: String = "movie",
+    @SerialName("media_type") val mediaType: String = type,
     val season: Int? = null,
     val episode: Int? = null,
     @SerialName("stream_url") val streamUrl: String? = null,
     @SerialName("position_ms") val positionMs: Long = 0L,
     @SerialName("duration_ms") val durationMs: Long = 0L,
     @SerialName("is_playing") val isPlaying: Boolean = false,
+    val paused: Boolean = !isPlaying,
     @SerialName("subtitle_id") val subtitleId: String? = null,
     @SerialName("subtitle_offset_ms") val subtitleOffsetMs: Long = 0L,
     @SerialName("audio_lang") val audioLang: String? = null,
@@ -276,6 +279,10 @@ data class HandoffRequestPayload(
 @Serializable
 data class SubtitleSyncResultPayload(
     @SerialName("subtitle_id") val subtitleId: String? = null,
+    @SerialName("imdb_id") val imdbId: String? = null,
+    val season: Int? = null,
+    val episode: Int? = null,
+    val target: String? = null,
     @SerialName("offset_ms") val offsetMs: Long = 0L,
     val scale: Double? = null,
     val confidence: Double? = null,

@@ -74,12 +74,9 @@ object ScreenTextExtractor {
 
         val windowRoots = windows
             .orEmpty()
-            .filter { window ->
-                val root = window.root
-                val isOwn = root?.packageName?.toString() == OWN_PACKAGE
-                !isOwn && root != null
+            .mapNotNull { window ->
+                window.root?.takeIf { it.packageName?.toString() != OWN_PACKAGE }
             }
-            .mapNotNull { it.root }
 
         val rootsToScan = when {
             windowRoots.isNotEmpty() -> windowRoots

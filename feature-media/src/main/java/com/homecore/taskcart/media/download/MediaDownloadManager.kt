@@ -9,10 +9,14 @@ import java.io.RandomAccessFile
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
+import com.homecore.taskcart.media.ui.isTorrentioPlaceholderUrl
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -22,8 +26,10 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import okhttp3.Call
 import okhttp3.OkHttpClient
 import okhttp3.Request
 
@@ -76,9 +82,13 @@ class MediaDownloadManager private constructor(context: Context) {
     private var lastNotificationAtMs: Long = 0L
 
     init {
-        loadFromDisk()
-        startSchedulerLoop()
+        scope.launch {
+            loadFromDisk()
+            startSchedulerLoop()
+        }
     }
+
+    fun hasActiveDownloads(): Boolean = _downloads.value.any { it.isActive }
 
     private fun safeFileBase(id: String): String {
         return id.replace(Regex("[^a-zA-Z0-9_-]"), "_")
@@ -158,21 +168,14 @@ class MediaDownloadManager private constructor(context: Context) {
         subtitleLang: String?,
         subtitleLabel: String?
     ): DownloadItem {
+        require(!isTorrentioPlaceholderUrl(streamUrl)) {
+            "Fonte ainda baixando no Real-Debrid — tente outra fonte"
+        }
         val id = buildDownloadId(titleId, season, episode)
         val base = safeFileBase(id)
         val ext = inferExtension(streamUrl, streamTitle)
         val videoFile = File(downloadsDir, "$base.$ext")
         val subFile = File(downloadsDir, "$base.srt")
-
-        // Copy cached subtitle if already downloaded locally
-        val localSubPath = if (!subtitleLocalCachePath.isNullOrBlank() && File(subtitleLocalCachePath).exists()) {
-            runCatching {
-                File(subtitleLocalCachePath).copyTo(subFile, overwrite = true)
-                subFile.absolutePath
-            }.getOrNull()
-        } else {
-            null
-        }
 
         val item = DownloadItem(
             id = id,
@@ -191,7 +194,7 @@ class MediaDownloadManager private constructor(context: Context) {
             expectedBytes = expectedBytes.coerceAtLeast(0L),
             downloadedBytes = 0L,
             localVideoPath = videoFile.absolutePath,
-            localSubtitlePath = localSubPath,
+            localSubtitlePath = null,
             subtitleLang = subtitleLang,
             subtitleLabel = subtitleLabel,
             status = DownloadStatus.QUEUED,
@@ -203,6 +206,21 @@ class MediaDownloadManager private constructor(context: Context) {
         )
 
         scope.launch {
+            val localSubPath = if (!subtitleLocalCachePath.isNullOrBlank()) {
+                val src = File(subtitleLocalCachePath)
+                if (src.exists()) {
+                    runCatching {
+                        src.copyTo(subFile, overwrite = true)
+                        subFile.absolutePath
+                    }.getOrNull()
+                } else {
+                    null
+                }
+            } else {
+                null
+            }
+            val preparedItem = if (localSubPath != null) item.copy(localSubtitlePath = localSubPath) else item
+
             stateMutex.withLock {
                 // Cancel previous job for same ID if replacing
                 activeJobs.remove(id)?.cancel()
@@ -212,7 +230,7 @@ class MediaDownloadManager private constructor(context: Context) {
                 if (partFile.exists()) partFile.delete()
                 if (videoFile.exists()) videoFile.delete()
 
-                val updated = listOf(item) + _downloads.value.filterNot { it.id == id }
+                val updated = listOf(preparedItem) + _downloads.value.filterNot { it.id == id }
                 _downloads.value = updated
                 persistToDisk(updated)
             }
@@ -365,145 +383,161 @@ class MediaDownloadManager private constructor(context: Context) {
         }
     }
 
-    private fun launchDownloadJob(item: DownloadItem) {
-        if (activeJobs.containsKey(item.id)) return
-        val startElapsed = SystemClock.elapsedRealtime()
-        activeStartMs[item.id] = startElapsed
-        activeSpeedBps[item.id] = 0L
+    private suspend fun launchDownloadJob(item: DownloadItem) {
+        val callRef = AtomicReference<Call?>(null)
+        val job = stateMutex.withLock {
+            if (activeJobs.containsKey(item.id)) return
+            val startElapsed = SystemClock.elapsedRealtime()
+            activeStartMs[item.id] = startElapsed
+            activeSpeedBps[item.id] = 0L
 
-        val job = scope.launch {
-            updateItem(item.id) {
-                it.copy(status = DownloadStatus.DOWNLOADING, errorMessage = null, speedBytesPerSec = 0L)
-            }
-            publishNotification(force = true)
-
-            val videoFile = File(item.localVideoPath)
-            val partFile = File("${item.localVideoPath}.part")
-            val existingBytes = if (partFile.exists()) partFile.length() else 0L
-
-            try {
-                val reqBuilder = Request.Builder()
-                    .url(item.streamUrl)
-                    .header("User-Agent", "Mozilla/5.0 (Linux; Android 15) HomeCoreMedia/1.0")
-                if (existingBytes > 0L) {
-                    reqBuilder.header("Range", "bytes=$existingBytes-")
+            val createdJob = scope.launch(start = CoroutineStart.LAZY) {
+                updateItem(item.id) {
+                    it.copy(status = DownloadStatus.DOWNLOADING, errorMessage = null, speedBytesPerSec = 0L)
                 }
+                publishNotification(force = true)
 
-                httpClient.newCall(reqBuilder.build()).execute().use { response ->
-                    if (!response.isSuccessful) {
-                        throw IllegalStateException("HTTP ${response.code}")
-                    }
-                    val isPartial = response.code == 206 && existingBytes > 0L
-                    val body = response.body ?: throw IllegalStateException("Resposta vazia")
-                    val contentLen = body.contentLength()
-                    val totalBytes = when {
-                        isPartial && contentLen > 0L -> existingBytes + contentLen
-                        contentLen > 0L -> contentLen
-                        else -> item.expectedBytes
-                    }
+                val videoFile = File(item.localVideoPath)
+                val partFile = File("${item.localVideoPath}.part")
+                val existingBytes = if (partFile.exists()) partFile.length() else 0L
 
-                    var downloaded = if (isPartial) existingBytes else 0L
-                    if (!isPartial && partFile.exists()) {
-                        partFile.delete()
+                try {
+                    val reqBuilder = Request.Builder()
+                        .url(item.streamUrl)
+                        .header("User-Agent", "Mozilla/5.0 (Linux; Android 15) HomeCoreMedia/1.0")
+                    if (existingBytes > 0L) {
+                        reqBuilder.header("Range", "bytes=$existingBytes-")
                     }
 
-                    updateItem(item.id) {
-                        it.copy(downloadedBytes = downloaded, expectedBytes = maxOf(it.expectedBytes, totalBytes))
-                    }
-
-                    val input = body.byteStream()
-                    val buffer = ByteArray(64 * 1024)
-                    var windowBytes = 0L
-                    var lastSampleAt = SystemClock.elapsedRealtime()
-                    var lastPersistAt = lastSampleAt
-
-                    val output = if (isPartial) {
-                        RandomAccessFile(partFile, "rw").apply { seek(existingBytes) }
-                    } else {
-                        null
-                    }
-                    val fos = if (!isPartial) FileOutputStream(partFile, false) else null
-
-                    try {
-                        while (isActive) {
-                            val read = input.read(buffer)
-                            if (read == -1) break
-                            if (output != null) {
-                                output.write(buffer, 0, read)
-                            } else {
-                                fos?.write(buffer, 0, read)
-                            }
-                            downloaded += read
-                            windowBytes += read
-
-                            val now = SystemClock.elapsedRealtime()
-                            val elapsed = now - lastSampleAt
-                            if (elapsed >= 700L) {
-                                val speed = (windowBytes * 1000L) / elapsed.coerceAtLeast(1L)
-                                activeSpeedBps[item.id] = speed
-                                windowBytes = 0L
-                                lastSampleAt = now
-                                updateItem(
-                                    id = item.id,
-                                    persist = (now - lastPersistAt) >= 4_000L
-                                ) { cur ->
-                                    cur.copy(
-                                        downloadedBytes = downloaded,
-                                        expectedBytes = maxOf(cur.expectedBytes, totalBytes),
-                                        speedBytesPerSec = speed
-                                    )
-                                }
-                                if (now - lastPersistAt >= 4_000L) lastPersistAt = now
-                                publishNotification(force = false)
-                            }
+                    val call = httpClient.newCall(reqBuilder.build())
+                    callRef.set(call)
+                    call.execute().use { response ->
+                        if (response.code == 416) {
+                            if (partFile.exists()) partFile.delete()
+                            throw IllegalStateException("HTTP 416 (arquivo parcial removido)")
                         }
-                    } finally {
-                        runCatching { output?.close() }
-                        runCatching { fos?.close() }
+                        if (!response.isSuccessful) {
+                            throw IllegalStateException("HTTP ${response.code}")
+                        }
+                        val isPartial = response.code == 206 && existingBytes > 0L
+                        val body = response.body ?: throw IllegalStateException("Resposta vazia")
+                        val contentLen = body.contentLength()
+                        val totalBytes = when {
+                            isPartial && contentLen > 0L -> existingBytes + contentLen
+                            contentLen > 0L -> contentLen
+                            else -> item.expectedBytes
+                        }
+
+                        var downloaded = if (isPartial) existingBytes else 0L
+                        if (!isPartial && partFile.exists()) {
+                            partFile.delete()
+                        }
+
+                        updateItem(item.id) {
+                            it.copy(downloadedBytes = downloaded, expectedBytes = maxOf(it.expectedBytes, totalBytes))
+                        }
+
+                        val input = body.byteStream()
+                        val buffer = ByteArray(64 * 1024)
+                        var windowBytes = 0L
+                        var lastSampleAt = SystemClock.elapsedRealtime()
+                        var lastPersistAt = lastSampleAt
+
+                        val output = if (isPartial) {
+                            RandomAccessFile(partFile, "rw").apply { seek(existingBytes) }
+                        } else {
+                            null
+                        }
+                        val fos = if (!isPartial) FileOutputStream(partFile, false) else null
+
+                        try {
+                            while (isActive) {
+                                val read = input.read(buffer)
+                                if (read == -1) break
+                                if (output != null) {
+                                    output.write(buffer, 0, read)
+                                } else {
+                                    fos?.write(buffer, 0, read)
+                                }
+                                downloaded += read
+                                windowBytes += read
+
+                                val now = SystemClock.elapsedRealtime()
+                                val elapsed = now - lastSampleAt
+                                if (elapsed >= 700L) {
+                                    val speed = (windowBytes * 1000L) / elapsed.coerceAtLeast(1L)
+                                    activeSpeedBps[item.id] = speed
+                                    windowBytes = 0L
+                                    lastSampleAt = now
+                                    updateItem(
+                                        id = item.id,
+                                        persist = (now - lastPersistAt) >= 4_000L
+                                    ) { cur ->
+                                        cur.copy(
+                                            downloadedBytes = downloaded,
+                                            expectedBytes = maxOf(cur.expectedBytes, totalBytes),
+                                            speedBytesPerSec = speed
+                                        )
+                                    }
+                                    if (now - lastPersistAt >= 4_000L) lastPersistAt = now
+                                    publishNotification(force = false)
+                                }
+                            }
+                        } finally {
+                            runCatching { output?.close() }
+                            runCatching { fos?.close() }
+                        }
+
+                        if (!isActive) return@launch
+
+                        if (videoFile.exists()) videoFile.delete()
+                        if (!partFile.renameTo(videoFile)) {
+                            partFile.copyTo(videoFile, overwrite = true)
+                            partFile.delete()
+                        }
+
+                        val completedItem = updateItem(item.id) { cur ->
+                            cur.copy(
+                                status = DownloadStatus.COMPLETED,
+                                downloadedBytes = videoFile.length(),
+                                expectedBytes = videoFile.length(),
+                                speedBytesPerSec = 0L,
+                                completedAtMs = System.currentTimeMillis(),
+                                errorMessage = null
+                            )
+                        }
+                        if (completedItem != null) {
+                            MediaDownloadService.notifyCompleted(appContext, completedItem)
+                        }
                     }
-
-                    if (!isActive) return@launch
-
-                    if (videoFile.exists()) videoFile.delete()
-                    if (!partFile.renameTo(videoFile)) {
-                        partFile.copyTo(videoFile, overwrite = true)
-                        partFile.delete()
-                    }
-
-                    val completedItem = updateItem(item.id) { cur ->
+                } catch (_: CancellationException) {
+                    // Handled by cancel/delete
+                } catch (e: Exception) {
+                    Log.w(TAG, "Download failed for ${item.id}: ${e.message}")
+                    updateItem(item.id) { cur ->
                         cur.copy(
-                            status = DownloadStatus.COMPLETED,
-                            downloadedBytes = videoFile.length(),
-                            expectedBytes = videoFile.length(),
+                            status = DownloadStatus.FAILED,
                             speedBytesPerSec = 0L,
-                            completedAtMs = System.currentTimeMillis(),
-                            errorMessage = null
+                            errorMessage = e.message?.take(120) ?: "Falha no download"
                         )
                     }
-                    if (completedItem != null) {
-                        MediaDownloadService.notifyCompleted(appContext, completedItem)
+                } finally {
+                    withContext(NonCancellable) {
+                        activeJobs.remove(item.id)
+                        activeStartMs.remove(item.id)
+                        activeSpeedBps.remove(item.id)
+                        evaluateScheduler()
+                        publishNotification(force = true)
                     }
                 }
-            } catch (_: CancellationException) {
-                // Handled by cancel/delete
-            } catch (e: Exception) {
-                Log.w(TAG, "Download failed for ${item.id}: ${e.message}")
-                updateItem(item.id) { cur ->
-                    cur.copy(
-                        status = DownloadStatus.FAILED,
-                        speedBytesPerSec = 0L,
-                        errorMessage = e.message?.take(120) ?: "Falha no download"
-                    )
-                }
-            } finally {
-                activeJobs.remove(item.id)
-                activeStartMs.remove(item.id)
-                activeSpeedBps.remove(item.id)
-                evaluateScheduler()
-                publishNotification(force = true)
             }
+            createdJob.invokeOnCompletion {
+                callRef.get()?.cancel()
+            }
+            activeJobs[item.id] = createdJob
+            createdJob
         }
-        activeJobs[item.id] = job
+        job.start()
     }
 
     private suspend fun updateItem(

@@ -14,7 +14,10 @@ class SilenceDetector(
 ) {
     enum class Decision { CONTINUE, STOP_SPEECH_ENDED, STOP_MAX_DURATION, CANCEL_NO_SPEECH }
 
+    @Volatile
     private var startedAtMs: Long = -1L
+
+    @Volatile
     private var lastSpeechAtMs: Long = -1L
 
     val hasSpeech: Boolean get() = lastSpeechAtMs >= 0L

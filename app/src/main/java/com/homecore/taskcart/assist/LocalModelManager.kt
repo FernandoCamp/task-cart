@@ -8,10 +8,15 @@ import androidx.work.NetworkType
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.workDataOf
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.job
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -20,6 +25,7 @@ import okhttp3.Request
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
+import java.net.URI
 import java.util.concurrent.TimeUnit
 
 sealed interface ModelDownloadState {
@@ -104,10 +110,26 @@ object LocalModelManager {
         WorkManager.getInstance(context).cancelUniqueWork(WORK_NAME)
     }
 
+    private val PRIVATE_192_168_REGEX =
+        Regex("^192\\.168\\.(25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)\\.(25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)$")
+
+    internal fun isAllowedModelUrl(raw: String): Boolean {
+        val clean = raw.trim()
+        val uri = runCatching { URI(clean) }.getOrNull() ?: return false
+        val scheme = uri.scheme?.lowercase() ?: return false
+        val host = uri.host?.lowercase() ?: return false
+        if (host.isBlank()) return false
+        return when (scheme) {
+            "https" -> true
+            "http" -> PRIVATE_192_168_REGEX.matches(host)
+            else -> false
+        }
+    }
+
     suspend fun downloadModel(context: Context, modelUrl: String): Result<File> = withContext(Dispatchers.IO) {
         downloadMutex.withLock {
             val cleanUrl = modelUrl.trim()
-            if (!cleanUrl.startsWith("https://") && !cleanUrl.startsWith("http://192.168.")) {
+            if (!isAllowedModelUrl(cleanUrl)) {
                 val err = "URL de modelo inválida (use HTTPS ou LAN local)."
                 _state.value = ModelDownloadState.Error(err)
                 return@withLock Result.failure(IllegalArgumentException(err))
@@ -128,13 +150,17 @@ object LocalModelManager {
             val existingTmpBytes = if (tmpFile.exists()) tmpFile.length() else 0L
             _state.value = ModelDownloadState.Downloading(0f, existingTmpBytes, -1L)
 
+            val coroutineCtx = currentCoroutineContext()
+            var cancelHandle: kotlinx.coroutines.DisposableHandle? = null
             try {
                 val requestBuilder = Request.Builder().url(cleanUrl).get()
                 if (existingTmpBytes > 0L) {
                     requestBuilder.header("Range", "bytes=$existingTmpBytes-")
                 }
 
-                downloadClient.newCall(requestBuilder.build()).execute().use { response ->
+                val call = downloadClient.newCall(requestBuilder.build())
+                cancelHandle = coroutineCtx.job.invokeOnCompletion { call.cancel() }
+                call.execute().use { response ->
                     if (response.code == 416 && existingTmpBytes > 0L) {
                         tmpFile.delete()
                         throw IOException("Range inválido, tentando novamente do início.")
@@ -154,7 +180,8 @@ object LocalModelManager {
                             val buffer = ByteArray(64 * 1024)
                             var downloaded = baseBytes
                             var lastEmitMs = 0L
-                            while (true) {
+                            while (coroutineCtx.isActive) {
+                                coroutineCtx.ensureActive()
                                 val read = input.read(buffer)
                                 if (read == -1) break
                                 output.write(buffer, 0, read)
@@ -170,6 +197,7 @@ object LocalModelManager {
                                     _state.value = ModelDownloadState.Downloading(progress, downloaded, totalBytes)
                                 }
                             }
+                            coroutineCtx.ensureActive()
                             output.flush()
                         }
                     }
@@ -195,10 +223,14 @@ object LocalModelManager {
 
                 _state.value = ModelDownloadState.Installed(finalFile.name, finalFile.length())
                 Result.success(finalFile)
+            } catch (exc: CancellationException) {
+                throw exc
             } catch (exc: Exception) {
                 val msg = exc.message ?: "Erro ao baixar modelo local"
                 _state.value = ModelDownloadState.Error(msg)
                 Result.failure(exc)
+            } finally {
+                cancelHandle?.dispose()
             }
         }
     }

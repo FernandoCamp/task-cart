@@ -32,6 +32,63 @@ class MediaApiException(
     override val message: String
 ) : IOException(message)
 
+internal fun buildMediaStreamId(
+    indexer: String,
+    infoHash: String?,
+    fileIdx: Int?,
+    idx: Int
+): String = "$indexer-${infoHash ?: "direct"}-${fileIdx ?: idx}-$idx"
+
+internal data class LocalMediaPreferencesData(
+    val preferredQuality: String? = null,
+    val preferredAudioLang: String? = null,
+    val autoPlayNext: Boolean? = null,
+    val hasTvDeviceId: Boolean = false,
+    val tvDeviceId: String? = null
+)
+
+internal fun mergeMediaConfigWithLocal(
+    remote: MediaConfig,
+    local: LocalMediaPreferencesData
+): MediaConfig = remote.copy(
+    preferredQuality = local.preferredQuality ?: remote.preferredQuality,
+    preferredAudioLang = local.preferredAudioLang ?: remote.preferredAudioLang,
+    autoPlayNext = local.autoPlayNext ?: remote.autoPlayNext,
+    tvDeviceId = if (local.hasTvDeviceId) local.tvDeviceId else remote.tvDeviceId
+)
+
+class MediaLocalPreferences(context: Context) {
+    private val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
+    internal fun read(): LocalMediaPreferencesData = LocalMediaPreferencesData(
+        preferredQuality = prefs.getString(KEY_QUALITY, null),
+        preferredAudioLang = prefs.getString(KEY_AUDIO_LANG, null),
+        autoPlayNext = if (prefs.contains(KEY_AUTO_PLAY_NEXT)) prefs.getBoolean(KEY_AUTO_PLAY_NEXT, true) else null,
+        hasTvDeviceId = prefs.contains(KEY_TV_DEVICE_ID),
+        tvDeviceId = prefs.getString(KEY_TV_DEVICE_ID, null)?.takeIf { it.isNotBlank() }
+    )
+
+    fun savePatch(patch: MediaConfigPatch) {
+        val editor = prefs.edit()
+        patch.preferredQuality?.let { editor.putString(KEY_QUALITY, it) }
+        patch.preferredAudioLang?.let { editor.putString(KEY_AUDIO_LANG, it) }
+        patch.autoPlayNext?.let { editor.putBoolean(KEY_AUTO_PLAY_NEXT, it) }
+        // tvDeviceId is nullable; callers pass explicit value when saving settings.
+        editor.putString(KEY_TV_DEVICE_ID, patch.tvDeviceId?.trim().orEmpty())
+        editor.apply()
+    }
+
+    fun mergeInto(remote: MediaConfig): MediaConfig = mergeMediaConfigWithLocal(remote, read())
+
+    companion object {
+        private const val PREFS_NAME = "homecore_media_prefs"
+        private const val KEY_QUALITY = "preferred_quality"
+        private const val KEY_AUDIO_LANG = "preferred_audio_lang"
+        private const val KEY_AUTO_PLAY_NEXT = "auto_play_next"
+        private const val KEY_TV_DEVICE_ID = "tv_device_id"
+    }
+}
+
 @Serializable
 private data class BackendContinueItem(
     @SerialName("imdb_id") val imdbId: String = "",
@@ -469,7 +526,7 @@ class MediaApiClient(
         decodeList<BackendStreamItem>(body, "streams").mapIndexed { idx, s ->
             val qualityParts = listOfNotNull(s.parsed?.resolution, s.parsed?.hdr, s.parsed?.codec)
             MediaStream(
-                id = s.infoHash ?: "${s.indexer}-$idx",
+                id = buildMediaStreamId(s.indexer, s.infoHash, s.fileIdx, idx),
                 title = s.title.ifBlank { s.rawName },
                 name = s.rawName.ifBlank { s.indexer },
                 url = s.url,
@@ -510,8 +567,18 @@ class MediaApiClient(
         runCatching {
             val subsDir = java.io.File(cacheDir, "subs").apply { mkdirs() }
             val key = url.hashCode().toUInt().toString(16)
-            val dest = java.io.File(subsDir, "sub_$key.srt")
-            if (dest.exists() && dest.length() > 64L) return@withContext dest.absolutePath
+            val pathLower = url.substringBefore('?').substringBefore('#').lowercase()
+            val urlExt = when {
+                pathLower.endsWith(".ass") -> "ass"
+                pathLower.endsWith(".ssa") -> "ssa"
+                pathLower.endsWith(".vtt") -> "vtt"
+                else -> "srt"
+            }
+            val existing = listOf(urlExt, "ass", "ssa", "vtt", "srt")
+                .distinct()
+                .map { ext -> java.io.File(subsDir, "sub_$key.$ext") }
+                .firstOrNull { it.exists() && it.length() > 64L }
+            if (existing != null) return@withContext existing.absolutePath
             val req = Request.Builder()
                 .url(url)
                 .header("User-Agent", "Mozilla/5.0 (Linux; Android 15) HomeCoreMedia/1.0")
@@ -523,8 +590,13 @@ class MediaApiClient(
                 if (bytes.size < 32) return@withContext null
                 val preview = String(bytes, 0, minOf(bytes.size, 600), Charsets.UTF_8).lowercase()
                 if (preview.contains("allsubs.org")) return@withContext null
-                val cueCount = String(bytes, Charsets.UTF_8).split("-->").size - 1
-                if (cueCount < 40) return@withContext null
+                val fullText = String(bytes, Charsets.UTF_8)
+                val cueCount = fullText.split("-->").size - 1
+                val isAss = fullText.contains("Dialogue:", ignoreCase = false) ||
+                    preview.contains("[script info]")
+                if (cueCount < 1 && !isAss) return@withContext null
+                val finalExt = if (isAss && urlExt == "srt") "ass" else urlExt
+                val dest = java.io.File(subsDir, "sub_$key.$finalExt")
                 dest.writeBytes(bytes)
                 dest.absolutePath
             }

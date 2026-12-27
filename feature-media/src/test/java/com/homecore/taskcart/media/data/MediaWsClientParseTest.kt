@@ -292,4 +292,61 @@ class MediaWsClientParseTest {
     fun ignoresPongControlFrame() {
         assertEquals(null, client.parseIncomingEvent("""{"type":"pong"}"""))
     }
+
+    @Test
+    fun encodesOutboundPlaybackStateWithImdbIdMediaTypeAndPaused() {
+        val parser = kotlinx.serialization.json.Json { ignoreUnknownKeys = true }
+        val playingJson = client.encodePlaybackStateEnvelope(
+            PlaybackStatePayload(
+                titleId = "tt0133093",
+                title = "The Matrix",
+                type = "movie",
+                streamUrl = "https://cdn.example/matrix.mkv",
+                positionMs = 15_000L,
+                durationMs = 8_000_000L,
+                isPlaying = true
+            )
+        )
+        val playingRoot = parser.parseToJsonElement(playingJson) as kotlinx.serialization.json.JsonObject
+        val playingPayload = playingRoot["payload"] as kotlinx.serialization.json.JsonObject
+        assertEquals("tt0133093", playingPayload.str("imdb_id"))
+        assertEquals("movie", playingPayload.str("media_type"))
+        assertEquals(false, playingPayload.bool("paused"))
+
+        // Even if caller mutated isPlaying via copy(...) without updating paused, encoder normalizes it.
+        val pausedJson = client.encodePlaybackStateEnvelope(
+            PlaybackStatePayload(
+                titleId = "tt0944947",
+                type = "series",
+                isPlaying = true
+            ).copy(isPlaying = false)
+        )
+        val pausedRoot = parser.parseToJsonElement(pausedJson) as kotlinx.serialization.json.JsonObject
+        val pausedPayload = pausedRoot["payload"] as kotlinx.serialization.json.JsonObject
+        assertEquals("tt0944947", pausedPayload.str("imdb_id"))
+        assertEquals("series", pausedPayload.str("media_type"))
+        assertEquals(true, pausedPayload.bool("paused"))
+    }
+
+    @Test
+    fun ensureAliveDoesNotResetBackoffUnlessNetworkRestored() {
+        val ws = MediaWsClient(
+            authProvider = object : MediaAuthProvider {
+                override suspend fun getCredentials() = MediaAuthCredentials(
+                    serverUrl = "not-a-valid-url",
+                    token = "test-token"
+                )
+            },
+            deviceId = "mobile-ensure-alive-test"
+        )
+        ws.markWaitingForBackoffForTest(active = true, attempt = 4)
+        ws.ensureAlive()
+        assertTrue(ws.isWaitingForBackoff())
+        assertEquals(4, ws.currentReconnectAttempt())
+
+        ws.ensureAlive(networkRestored = true)
+        assertFalse(ws.isWaitingForBackoff())
+        assertEquals(0, ws.currentReconnectAttempt())
+        ws.disconnect()
+    }
 }

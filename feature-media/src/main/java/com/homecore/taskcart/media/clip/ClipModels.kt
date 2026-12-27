@@ -35,7 +35,8 @@ data class ClipExportState(
 data class SavedClipResult(
     val uriString: String,
     val fileName: String,
-    val sizeBytes: Long
+    val sizeBytes: Long,
+    val warning: String? = null
 )
 
 data class ClipExportRequestParams(

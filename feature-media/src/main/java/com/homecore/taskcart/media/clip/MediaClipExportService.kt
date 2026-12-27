@@ -29,7 +29,12 @@ class MediaClipExportService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        when (intent?.action) {
+        if (intent == null) {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        when (intent.action) {
             ACTION_CANCEL -> {
                 MediaClipManager.getInstance(applicationContext).cancelExport()
                 stopForeground(STOP_FOREGROUND_REMOVE)
@@ -69,6 +74,7 @@ class MediaClipExportService : Service() {
     }
 
     override fun onTimeout(startId: Int, fgsType: Int) {
+        MediaClipManager.getInstance(applicationContext).cancelExport()
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
     }

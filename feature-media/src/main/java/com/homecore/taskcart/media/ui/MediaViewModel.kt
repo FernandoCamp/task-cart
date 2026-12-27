@@ -13,10 +13,12 @@ import com.homecore.taskcart.media.clip.buildClipFilename
 import com.homecore.taskcart.media.data.ControlCommandPayload
 import com.homecore.taskcart.media.data.HandoffRequestPayload
 import com.homecore.taskcart.media.data.MediaApiClient
+import com.homecore.taskcart.media.data.MediaApiException
 import com.homecore.taskcart.media.data.MediaConfig
 import com.homecore.taskcart.media.data.MediaConfigPatch
 import com.homecore.taskcart.media.data.MediaDeviceInfo
 import com.homecore.taskcart.media.data.MediaEpisode
+import com.homecore.taskcart.media.data.MediaLocalPreferences
 import com.homecore.taskcart.media.data.MediaRecommendationShelf
 import com.homecore.taskcart.media.data.MediaRecommendationsResponse
 import com.homecore.taskcart.media.data.MediaResolveRequest
@@ -43,7 +45,10 @@ import com.homecore.taskcart.media.player.MediaPlayerEngine
 import com.homecore.taskcart.media.player.PlayerSnapshot
 import com.homecore.taskcart.media.player.SubtitleTrackInfo
 import com.homecore.taskcart.media.player.shouldIgnoreStaleCastSeekPosition
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
@@ -323,6 +328,7 @@ class MediaViewModel(
     val uiState: StateFlow<MediaUiState> = _uiState.asStateFlow()
 
     private var appContext: Context? = null
+    private var localPrefs: MediaLocalPreferences? = null
     private var downloadManager: MediaDownloadManager? = null
     private var currentPlaybackCompleted: Boolean = false
     private var activeStreamInfoHash: String? = null
@@ -336,6 +342,9 @@ class MediaViewModel(
     private var searchRequestJob: Job? = null
     private var openTitleJob: Job? = null
     private var detailStreamsJob: Job? = null
+    private var playbackJob: Job? = null
+    private var subtitleJob: Job? = null
+    private var subtitleSyncTimeoutJob: Job? = null
     private var preloadJob: Job? = null
     private var clipManager: MediaClipManager? = null
     private var preloadedNext: PreloadedNextEpisode? = null
@@ -410,6 +419,11 @@ class MediaViewModel(
     fun initPlayer(context: Context) {
         val appCtx = context.applicationContext
         appContext = appCtx
+        if (localPrefs == null) {
+            val prefs = MediaLocalPreferences(appCtx)
+            localPrefs = prefs
+            _uiState.update { cur -> cur.copy(config = prefs.mergeInto(cur.config)) }
+        }
         playerEngine.initialize(appCtx)
         if (downloadManager == null) {
             val mgr = MediaDownloadManager.getInstance(appCtx)
@@ -637,6 +651,7 @@ class MediaViewModel(
     }
 
     fun onAppBackgrounded(inPip: Boolean) {
+        persistWatchProgress()
         flushTelemetry()
         if (!inPip) {
             isAppInForeground = false
@@ -646,7 +661,7 @@ class MediaViewModel(
 
     fun onNetworkAvailable() {
         if (isAppInForeground && !wsClient.connected.value) {
-            wsClient.connect(force = true)
+            wsClient.ensureAlive(networkRestored = true)
             reconcileTvState(silentIfIdle = true)
         }
     }
@@ -694,6 +709,16 @@ class MediaViewModel(
                         return@launch
                     }
                 }
+                var shouldScheduleIdleRecheck = false
+                val curBefore = _uiState.value
+                val shouldIncrementIdle = tvPlayback == null &&
+                    curBefore.isCastRemoteMode &&
+                    curBefore.castStreamUrl != null &&
+                    !inHandoffGrace
+                val nextIdleCount = if (shouldIncrementIdle) consecutiveIdleTvCount + 1 else consecutiveIdleTvCount
+                if (shouldIncrementIdle) {
+                    consecutiveIdleTvCount = nextIdleCount
+                }
                 _uiState.update { cur ->
                     if (tvPlayback != null) {
                         if (shouldSyncCastPlaybackMetadata(cur, tvPlayback)) {
@@ -707,8 +732,7 @@ class MediaViewModel(
                             castStatusMessage = if (cur.isCastRemoteMode) null else cur.castStatusMessage
                         )
                     } else if (cur.isCastRemoteMode && cur.castStreamUrl != null && !inHandoffGrace) {
-                        consecutiveIdleTvCount += 1
-                        if (consecutiveIdleTvCount >= 2) {
+                        if (nextIdleCount >= 2) {
                             cur.copy(
                                 tvOnline = true,
                                 remotePlaybackState = null,
@@ -721,12 +745,7 @@ class MediaViewModel(
                                 infoMessage = "Reprodução encerrada na TV"
                             )
                         } else {
-                            viewModelScope.launch {
-                                delay(3_500L)
-                                if (_uiState.value.isCastRemoteMode && consecutiveIdleTvCount == 1) {
-                                    reconcileTvState(silentIfIdle = false)
-                                }
-                            }
+                            shouldScheduleIdleRecheck = true
                             cur.copy(tvOnline = true)
                         }
                     } else {
@@ -736,6 +755,14 @@ class MediaViewModel(
                                 (cur.castStatusMessage == "Verificando conexão com a TV..." || cur.castStatusMessage == "Reconectando à TV...")
                             ) null else cur.castStatusMessage
                         )
+                    }
+                }
+                if (shouldScheduleIdleRecheck) {
+                    viewModelScope.launch {
+                        delay(3_500L)
+                        if (_uiState.value.isCastRemoteMode && consecutiveIdleTvCount == 1) {
+                            reconcileTvState(silentIfIdle = false)
+                        }
                     }
                 }
                 if (shouldSyncMeta && tvPlayback != null) {
@@ -1217,13 +1244,25 @@ class MediaViewModel(
                         }
                     }
                     is MediaWsEvent.SubtitleSyncResult -> {
-                        val err = event.result.error
+                        val res = event.result
+                        val st = _uiState.value
+                        val imdbMatches = res.imdbId.isNullOrBlank() || res.imdbId == st.selectedTitle?.id
+                        val seasonMatches = res.season == null || res.season <= 0 || res.season == st.selectedEpisode?.season
+                        val episodeMatches = res.episode == null || res.episode <= 0 || res.episode == st.selectedEpisode?.episode
+                        val expectedTarget = if (st.isCastRemoteMode) "tv" else "mobile"
+                        val targetMatches = res.target.isNullOrBlank() || res.target.equals(expectedTarget, ignoreCase = true)
+                        if (!imdbMatches || !seasonMatches || !episodeMatches || !targetMatches) {
+                            return@collect
+                        }
+                        subtitleSyncTimeoutJob?.cancel()
+                        subtitleSyncTimeoutJob = null
+                        val err = res.error
                         if (!err.isNullOrBlank()) {
                             telemetry?.record(
                                 level = "warn",
                                 category = "subtitle",
                                 event = "subtitle_sync_error",
-                                imdbId = _uiState.value.selectedTitle?.id,
+                                imdbId = st.selectedTitle?.id,
                                 message = err
                             )
                             _uiState.update {
@@ -1233,11 +1272,10 @@ class MediaViewModel(
                                 )
                             }
                         } else {
-                            val offset = event.result.offsetMs
-                            val conf = event.result.confidence ?: 0.0
+                            val offset = res.offsetMs
+                            val conf = res.confidence ?: 0.0
                             val confPct = (conf * 100.0).toInt()
-                            val canApply = event.result.applied != false && conf >= 0.45
-                            val st = _uiState.value
+                            val canApply = res.applied != false && conf >= 0.45
                             val activeEmb = if (st.isCastRemoteMode) st.castActiveEmbeddedSubId else st.playerState.activeEmbeddedSubId
                             if (canApply && activeEmb == null) {
                                 if (!st.isCastRemoteMode) {
@@ -1570,7 +1608,9 @@ class MediaViewModel(
                     catalog = cRes.getOrElse { current.catalog },
                     moviesCatalog = mRes.getOrElse { current.moviesCatalog },
                     seriesCatalog = sRes.getOrElse { current.seriesCatalog },
-                    config = cfgRes.getOrElse { current.config },
+                    config = cfgRes.getOrNull()?.let { remote ->
+                        localPrefs?.mergeInto(remote) ?: remote
+                    } ?: current.config,
                     errorMessage = cRes.exceptionOrNull()?.message
                         ?: hRes.exceptionOrNull()?.message
                 )
@@ -1682,7 +1722,10 @@ class MediaViewModel(
             openHistoryEntry(existingHistory)
             return
         }
-        viewModelScope.launch {
+        playbackJob?.cancel()
+        subtitleJob?.cancel()
+        subtitleSyncTimeoutJob?.cancel()
+        playbackJob = viewModelScope.launch {
             _uiState.update { it.copy(isLoading = true, errorMessage = null) }
             runCatching { api.getTitleDetail(titleId) }
                 .onSuccess { detail ->
@@ -1938,7 +1981,10 @@ class MediaViewModel(
     fun openHistoryEntry(entry: WatchHistoryEntry) {
         if (_uiState.value.selectedTitle?.id != entry.titleId) clearPreloadedNext()
         val resumeMs = entry.positionMs.coerceAtLeast(0L)
-        viewModelScope.launch {
+        playbackJob?.cancel()
+        subtitleJob?.cancel()
+        subtitleSyncTimeoutJob?.cancel()
+        playbackJob = viewModelScope.launch {
             _uiState.update {
                 it.copy(
                     isLoading = true,
@@ -2177,9 +2223,36 @@ class MediaViewModel(
         rankedStreamsOverride: List<MediaStream>? = null,
         fallbackCandidates: List<MediaStream> = emptyList()
     ) {
+        launchPlayStream(
+            stream = stream,
+            startPositionMs = startPositionMs,
+            titleOverride = titleOverride,
+            episodeOverride = episodeOverride,
+            prefetchedSubs = prefetchedSubs,
+            rankedStreamsOverride = rankedStreamsOverride,
+            fallbackCandidates = fallbackCandidates,
+            cancelExisting = true
+        )
+    }
+
+    private fun launchPlayStream(
+        stream: MediaStream,
+        startPositionMs: Long = 0L,
+        titleOverride: MediaTitleDetail? = null,
+        episodeOverride: MediaEpisode? = null,
+        prefetchedSubs: List<MediaSubtitle>? = null,
+        rankedStreamsOverride: List<MediaStream>? = null,
+        fallbackCandidates: List<MediaStream> = emptyList(),
+        cancelExisting: Boolean
+    ) {
         val title = titleOverride ?: _uiState.value.selectedTitle
         val episode = episodeOverride ?: _uiState.value.selectedEpisode
-        viewModelScope.launch {
+        if (cancelExisting) {
+            playbackJob?.cancel()
+            subtitleJob?.cancel()
+            subtitleSyncTimeoutJob?.cancel()
+        }
+        playbackJob = viewModelScope.launch {
             _uiState.update { it.copy(isLoading = true, errorMessage = null) }
             runCatching {
                 api.resolveStream(
@@ -2208,14 +2281,15 @@ class MediaViewModel(
                         context = mapOf("has_fallback" to fallbackCandidates.isNotEmpty())
                     )
                     if (fallbackCandidates.isNotEmpty()) {
-                        playStream(
+                        launchPlayStream(
                             stream = fallbackCandidates.first(),
                             startPositionMs = startPositionMs,
                             titleOverride = title,
                             episodeOverride = episode,
                             prefetchedSubs = resolved.subtitles.ifEmpty { prefetchedSubs.orEmpty() },
                             rankedStreamsOverride = rankedStreamsOverride,
-                            fallbackCandidates = fallbackCandidates.drop(1)
+                            fallbackCandidates = fallbackCandidates.drop(1),
+                            cancelExisting = false
                         )
                     } else {
                         _uiState.update {
@@ -2384,7 +2458,7 @@ class MediaViewModel(
             val nextPlaying = !isRemotePlaying
             _uiState.update { cur ->
                 val r = cur.remotePlaybackState ?: return@update cur
-                cur.copy(remotePlaybackState = r.copy(isPlaying = nextPlaying))
+                cur.copy(remotePlaybackState = r.copy(isPlaying = nextPlaying, paused = !nextPlaying))
             }
             sendTvControlReliable(
                 ControlCommandPayload(command = if (isRemotePlaying) "pause" else "play")
@@ -2462,7 +2536,8 @@ class MediaViewModel(
         } else {
             val ctx = appContext
             if (ctx != null) {
-                viewModelScope.launch {
+                subtitleJob?.cancel()
+                subtitleJob = viewModelScope.launch {
                     val localSubPath = api.downloadSubtitleToCache(ctx.cacheDir, subtitle.url) ?: subtitle.url
                     playerEngine.setSubtitleUrl(localSubPath)
                     playerEngine.setSubtitleDelayMs(subtitle.offsetMs)
@@ -2907,7 +2982,10 @@ class MediaViewModel(
             broadcastPlaybackState()
             return
         }
-        viewModelScope.launch {
+        playbackJob?.cancel()
+        subtitleJob?.cancel()
+        subtitleSyncTimeoutJob?.cancel()
+        playbackJob = viewModelScope.launch {
             _uiState.update {
                 it.copy(
                     isLoading = true,
@@ -3197,7 +3275,9 @@ class MediaViewModel(
                     )
                 )
                 val directUrl = api.resolveDirectStreamUrl(resolved.url)
-                if (directUrl.isBlank()) error("Link direto indisponível")
+                if (directUrl.isBlank() || isTorrentioPlaceholderUrl(directUrl)) {
+                    error("Fonte indisponível ou ainda baixando no Real-Debrid")
+                }
 
                 val subs = resolved.subtitles.ifEmpty {
                     runCatching {
@@ -3415,25 +3495,59 @@ class MediaViewModel(
         _uiState.update { it.copy(screen = MediaScreen.SETTINGS) }
         viewModelScope.launch {
             runCatching { api.getConfig() }
-                .onSuccess { cfg -> _uiState.update { it.copy(config = cfg) } }
+                .onSuccess { cfg ->
+                    val merged = localPrefs?.mergeInto(cfg) ?: cfg
+                    _uiState.update { it.copy(config = merged) }
+                }
         }
     }
 
     fun saveConfig(patch: MediaConfigPatch) {
+        val prefs = localPrefs
+        prefs?.savePatch(patch)
+        val mergedLocal = _uiState.value.config.copy(
+            preferredQuality = patch.preferredQuality ?: _uiState.value.config.preferredQuality,
+            preferredAudioLang = patch.preferredAudioLang ?: _uiState.value.config.preferredAudioLang,
+            preferredSubtitleLang = patch.preferredSubtitleLang ?: _uiState.value.config.preferredSubtitleLang,
+            autoPlayNext = patch.autoPlayNext ?: _uiState.value.config.autoPlayNext,
+            subtitleAutoSync = patch.subtitleAutoSync ?: _uiState.value.config.subtitleAutoSync,
+            tvDeviceId = patch.tvDeviceId
+        )
+        _uiState.update { it.copy(config = mergedLocal, isLoading = true, errorMessage = null) }
         viewModelScope.launch {
-            _uiState.update { it.copy(isLoading = true, errorMessage = null) }
             runCatching { api.patchConfig(patch) }
                 .onSuccess { updated ->
+                    val finalConfig = prefs?.mergeInto(updated) ?: mergedLocal.copy(
+                        preferredSubtitleLang = updated.preferredSubtitleLang,
+                        subtitleAutoSync = updated.subtitleAutoSync,
+                        debridConfigured = updated.debridConfigured
+                    )
                     _uiState.update {
                         it.copy(
                             isLoading = false,
-                            config = updated,
+                            config = finalConfig,
                             infoMessage = "Configurações salvas"
                         )
                     }
                 }
                 .onFailure { err ->
-                    _uiState.update { it.copy(isLoading = false, errorMessage = err.message) }
+                    if (err is MediaApiException && err.statusCode == 403) {
+                        _uiState.update {
+                            it.copy(
+                                isLoading = false,
+                                config = mergedLocal,
+                                infoMessage = "Preferências locais salvas (ajuste do servidor requer admin — HTTP 403)"
+                            )
+                        }
+                    } else {
+                        _uiState.update {
+                            it.copy(
+                                isLoading = false,
+                                config = mergedLocal,
+                                errorMessage = "Salvo localmente; falha no servidor: ${err.message}"
+                            )
+                        }
+                    }
                 }
         }
     }
@@ -3471,17 +3585,23 @@ class MediaViewModel(
         if (current.isCastRemoteMode) return
         val title = current.selectedTitle
         val episode = current.selectedEpisode
+        val titleId = title?.id.orEmpty()
+        val mediaType = title?.type ?: "movie"
+        val isPlaying = current.playerState.isPlaying
         wsClient.sendPlaybackState(
             PlaybackStatePayload(
-                titleId = title?.id.orEmpty(),
+                titleId = titleId,
+                imdbId = titleId,
                 title = title?.title.orEmpty(),
-                type = title?.type ?: "movie",
+                type = mediaType,
+                mediaType = mediaType,
                 season = episode?.season,
                 episode = episode?.episode,
                 streamUrl = current.playerState.activeUrl,
                 positionMs = current.playerState.positionMs,
                 durationMs = current.playerState.durationMs,
-                isPlaying = current.playerState.isPlaying,
+                isPlaying = isPlaying,
+                paused = !isPlaying,
                 subtitleId = current.activeSubtitle?.id,
                 subtitleOffsetMs = current.subtitleOffsetMs
             ),
@@ -3539,28 +3659,30 @@ class MediaViewModel(
                 offsetMs = current.subtitleOffsetMs
             )
         }
-        viewModelScope.launch {
+        val apiClient = api
+        val updatePayload = WatchProgressUpdate(
+            titleId = title.id,
+            title = title.title,
+            type = title.type,
+            season = episode?.season,
+            episode = episode?.episode,
+            positionMs = effectivePosMs,
+            durationMs = durMs,
+            completed = if (isCompleted) true else null,
+            subtitleOffsetMs = current.subtitleOffsetMs,
+            subtitleId = current.activeSubtitle?.id,
+            lastStreamInfo = savedStream
+        )
+        detachedPersistScope.launch {
             runCatching {
-                api.updateWatchHistory(
-                    WatchProgressUpdate(
-                        titleId = title.id,
-                        title = title.title,
-                        type = title.type,
-                        season = episode?.season,
-                        episode = episode?.episode,
-                        positionMs = effectivePosMs,
-                        durationMs = durMs,
-                        completed = if (isCompleted) true else null,
-                        subtitleOffsetMs = current.subtitleOffsetMs,
-                        subtitleId = current.activeSubtitle?.id,
-                        lastStreamInfo = savedStream
-                    )
-                )
+                apiClient.updateWatchHistory(updatePayload)
             }
         }
     }
 
     fun selectEmbeddedSubTrack(trackId: Int) {
+        subtitleJob?.cancel()
+        subtitleSyncTimeoutJob?.cancel()
         val current = _uiState.value
         if (current.isCastRemoteMode) {
             _uiState.update {
@@ -3616,6 +3738,8 @@ class MediaViewModel(
     }
 
     fun disableSubtitles() {
+        subtitleJob?.cancel()
+        subtitleSyncTimeoutJob?.cancel()
         val current = _uiState.value
         _uiState.update {
             it.copy(
@@ -3639,17 +3763,27 @@ class MediaViewModel(
         }
     }
 
-    private fun applyServerSubtitleBinding(binding: ResolvedSubtitleBinding?) {
+    internal fun applyServerSubtitleBinding(binding: ResolvedSubtitleBinding?) {
         val current = _uiState.value
         if (binding == null || current.userSelectedSub || current.isCastRemoteMode) return
         if (binding.source == "embedded") {
-            playerEngine.setSubtitleUrl(null)
-            playerEngine.setSubtitleDelayMs(0L)
-            _uiState.update { it.copy(subtitleOffsetMs = 0L) }
+            val embeddedTracks = playerEngine.state.value.embeddedSubTracks
+            val matched = binding.streamIndex?.let { sIdx ->
+                embeddedTracks.firstOrNull { it.streamIndex == sIdx }
+            } ?: binding.lang.takeIf { it.isNotBlank() }?.let { lang ->
+                val norm = normalizeSubLang(lang)
+                embeddedTracks.firstOrNull { normalizeSubLang(it.lang.orEmpty()) == norm }
+            }
+            if (matched != null) {
+                playerEngine.setEmbeddedSubTrack(matched.id)
+                playerEngine.setSubtitleDelayMs(0L)
+            }
+            _uiState.update { it.copy(activeSubtitle = null, subtitleOffsetMs = 0L) }
             return
         }
         if (binding.source == "external" && binding.url.isNotBlank()) {
-            viewModelScope.launch {
+            subtitleJob?.cancel()
+            subtitleJob = viewModelScope.launch {
                 val ctx = appContext
                 val localPath = if (ctx != null) api.downloadSubtitleToCache(ctx.cacheDir, binding.url) else binding.url
                 val stNow = _uiState.value
@@ -3795,6 +3929,18 @@ class MediaViewModel(
         }
         val durMs = if (current.isCastRemoteMode) current.remotePlaybackState?.durationMs ?: 0L else current.playerState.durationMs
         val posMs = if (current.isCastRemoteMode) current.remotePlaybackState?.positionMs ?: 0L else current.playerState.positionMs
+        subtitleSyncTimeoutJob?.cancel()
+        subtitleSyncTimeoutJob = viewModelScope.launch {
+            delay(45_000L)
+            if (_uiState.value.isSyncingSub) {
+                _uiState.update {
+                    it.copy(
+                        isSyncingSub = false,
+                        infoMessage = "Auto-Sync expirou — tente novamente"
+                    )
+                }
+            }
+        }
         _uiState.update { it.copy(isSyncingSub = true, infoMessage = "Analisando fala vs legenda (Rust VAD)...") }
         viewModelScope.launch {
             runCatching {
@@ -3811,6 +3957,8 @@ class MediaViewModel(
                     )
                 )
             }.onFailure { err ->
+                subtitleSyncTimeoutJob?.cancel()
+                subtitleSyncTimeoutJob = null
                 telemetry?.record(
                     level = "warn",
                     category = "subtitle",
@@ -3892,10 +4040,15 @@ class MediaViewModel(
 
     override fun onCleared() {
         persistWatchProgress()
+        subtitleSyncTimeoutJob?.cancel()
         telemetry?.close()
         wsClient.disconnect()
         playerEngine.release()
         super.onCleared()
+    }
+
+    companion object {
+        private val detachedPersistScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     }
 
     class Factory(

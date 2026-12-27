@@ -21,6 +21,7 @@ import com.homecore.taskcart.data.local.SessionPreferences
 import com.homecore.taskcart.data.model.ItemKind
 import com.homecore.taskcart.data.remote.SyncDelta
 import com.homecore.taskcart.data.remote.TaskCartApiClient
+import com.homecore.taskcart.data.remote.UnauthorizedException
 import com.homecore.taskcart.notifications.ReminderChannels
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -63,8 +64,8 @@ class SupermarketLocationWorker(
                     .sortedByDescending { it.urgent }
                 SyncDelta.NoChanges -> emptyList()
             }
-        }.getOrElse {
-            return Result.retry()
+        }.getOrElse { err ->
+            return if (err is UnauthorizedException) Result.success() else Result.retry()
         }
 
         if (pendingAlertItems.isEmpty()) {

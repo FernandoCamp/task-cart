@@ -28,6 +28,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -402,17 +403,17 @@ fun MediaDetailScreen(
                                 val isSel = s == activeSeason
                                 val seasonBg by animateColorAsState(
                                     targetValue = if (isSel) MediaTokens.AccentSoft else MediaTokens.SurfaceCard,
-                                    animationSpec = tween(160),
+                                    animationSpec = tween(150),
                                     label = "season_bg_$s"
                                 )
                                 val seasonBorder by animateColorAsState(
                                     targetValue = if (isSel) MediaTokens.AccentIndigoBright else MediaTokens.BorderSubtle,
-                                    animationSpec = tween(160),
+                                    animationSpec = tween(150),
                                     label = "season_border_$s"
                                 )
                                 val seasonText by animateColorAsState(
                                     targetValue = if (isSel) MediaTokens.AccentTint else MediaTokens.TextMuted,
-                                    animationSpec = tween(160),
+                                    animationSpec = tween(150),
                                     label = "season_text_$s"
                                 )
                                 androidx.compose.material3.Surface(
@@ -514,7 +515,7 @@ fun MediaStreamsScreen(
                     Text("Nenhuma fonte disponível para este título.", color = MediaTokens.TextMuted)
                 }
             } else {
-                items(streams, key = { it.id.ifBlank { it.title + (it.infoHash ?: "") } }) { stream ->
+                itemsIndexed(streams, key = { idx, s -> "${s.id}-$idx" }) { _, stream ->
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()

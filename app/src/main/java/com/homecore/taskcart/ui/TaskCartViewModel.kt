@@ -32,6 +32,7 @@ import com.homecore.taskcart.ui.theme.ThemeConfig
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -76,8 +77,9 @@ data class TaskCartUiState(
     val errorMessage: String? = null,
     val snackbarMessage: String? = null
 ) {
-    val usersById: Map<Long, TaskCartUser>
-        get() = users.associateBy { it.id }
+    val usersById: Map<Long, TaskCartUser> by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        users.associateBy { it.id }
+    }
 
     val pendingItemsCount: Int
         get() = items.count { !it.completed }
@@ -112,6 +114,13 @@ class TaskCartViewModel(
     private var isAppInForeground: Boolean = true
     private var autoRedirectSuppressed: Boolean = false
     private var handlingCallbackUri: String? = null
+    private data class ReminderSignature(
+        val triggerAtMillis: Long,
+        val kind: ItemKind,
+        val title: String,
+        val subtitle: String
+    )
+    private val scheduledReminderSignatures = mutableMapOf<Long, ReminderSignature>()
 
     init {
         if (autoRestoreSession) {
@@ -801,6 +810,8 @@ class TaskCartViewModel(
                     voiceStatusLabel = "Enviando áudio…"
                 )
             }
+            var finalMessage: String? = null
+            var unauthorizedMessage: String? = null
             try {
                 val wavBytes = withContext(Dispatchers.IO) {
                     wavFile.readBytes()
@@ -815,42 +826,38 @@ class TaskCartViewModel(
                 )
 
                 if (accepted.ok && accepted.jobId.isNotBlank()) {
-                    withContext(Dispatchers.IO) { runCatching { wavFile.delete() } }
                     onVoiceJobAccepted?.invoke(accepted.jobId)
-                    val message = if (enablePolling) {
+                    finalMessage = if (enablePolling) {
                         "Áudio enviado! Processando em segundo plano…"
                     } else {
                         "Áudio enviado! Você será avisado ao concluir."
                     }
-                    _uiState.update {
-                        it.copy(
-                            isProcessingVoice = false,
-                            voiceStatusLabel = null,
-                            snackbarMessage = message
-                        )
-                    }
                 } else {
-                    _uiState.update {
-                        it.copy(
-                            isProcessingVoice = false,
-                            voiceStatusLabel = null,
-                            snackbarMessage = "Falha ao enfileirar áudio no servidor."
-                        )
-                    }
+                    finalMessage = "Falha ao enfileirar áudio no servidor."
                 }
             } catch (err: Throwable) {
                 if (err is CancellationException) throw err
                 if (err is UnauthorizedException) {
-                    _uiState.update { it.copy(isProcessingVoice = false, voiceStatusLabel = null) }
-                    handleUnauthorized(err.message)
+                    unauthorizedMessage = err.message ?: ""
                 } else {
-                    _uiState.update {
-                        it.copy(
-                            isProcessingVoice = false,
-                            voiceStatusLabel = null,
-                            snackbarMessage = err.message ?: "Erro ao processar áudio"
-                        )
-                    }
+                    finalMessage = err.message ?: "Erro ao processar áudio"
+                }
+            } finally {
+                withContext(NonCancellable + Dispatchers.IO) {
+                    runCatching { wavFile.delete() }
+                }
+            }
+
+            if (unauthorizedMessage != null) {
+                _uiState.update { it.copy(isProcessingVoice = false, voiceStatusLabel = null) }
+                handleUnauthorized(unauthorizedMessage)
+            } else {
+                _uiState.update {
+                    it.copy(
+                        isProcessingVoice = false,
+                        voiceStatusLabel = null,
+                        snackbarMessage = finalMessage
+                    )
                 }
             }
         }
@@ -1089,35 +1096,34 @@ class TaskCartViewModel(
         val scheduler = reminderScheduler ?: return
         val alertsEnabled = _uiState.value.settings.taskTimerAlertsEnabled
         if (item.completed || !alertsEnabled) {
+            scheduledReminderSignatures.remove(item.id)
             scheduler.cancelItemReminder(item.id)
             return
         }
 
-        val scheduledInstant = parseIsoInstant(item.reminderAt)
-        val triggerAtMillis = when {
-            scheduledInstant != null -> {
-                if (computeReminderDelayMillis(item.reminderAt) != null) {
-                    scheduledInstant.toEpochMilli()
-                } else {
-                    null
-                }
-            }
-            item.timerMinutes != null && item.timerMinutes > 0 -> {
-                System.currentTimeMillis() + item.timerMinutes * 60_000L
-            }
-            else -> null
-        }
-
+        val triggerAtMillis = computeItemReminderTriggerAtMillis(item)
         if (triggerAtMillis == null) {
+            scheduledReminderSignatures.remove(item.id)
             scheduler.cancelItemReminder(item.id)
             return
         }
 
+        val subtitle = item.quantityOrSubtitle.ifBlank { item.notes }
+        val signature = ReminderSignature(
+            triggerAtMillis = triggerAtMillis,
+            kind = item.kind,
+            title = item.title,
+            subtitle = subtitle
+        )
+        if (scheduledReminderSignatures[item.id] == signature) {
+            return
+        }
+        scheduledReminderSignatures[item.id] = signature
         scheduler.scheduleItemReminder(
             itemId = item.id,
             kind = item.kind,
             title = item.title,
-            subtitle = item.quantityOrSubtitle.ifBlank { item.notes },
+            subtitle = subtitle,
             triggerAtMillis = triggerAtMillis
         )
     }
@@ -1155,4 +1161,23 @@ class TaskCartViewModel(
                 .thenByDescending { it.updatedAt }
                 .thenByDescending { it.id }
         )
+}
+
+internal fun computeItemReminderTriggerAtMillis(
+    item: TaskCartItem,
+    nowMillis: Long = System.currentTimeMillis()
+): Long? {
+    val scheduledInstant = parseIsoInstant(item.reminderAt)
+    if (scheduledInstant != null) {
+        val trigger = scheduledInstant.toEpochMilli()
+        return trigger.takeIf { it > nowMillis }
+    }
+    val minutes = item.timerMinutes
+    if (minutes != null && minutes > 0) {
+        val anchor = parseIsoInstant(item.updatedAt) ?: parseIsoInstant(item.createdAt)
+        val anchorMs = anchor?.toEpochMilli() ?: return null
+        val trigger = anchorMs + minutes * 60_000L
+        return trigger.takeIf { it > nowMillis }
+    }
+    return null
 }

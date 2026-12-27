@@ -576,8 +576,8 @@ fun MediaRootApp(
                     visible = showMiniPlayerBar,
                     enter = slideInVertically(
                         animationSpec = spring(dampingRatio = 0.82f, stiffness = Spring.StiffnessMediumLow)
-                    ) { it } + fadeIn(tween(180)),
-                    exit = slideOutVertically(tween(180)) { it } + fadeOut(tween(140)),
+                    ) { it } + fadeIn(tween(150)),
+                    exit = slideOutVertically(tween(150)) { it } + fadeOut(tween(140)),
                     modifier = Modifier.align(Alignment.BottomCenter)
                 ) {
                     val isPlaying = if (state.isCastRemoteMode) state.remotePlaybackState?.isPlaying == true else state.playerState.isPlaying
@@ -586,7 +586,7 @@ fun MediaRootApp(
                     val rawProgress = if (durMs > 0L) (posMs.toFloat() / durMs.toFloat()).coerceIn(0f, 1f) else 0f
                     val animatedProgress by animateFloatAsState(
                         targetValue = rawProgress,
-                        animationSpec = tween(250),
+                        animationSpec = tween(150),
                         label = "mini_progress"
                     )
 
@@ -761,6 +761,18 @@ fun MediaRootApp(
                         RoundedCornerShape(topStart = safeStageCorner, bottomStart = safeStageCorner)
                     }
 
+                    var latestStageRect by remember { mutableStateOf<android.graphics.Rect?>(null) }
+                    val isStageAnimating = stageX != targetStageX ||
+                        stageY != targetStageY ||
+                        stageW != targetStageW ||
+                        stageH != targetStageH
+                    LaunchedEffect(latestStageRect, isDraggingMini, isStageAnimating, isInSystemPip, showMiniPlayerBar) {
+                        val rect = latestStageRect ?: return@LaunchedEffect
+                        if (isInSystemPip || isDraggingMini || isStageAnimating || showMiniPlayerBar) return@LaunchedEffect
+                        delay(120L)
+                        onVideoStageBoundsChanged(rect)
+                    }
+
                     val stageModifier = Modifier
                         .offset {
                             val extraX = if (showMiniPlayerBar) displayMiniDragX.roundToInt() else 0
@@ -778,7 +790,7 @@ fun MediaRootApp(
                         }
                         .clip(stageShape)
                         .onGloballyPositioned { coords ->
-                            if (!isInSystemPip && coords.isAttached) {
+                            if (!isInSystemPip && !isDraggingMini && !showMiniPlayerBar && coords.isAttached) {
                                 val bounds = coords.boundsInWindow()
                                 val rect = android.graphics.Rect(
                                     bounds.left.roundToInt(),
@@ -786,8 +798,8 @@ fun MediaRootApp(
                                     bounds.right.roundToInt(),
                                     bounds.bottom.roundToInt()
                                 )
-                                if (!rect.isEmpty) {
-                                    onVideoStageBoundsChanged(rect)
+                                if (!rect.isEmpty && rect != latestStageRect) {
+                                    latestStageRect = rect
                                 }
                             }
                         }
@@ -862,7 +874,7 @@ fun MediaRootApp(
                     visible = !state.castStatusMessage.isNullOrBlank(),
                     enter = slideInVertically(
                         animationSpec = spring(dampingRatio = 0.8f, stiffness = Spring.StiffnessMedium)
-                    ) { -it } + fadeIn(tween(160)),
+                    ) { -it } + fadeIn(tween(150)),
                     exit = slideOutVertically(tween(150)) { -it } + fadeOut(tween(130)),
                     modifier = Modifier
                         .align(Alignment.TopCenter)

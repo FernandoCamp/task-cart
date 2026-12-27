@@ -223,6 +223,7 @@ object UpdateManager {
         val awaitingVersion = awaitingInstallerReturnVersionCode
         if (awaitingVersion != null) {
             awaitingInstallerReturnVersionCode = null
+            isInstallInFlight = false
             if (UpdateVerifier.isNewerVersion(awaitingVersion, BuildConfig.VERSION_CODE)) {
                 Log.i(TAG, "User returned from installer; ignoring v$awaitingVersion for this session")
                 sessionIgnoreTracker.markIgnored(awaitingVersion)

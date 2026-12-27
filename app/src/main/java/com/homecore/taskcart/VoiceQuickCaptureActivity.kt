@@ -211,13 +211,15 @@ class VoiceQuickCaptureActivity : ComponentActivity() {
         started = true
         recorder.start(
             onLevel = { value ->
-                level = value
-                if (phase == QuickCapturePhase.LISTENING) {
-                    when (detector.onLevel(value, System.currentTimeMillis())) {
-                        SilenceDetector.Decision.STOP_SPEECH_ENDED,
-                        SilenceDetector.Decision.STOP_MAX_DURATION -> recorder.stop()
-                        SilenceDetector.Decision.CANCEL_NO_SPEECH -> recorder.cancel()
-                        SilenceDetector.Decision.CONTINUE -> Unit
+                runOnUiThread {
+                    level = value
+                    if (phase == QuickCapturePhase.LISTENING) {
+                        when (detector.onLevel(value, System.currentTimeMillis())) {
+                            SilenceDetector.Decision.STOP_SPEECH_ENDED,
+                            SilenceDetector.Decision.STOP_MAX_DURATION -> recorder.stop()
+                            SilenceDetector.Decision.CANCEL_NO_SPEECH -> recorder.cancel()
+                            SilenceDetector.Decision.CONTINUE -> Unit
+                        }
                     }
                 }
             },

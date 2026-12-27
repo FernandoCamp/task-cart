@@ -37,6 +37,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -745,12 +746,12 @@ fun EpisodeCard(
 ) {
     val bgColor by animateColorAsState(
         targetValue = if (isCurrent) MediaTokens.AccentSoft else MediaTokens.SurfaceLow,
-        animationSpec = tween(180),
+        animationSpec = tween(150),
         label = "ep_bg"
     )
     val borderColor by animateColorAsState(
         targetValue = if (isCurrent) MediaTokens.AccentIndigoBright else MediaTokens.BorderSubtle,
-        animationSpec = tween(180),
+        animationSpec = tween(150),
         label = "ep_border"
     )
     Row(
@@ -1000,7 +1001,7 @@ fun SourcesBottomSheet(
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                     contentPadding = PaddingValues(bottom = 16.dp)
                 ) {
-                    items(streams, key = { it.id.ifBlank { it.title + (it.infoHash ?: "") } }) { stream ->
+                    itemsIndexed(streams, key = { idx, s -> "${s.id}-$idx" }) { _, stream ->
                         val isActive = !activeUrl.isNullOrBlank() && stream.url == activeUrl
                         Column(
                             modifier = Modifier

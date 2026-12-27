@@ -27,6 +27,7 @@ object LocalClipExporter {
         startMs: Long,
         endMs: Long,
         fileName: String,
+        audioIndex: Int = 0,
         onProgress: (Float) -> Unit
     ): SavedClipResult = withContext(Dispatchers.IO) {
         val sourceFile = File(sourcePath)
@@ -44,17 +45,27 @@ object LocalClipExporter {
             if (videoTrackIdx < 0) {
                 throw IllegalStateException("Faixa de vídeo não encontrada no arquivo local")
             }
-            val audioTrackIdx = findTrackIndex(extractor, "audio/")
+            val audioTracks = findTrackIndices(extractor, "audio/")
+            val audioTrackIdx = if (audioTracks.isNotEmpty()) {
+                audioTracks.getOrNull(audioIndex) ?: audioTracks.first()
+            } else {
+                -1
+            }
 
-            muxer = MediaMuxer(tempFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+            val activeMuxer = MediaMuxer(tempFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+            muxer = activeMuxer
             val videoFormat = extractor.getTrackFormat(videoTrackIdx)
-            val muxVideoTrack = muxer.addTrack(videoFormat)
+            val muxVideoTrack = activeMuxer.addTrack(videoFormat)
             var muxAudioTrack = -1
+            var audioWarning: String? = null
             if (audioTrackIdx >= 0) {
                 val audioFormat = extractor.getTrackFormat(audioTrackIdx)
-                muxAudioTrack = runCatching { muxer.addTrack(audioFormat) }.getOrDefault(-1)
+                muxAudioTrack = runCatching { activeMuxer.addTrack(audioFormat) }.getOrDefault(-1)
+                if (muxAudioTrack < 0) {
+                    audioWarning = "Áudio não pôde ser incluído no MP4 (codec incompatível)"
+                }
             }
-            muxer.start()
+            activeMuxer.start()
 
             extractor.selectTrack(videoTrackIdx)
             if (muxAudioTrack >= 0) extractor.selectTrack(audioTrackIdx)
@@ -68,13 +79,70 @@ object LocalClipExporter {
                 DEFAULT_BUFFER_SIZE,
                 videoFormat.getIntegerOrDefault(MediaFormat.KEY_MAX_INPUT_SIZE, DEFAULT_BUFFER_SIZE)
             )
-            val buffer = ByteBuffer.allocate(maxInput)
+            var buffer = ByteBuffer.allocate(maxInput)
             val info = MediaCodec.BufferInfo()
 
+            data class BufferedSample(
+                val isVideo: Boolean,
+                val data: ByteArray,
+                val sampleTimeUs: Long,
+                val flags: Int
+            )
+
+            val initialSamples = mutableListOf<BufferedSample>()
+            var initialVideoCount = 0
             var basePtsUs: Long? = null
             var wroteVideoSample = false
+            var lastVideoWrittenPtsUs = Long.MIN_VALUE
+            var lastAudioWrittenPtsUs = Long.MIN_VALUE
             var lastReported = -1f
             val coroutineCtx = currentCoroutineContext()
+
+            fun writeSample(
+                isVideo: Boolean,
+                sampleBuf: ByteBuffer,
+                sampleSize: Int,
+                sampleTimeUs: Long,
+                flags: Int,
+                base: Long
+            ) {
+                val shifted = sampleTimeUs - base
+                if (shifted < 0L) return
+                if (!isVideo) {
+                    if (shifted <= lastAudioWrittenPtsUs) return
+                    lastAudioWrittenPtsUs = shifted
+                } else {
+                    if (shifted == lastVideoWrittenPtsUs) return
+                    lastVideoWrittenPtsUs = shifted
+                }
+                info.offset = 0
+                info.size = sampleSize
+                info.presentationTimeUs = shifted
+                info.flags = flags
+                val targetTrack = if (isVideo) muxVideoTrack else muxAudioTrack
+                activeMuxer.writeSampleData(targetTrack, sampleBuf, info)
+                if (isVideo) {
+                    wroteVideoSample = true
+                    val frac = ((sampleTimeUs - startUs).toFloat() / durUs.toFloat()).coerceIn(0f, 0.9f)
+                    if (frac - lastReported >= 0.03f) {
+                        lastReported = frac
+                        onProgress(frac)
+                    }
+                }
+            }
+
+            fun flushInitialSamples() {
+                if (basePtsUs != null) return
+                val minVideoPts = initialSamples.asSequence().filter { it.isVideo }.minOfOrNull { it.sampleTimeUs }
+                    ?: return
+                val computedBase = minVideoPts
+                basePtsUs = computedBase
+                for (s in initialSamples) {
+                    val tmpBuf = ByteBuffer.wrap(s.data)
+                    writeSample(s.isVideo, tmpBuf, s.data.size, s.sampleTimeUs, s.flags, computedBase)
+                }
+                initialSamples.clear()
+            }
 
             while (coroutineCtx.isActive) {
                 coroutineCtx.ensureActive()
@@ -96,45 +164,52 @@ object LocalClipExporter {
                     continue
                 }
 
-                val sampleSize = extractor.readSampleData(buffer, 0)
-                if (sampleSize < 0) break
-
-                if (basePtsUs == null) {
-                    if (isVideo) {
-                        basePtsUs = sampleTimeUs
-                    } else {
-                        extractor.advance()
-                        continue
+                var sampleSize: Int
+                while (true) {
+                    buffer.clear()
+                    try {
+                        sampleSize = extractor.readSampleData(buffer, 0)
+                        break
+                    } catch (_: IllegalArgumentException) {
+                        val nextSize = maxOf(buffer.capacity() * 2, DEFAULT_BUFFER_SIZE)
+                        buffer = ByteBuffer.allocate(nextSize)
                     }
                 }
+                if (sampleSize < 0) break
 
-                val shiftedUs = (sampleTimeUs - basePtsUs).coerceAtLeast(0L)
-                info.offset = 0
-                info.size = sampleSize
-                info.presentationTimeUs = shiftedUs
-                info.flags = if (extractor.sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC != 0) {
+                val sampleFlags = if (extractor.sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC != 0) {
                     MediaCodec.BUFFER_FLAG_KEY_FRAME
                 } else 0
 
-                val targetTrack = if (isVideo) muxVideoTrack else muxAudioTrack
-                muxer.writeSampleData(targetTrack, buffer, info)
-                if (isVideo) {
-                    wroteVideoSample = true
-                    val frac = ((sampleTimeUs - startUs).toFloat() / durUs.toFloat()).coerceIn(0f, 0.9f)
-                    if (frac - lastReported >= 0.03f) {
-                        lastReported = frac
-                        onProgress(frac)
+                val currentBase = basePtsUs
+                if (currentBase == null) {
+                    if (isVideo || initialVideoCount > 0) {
+                        val bytes = ByteArray(sampleSize)
+                        buffer.position(0)
+                        buffer.limit(sampleSize)
+                        buffer.get(bytes)
+                        initialSamples.add(BufferedSample(isVideo, bytes, sampleTimeUs, sampleFlags))
+                        if (isVideo) initialVideoCount++
+                        if (initialVideoCount >= INITIAL_REORDER_BUFFER_FRAMES) {
+                            flushInitialSamples()
+                        }
                     }
+                } else {
+                    writeSample(isVideo, buffer, sampleSize, sampleTimeUs, sampleFlags, currentBase)
                 }
                 extractor.advance()
+            }
+
+            if (basePtsUs == null && initialSamples.isNotEmpty()) {
+                flushInitialSamples()
             }
 
             if (!wroteVideoSample) {
                 throw IllegalStateException("Não foi possível extrair quadros deste intervalo")
             }
 
-            runCatching { muxer.stop() }
-            runCatching { muxer.release() }
+            runCatching { activeMuxer.stop() }
+            runCatching { activeMuxer.release() }
             muxer = null
 
             onProgress(0.92f)
@@ -150,7 +225,7 @@ object LocalClipExporter {
                 isCancelled = { !coroutineCtx.isActive }
             )
             onProgress(1f)
-            saved
+            saved.copy(warning = audioWarning)
         } finally {
             runCatching { muxer?.stop() }
             runCatching { muxer?.release() }
@@ -159,12 +234,23 @@ object LocalClipExporter {
         }
     }
 
+    private const val INITIAL_REORDER_BUFFER_FRAMES = 12
+
     private fun findTrackIndex(extractor: MediaExtractor, mimePrefix: String): Int {
         for (i in 0 until extractor.trackCount) {
             val mime = extractor.getTrackFormat(i).getString(MediaFormat.KEY_MIME).orEmpty()
             if (mime.startsWith(mimePrefix)) return i
         }
         return -1
+    }
+
+    private fun findTrackIndices(extractor: MediaExtractor, mimePrefix: String): List<Int> {
+        val result = mutableListOf<Int>()
+        for (i in 0 until extractor.trackCount) {
+            val mime = extractor.getTrackFormat(i).getString(MediaFormat.KEY_MIME).orEmpty()
+            if (mime.startsWith(mimePrefix)) result.add(i)
+        }
+        return result
     }
 
     private fun MediaFormat.getIntegerOrDefault(key: String, default: Int): Int {

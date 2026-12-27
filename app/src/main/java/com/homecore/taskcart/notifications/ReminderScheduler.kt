@@ -220,7 +220,7 @@ class WorkManagerReminderScheduler(private val context: Context) : ReminderSched
             .build()
         wm.enqueueUniquePeriodicWork(
             "taskcart_daily_summary",
-            ExistingPeriodicWorkPolicy.UPDATE,
+            ExistingPeriodicWorkPolicy.KEEP,
             req
         )
     }

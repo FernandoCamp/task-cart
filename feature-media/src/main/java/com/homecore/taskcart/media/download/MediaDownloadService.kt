@@ -28,24 +28,38 @@ class MediaDownloadService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        when (intent?.action) {
+        if (intent == null) {
+            isRunningInForeground = false
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        when (intent.action) {
             ACTION_CANCEL_ALL -> {
+                isRunningInForeground = false
                 MediaDownloadManager.getInstance(applicationContext).cancelAllActive()
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
                 return START_NOT_STICKY
             }
             ACTION_STOP -> {
+                isRunningInForeground = false
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
                 return START_NOT_STICKY
             }
             else -> {
-                val activeCount = intent?.getIntExtra(EXTRA_ACTIVE_COUNT, 1) ?: 1
-                val queuedCount = intent?.getIntExtra(EXTRA_QUEUED_COUNT, 0) ?: 0
-                val title = intent?.getStringExtra(EXTRA_TITLE) ?: "Baixando mídia..."
-                val text = intent?.getStringExtra(EXTRA_TEXT) ?: "Preparando download..."
-                val progress = intent?.getIntExtra(EXTRA_PROGRESS, -1) ?: -1
+                if (!MediaDownloadManager.getInstance(applicationContext).hasActiveDownloads()) {
+                    isRunningInForeground = false
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
+                val activeCount = intent.getIntExtra(EXTRA_ACTIVE_COUNT, 1)
+                val queuedCount = intent.getIntExtra(EXTRA_QUEUED_COUNT, 0)
+                val title = intent.getStringExtra(EXTRA_TITLE) ?: "Baixando mídia..."
+                val text = intent.getStringExtra(EXTRA_TEXT) ?: "Preparando download..."
+                val progress = intent.getIntExtra(EXTRA_PROGRESS, -1)
                 val notification = buildProgressNotification(
                     context = applicationContext,
                     title = title,
@@ -61,18 +75,34 @@ class MediaDownloadService : Service() {
                         notification,
                         ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
                     )
+                    isRunningInForeground = true
                 }.onFailure {
                     // Fallback if OS denied foreground promotion from background state.
+                    isRunningInForeground = false
                     runCatching { notificationManager.notify(PROGRESS_NOTIFICATION_ID, notification) }
                 }
             }
         }
-        return START_STICKY
+        return START_NOT_STICKY
+    }
+
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        isRunningInForeground = false
+        MediaDownloadManager.getInstance(applicationContext).cancelAllActive()
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf()
+    }
+
+    override fun onDestroy() {
+        isRunningInForeground = false
+        super.onDestroy()
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     companion object {
+        @Volatile
+        private var isRunningInForeground: Boolean = false
         const val CHANNEL_PROGRESS_ID = "homecore_media_downloads"
         const val CHANNEL_DONE_ID = "homecore_media_downloads_done"
         const val PROGRESS_NOTIFICATION_ID = 4301
@@ -117,6 +147,19 @@ class MediaDownloadService : Service() {
         ) {
             val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             ensureChannels(nm)
+            val notification = buildProgressNotification(
+                context = context,
+                title = title,
+                text = text,
+                progressPercent = progressPercent,
+                indeterminate = progressPercent < 0,
+                activeCount = activeCount,
+                queuedCount = queuedCount
+            )
+            if (isRunningInForeground) {
+                runCatching { nm.notify(PROGRESS_NOTIFICATION_ID, notification) }
+                return
+            }
             val intent = Intent(context, MediaDownloadService::class.java).apply {
                 action = ACTION_UPDATE
                 putExtra(EXTRA_TITLE, title)
@@ -128,20 +171,12 @@ class MediaDownloadService : Service() {
             runCatching {
                 context.startForegroundService(intent)
             }.onFailure {
-                val notification = buildProgressNotification(
-                    context = context,
-                    title = title,
-                    text = text,
-                    progressPercent = progressPercent,
-                    indeterminate = progressPercent < 0,
-                    activeCount = activeCount,
-                    queuedCount = queuedCount
-                )
                 runCatching { nm.notify(PROGRESS_NOTIFICATION_ID, notification) }
             }
         }
 
         fun stop(context: Context) {
+            isRunningInForeground = false
             val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             runCatching { nm.cancel(PROGRESS_NOTIFICATION_ID) }
             runCatching {

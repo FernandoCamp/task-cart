@@ -11,7 +11,6 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
 import androidx.browser.customtabs.CustomTabsIntent
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.lifecycle.ViewModel
@@ -80,7 +79,7 @@ class MainActivity : ComponentActivity() {
             val uiState by taskCartViewModel.uiState.collectAsState()
             val installFailure by UpdateManager.installFailure.collectAsState()
             val isDark = resolveIsDarkTheme(uiState.themeConfig.mode)
-            SideEffect {
+            LaunchedEffect(isDark) {
                 val barStyle = if (isDark) {
                     SystemBarStyle.dark(Color.TRANSPARENT)
                 } else {
