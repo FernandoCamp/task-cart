@@ -312,6 +312,9 @@ class MediaWsClientParseTest {
         assertEquals("tt0133093", playingPayload.str("imdb_id"))
         assertEquals("movie", playingPayload.str("media_type"))
         assertEquals(false, playingPayload.bool("paused"))
+        assertFalse(playingPayload.containsKey("title_id"))
+        assertFalse(playingPayload.containsKey("type"))
+        assertFalse(playingPayload.containsKey("is_playing"))
 
         // Even if caller mutated isPlaying via copy(...) without updating paused, encoder normalizes it.
         val pausedJson = client.encodePlaybackStateEnvelope(
@@ -326,6 +329,9 @@ class MediaWsClientParseTest {
         assertEquals("tt0944947", pausedPayload.str("imdb_id"))
         assertEquals("series", pausedPayload.str("media_type"))
         assertEquals(true, pausedPayload.bool("paused"))
+        assertFalse(pausedPayload.containsKey("title_id"))
+        assertFalse(pausedPayload.containsKey("type"))
+        assertFalse(pausedPayload.containsKey("is_playing"))
     }
 
     @Test
@@ -348,5 +354,35 @@ class MediaWsClientParseTest {
         assertFalse(ws.isWaitingForBackoff())
         assertEquals(0, ws.currentReconnectAttempt())
         ws.disconnect()
+    }
+
+    @Test
+    fun encodesTvRoleInPlaybackStateAndParsesControlLangAndHandoffAudioLang() {
+        val tvWs = MediaWsClient(
+            authProvider = object : MediaAuthProvider {
+                override suspend fun getCredentials() = MediaAuthCredentials(
+                    serverUrl = "http://192.168.0.56:8090",
+                    token = null
+                )
+            },
+            deviceId = "chromecast-tv-lan",
+            role = "tv"
+        )
+        val encoded = tvWs.encodePlaybackStateEnvelope(
+            PlaybackStatePayload(titleId = "tt0133093", title = "The Matrix", isPlaying = true)
+        )
+        val root = kotlinx.serialization.json.Json.parseToJsonElement(encoded) as kotlinx.serialization.json.JsonObject
+        assertEquals("tv", root.str("role"))
+
+        val cmd = tvWs.parseIncomingEvent(
+            """{"type":"control.cmd","payload":{"command":"set_audio","lang":"por","track":1}}"""
+        ) as MediaWsEvent.ControlCommand
+        assertEquals("por", cmd.command.lang)
+        assertEquals(1, cmd.command.track)
+
+        val handoff = tvWs.parseIncomingEvent(
+            """{"type":"handoff.start","payload":{"target":"tv","stream_url":"https://cdn.example/a.mkv","audio_lang":"eng"}}"""
+        ) as MediaWsEvent.HandoffRequest
+        assertEquals("eng", handoff.request.audioLang)
     }
 }

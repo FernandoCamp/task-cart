@@ -22,3 +22,4 @@ dependencyResolutionManagement {
 rootProject.name = "TaskCart"
 include(":app")
 include(":feature-media")
+include(":tv-app")

@@ -1,0 +1,73 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="320dp"
+    android:height="180dp"
+    android:viewportWidth="320"
+    android:viewportHeight="180">
+
+    <!-- Stitch Obsidian Cinema canvas -->
+    <path
+        android:fillColor="#0A0B0F"
+        android:pathData="M0,0h320v180h-320z" />
+
+    <!-- Subtle elevated panel -->
+    <path
+        android:fillColor="#11131A"
+        android:pathData="M0,0h180l-42,180h-138z" />
+
+    <!-- Soft indigo ambient glow behind emblem -->
+    <path
+        android:fillColor="#246366F1"
+        android:pathData="M70,38a52,52 0 1,0 0.01,0z" />
+
+    <!-- Rounded square #4F46E5 logo -->
+    <path
+        android:fillColor="#4F46E5"
+        android:pathData="M54,58h32a16,16 0 0,1 16,16v32a16,16 0 0,1 -16,16h-32a16,16 0 0,1 -16,-16v-32a16,16 0 0,1 16,-16z" />
+
+    <!-- Subtle highlight border on logo -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M54,58.75h32a15.25,15.25 0 0,1 15.25,15.25v32a15.25,15.25 0 0,1 -15.25,15.25h-32a15.25,15.25 0 0,1 -15.25,-15.25v-32a15.25,15.25 0 0,1 15.25,-15.25z"
+        android:strokeWidth="1.5"
+        android:strokeColor="#55C7D2FE" />
+
+    <!-- White play triangle -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M61,74l26,16l-26,16z" />
+
+    <!-- Crisp "HomeCore" wordmark -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M122,66V90M136,66V90M122,78H136 M150,73A7.5,8.5 0 1,0 150,90A7.5,8.5 0 1,0 150,73Z M165,90V73M165,78C165,73 176,73 176,78V90M176,78C176,73 187,73 187,78V90 M194,81.5H209C209,75.5 205.5,73 201.5,73C197,73 194,76.5 194,81.5C194,86.8 197.5,90 202.5,90C205.5,90 207.8,88.8 208.8,87 M232,70.5C230,67.5 227.5,66 224.2,66C219.2,66 216.5,71 216.5,78C216.5,85 219.2,90 224.2,90C227.5,90 230,88.5 232,85.5 M246,73A7.5,8.5 0 1,0 246,90A7.5,8.5 0 1,0 246,73Z M261,90V73M261,79C261,75 264.5,73 269,73.5 M275,81.5H290C290,75.5 286.5,73 282.5,73C278,73 275,76.5 275,81.5C275,86.8 278.5,90 283.5,90C286.5,90 288.8,88.8 289.8,87"
+        android:strokeWidth="3.6"
+        android:strokeColor="#F8FAFC"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+
+    <!-- "TV" Indigo pill badge -->
+    <path
+        android:fillColor="#386366F1"
+        android:pathData="M126,100h28a6,6 0 0,1 6,6v8a6,6 0 0,1 -6,6h-28a6,6 0 0,1 -6,-6v-8a6,6 0 0,1 6,-6z" />
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M126,100h28a6,6 0 0,1 6,6v8a6,6 0 0,1 -6,6h-28a6,6 0 0,1 -6,-6v-8a6,6 0 0,1 6,-6z"
+        android:strokeWidth="1"
+        android:strokeColor="#66C7D2FE" />
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M129,105.5H139M134,105.5V114.5 M143,105.5L147,114.5L151,105.5"
+        android:strokeWidth="2.4"
+        android:strokeColor="#C7D2FE"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+
+    <!-- Subtle indigo underline bar -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M170,110H290"
+        android:strokeWidth="2.5"
+        android:strokeColor="#4F46E5"
+        android:strokeLineCap="round" />
+</vector>

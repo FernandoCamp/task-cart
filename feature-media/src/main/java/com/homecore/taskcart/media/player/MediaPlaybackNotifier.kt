@@ -12,6 +12,7 @@ import android.graphics.drawable.Icon
 import android.media.MediaMetadata
 import android.media.session.MediaSession
 import android.media.session.PlaybackState
+import android.os.Build
 import android.os.SystemClock
 import com.homecore.taskcart.media.MediaActivity
 import kotlin.math.abs
@@ -104,7 +105,11 @@ class MediaPlaybackNotifier(
             addAction(ACTION_STOP)
         }
         runCatching {
-            context.registerReceiver(actionReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                context.registerReceiver(actionReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+            } else {
+                context.registerReceiver(actionReceiver, filter)
+            }
             receiverRegistered = true
         }
     }

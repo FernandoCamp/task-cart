@@ -73,6 +73,7 @@ class MediaTelemetryClient(
     private val nowMs: () -> Long = { System.currentTimeMillis() },
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
     private val autoSchedule: Boolean = true,
+    private val source: String = "android",
     private val sender: suspend (List<TelemetryEventPayload>) -> Unit
 ) {
     private val lock = Any()
@@ -109,7 +110,7 @@ class MediaTelemetryClient(
         val normLevel = level.trim().lowercase().ifBlank { "info" }
         val cleanVal = valueMs?.takeIf { it.isFinite() && it >= 0.0 }
         val payload = TelemetryEventPayload(
-            source = "android",
+            source = source,
             level = normLevel,
             category = category.trim().lowercase().take(48).ifBlank { "app" },
             event = event.trim().take(96).ifBlank { "event" },
@@ -174,10 +175,12 @@ class MediaTelemetryClient(
         fun create(
             api: MediaApiClient,
             deviceId: String,
-            appVersion: String = "android-taskcart"
+            appVersion: String = "android-taskcart",
+            source: String = "android"
         ): MediaTelemetryClient = MediaTelemetryClient(
             deviceId = deviceId,
             appVersion = appVersion,
+            source = source,
             sender = { events -> api.postTelemetryEvents(events) }
         )
     }

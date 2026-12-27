@@ -119,7 +119,8 @@ class MediaWsClient(
         encodeDefaults = true
         explicitNulls = false
     },
-    private val isNetworkAvailable: () -> Boolean = { true }
+    private val isNetworkAvailable: () -> Boolean = { true },
+    val role: String = "mobile"
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -199,7 +200,7 @@ class MediaWsClient(
             MediaWsEnvelope(
                 type = "ping",
                 deviceId = deviceId,
-                role = "mobile",
+                role = role,
                 timestamp = System.currentTimeMillis()
             )
         )
@@ -255,13 +256,21 @@ class MediaWsClient(
             mediaType = payload.mediaType.ifBlank { payload.type },
             paused = !payload.isPlaying
         )
+        val canonicalPayload = (json.encodeToJsonElement(normalized) as JsonObject).toMutableMap().apply {
+            remove("title_id")
+            remove("type")
+            remove("is_playing")
+            put("imdb_id", JsonPrimitive(normalized.imdbId))
+            put("media_type", JsonPrimitive(normalized.mediaType))
+            put("paused", JsonPrimitive(normalized.paused))
+        }
         return json.encodeToString(
             MediaWsEnvelope(
                 type = "playback.state",
                 deviceId = deviceId,
                 targetDeviceId = targetDeviceId,
-                role = "mobile",
-                payload = json.encodeToJsonElement(normalized),
+                role = role,
+                payload = JsonObject(canonicalPayload),
                 timestamp = System.currentTimeMillis()
             )
         )
@@ -280,7 +289,7 @@ class MediaWsClient(
                 type = "control.cmd",
                 deviceId = deviceId,
                 targetDeviceId = targetDeviceId,
-                role = "mobile",
+                role = role,
                 payload = json.encodeToJsonElement(payload),
                 timestamp = System.currentTimeMillis()
             )
@@ -293,7 +302,7 @@ class MediaWsClient(
                 type = "handoff.request",
                 deviceId = deviceId,
                 targetDeviceId = targetDeviceId,
-                role = "mobile",
+                role = role,
                 payload = json.encodeToJsonElement(payload),
                 timestamp = System.currentTimeMillis()
             )
@@ -306,7 +315,7 @@ class MediaWsClient(
                 type = "subtitle.switch",
                 deviceId = deviceId,
                 targetDeviceId = targetDeviceId,
-                role = "mobile",
+                role = role,
                 payload = json.encodeToJsonElement(payload),
                 timestamp = System.currentTimeMillis()
             )
@@ -335,7 +344,7 @@ class MediaWsClient(
         val fullUrl = parsed.newBuilder()
             .scheme(if (parsed.isHttps) "https" else "http")
             .encodedPath("/api/media/ws")
-            .addQueryParameter("role", "mobile")
+            .addQueryParameter("role", role)
             .addQueryParameter("device_id", deviceId)
             .build()
             .toString()
@@ -440,7 +449,9 @@ class MediaWsClient(
                         subtitleId = cmdObj.str("subtitle_id"),
                         track = cmdObj.int("track"),
                         index = cmdObj.int("index"),
-                        value = cmdObj.int("value")
+                        value = cmdObj.int("value"),
+                        lang = cmdObj.str("lang") ?: cmdObj.str("audio_lang") ?: cmdObj.str("subtitle_lang"),
+                        codec = cmdObj.str("codec")
                     )
                     MediaWsEvent.ControlCommand(payload, fromDev, target)
                 }
@@ -475,7 +486,8 @@ class MediaWsClient(
                         subtitleId = obj?.str("subtitle_id"),
                         subtitleUrl = obj?.str("subtitle_url"),
                         subtitleLang = obj?.str("subtitle_lang"),
-                        subtitleOffsetMs = offsetMs
+                        subtitleOffsetMs = offsetMs,
+                        audioLang = obj?.str("audio_lang")
                     )
                     MediaWsEvent.HandoffRequest(payload, fromDev)
                 }

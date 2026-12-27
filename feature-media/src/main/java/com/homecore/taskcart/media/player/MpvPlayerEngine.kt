@@ -81,6 +81,7 @@ interface MediaPlayerEngine {
     fun setEmbeddedSubTrack(trackId: Int) {}
     fun setSubtitleUrl(url: String?)
     fun setSubtitleDelayMs(offsetMs: Long)
+    fun setSubtitleScale(scale: Float) {}
     fun release()
 }
 
@@ -139,6 +140,9 @@ class MpvPlayerEngine(
 
     @Volatile
     private var pendingSubtitleDelayMs: Long = 0L
+
+    @Volatile
+    private var pendingSubtitleScale: Float = 1.0f
 
     @Volatile
     private var preferredSubLang: String = "en"
@@ -303,6 +307,7 @@ class MpvPlayerEngine(
                     MPVLib.setOptionString("hr-seek-framedrop", "yes")
                     MPVLib.setOptionString("sub-auto", "fuzzy")
                     MPVLib.init()
+                    MPVLib.setPropertyDouble("sub-scale", pendingSubtitleScale.toDouble())
 
                     MPVLib.addObserver(this@MpvPlayerEngine)
                     MPVLib.observeProperty("time-pos", MPVLib.MPV_FORMAT_DOUBLE)
@@ -729,6 +734,15 @@ class MpvPlayerEngine(
         pendingSubtitleDelayMs = offsetMs
         if (initialized) runCatching { MPVLib.setPropertyDouble("sub-delay", -offsetMs / 1000.0) }
         _state.update { it.copy(subtitleDelayMs = offsetMs) }
+    }
+
+    override fun setSubtitleScale(scale: Float) {
+        val clamped = if (scale.isFinite()) scale.coerceIn(0.6f, 2.0f) else 1.0f
+        pendingSubtitleScale = clamped
+        if (initialized) {
+            runCatching { MPVLib.setPropertyDouble("sub-scale", clamped.toDouble()) }
+                .onFailure { Log.w(TAG, "sub-scale erro: ${it.message}") }
+        }
     }
 
     override fun release() {

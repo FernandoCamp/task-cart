@@ -9,6 +9,7 @@ import android.graphics.drawable.Icon
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
+import android.os.Build
 import android.os.Bundle
 import android.view.KeyEvent
 import android.view.WindowManager
@@ -239,8 +240,10 @@ class MediaActivity : ComponentActivity() {
             .setAspectRatio(aspect)
             .setAutoEnterEnabled(includeAutoEnter)
             .setSeamlessResizeEnabled(true)
-            .setTitle(title)
-            .setSubtitle(subtitle)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            builder.setTitle(title)
+            builder.setSubtitle(subtitle)
+        }
 
         videoSourceRect?.takeIf { !it.isEmpty }?.let { rect ->
             builder.setSourceRectHint(rect)

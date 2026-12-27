@@ -273,7 +273,8 @@ data class HandoffRequestPayload(
     @SerialName("subtitle_url") val subtitleUrl: String? = null,
     @SerialName("subtitle_lang") val subtitleLang: String? = null,
     @SerialName("subtitle_offset_ms") val subtitleOffsetMs: Long = 0L,
-    @SerialName("subtitle_manual") val subtitleManual: Boolean = false
+    @SerialName("subtitle_manual") val subtitleManual: Boolean = false,
+    @SerialName("audio_lang") val audioLang: String? = null
 )
 
 @Serializable

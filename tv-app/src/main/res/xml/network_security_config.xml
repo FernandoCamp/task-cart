@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Self-hosted LAN TV receiver: allow cleartext HTTP so any user-configured LAN server URL works -->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true" />
+</network-security-config>
