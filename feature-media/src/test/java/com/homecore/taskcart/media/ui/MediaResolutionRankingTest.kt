@@ -81,4 +81,40 @@ class MediaResolutionRankingTest {
         assertFalse(isTorrentioPlaceholderUrl("https://43-4.download.real-debrid.com/d/3VADLXM4CFNZY/Breaking.Bad.S05E01.mkv"))
         assertFalse(isTorrentioPlaceholderUrl(null))
     }
+
+    @Test
+    fun parseStreamResolutionTierIgnoresTrackerFooter() {
+        assertEquals(
+            720,
+            parseStreamResolutionTier(
+                null,
+                "Dexter Resurreccion [HDTV 720p][Cap.209]\n👤 64 💾 1.25 GB ⚙️ Wolfmax4k\n🇪🇸",
+                "[RD+] Torrentio\n720p"
+            )
+        )
+        assertEquals(
+            1080,
+            parseStreamResolutionTier(
+                null,
+                "Dexter Resurreccion [HDTV 1080p][Cap.209]\n👤 62 💾 3 GB ⚙️ Wolfmax4k\n🇪🇸",
+                "[RD+] Torrentio\n1080p"
+            )
+        )
+        assertEquals(
+            2160,
+            parseStreamResolutionTier(
+                null,
+                "Dexter Resurrection [4K 2160p][Cap.209]\n👤 32 💾 9.06 GB ⚙️ Wolfmax4k\n🇪🇸",
+                "[RD+] Torrentio\n4k"
+            )
+        )
+        assertEquals(
+            1080,
+            parseStreamResolutionTier(
+                null,
+                "Show.S01E01.1080p.WEB.mkv\n👤 10 💾 1.5 GB ⚙️ Super 4K Tracker",
+                "[RD+] Torrentio\n1080p"
+            )
+        )
+    }
 }

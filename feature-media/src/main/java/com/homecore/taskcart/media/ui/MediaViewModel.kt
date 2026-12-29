@@ -134,7 +134,8 @@ data class MediaUiState(
 }
 
 internal fun parseStreamResolutionTier(quality: String?, title: String, name: String?): Int {
-    val raw = "${quality.orEmpty()} $title ${name.orEmpty()}".lowercase()
+    val cleanTitle = title.replace(Regex("\u2699[^\\r\\n]*"), "")
+    val raw = "${quality.orEmpty()} $cleanTitle ${name.orEmpty()}".lowercase()
     return when {
         Regex("\\b(2160p|4k|uhd)\\b").containsMatchIn(raw) -> 2160
         Regex("\\b(1440p|2k|qhd)\\b").containsMatchIn(raw) -> 1440
